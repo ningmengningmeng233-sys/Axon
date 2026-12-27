@@ -21,41 +21,29 @@ import { basenameOfPath, byId, evOn, setAttr } from '../shared/format.ts';
 import { THEME_PRESETS } from '../shared/themes.ts';
 import { groupActivitiesFallback } from './logic.ts';
 import {
-  applyPreset,
+  appearanceCtrl,
+  appStore,
+  bridgeCtrl,
   buttonById,
-  closeMenuEd,
-  closeMenus,
-  closeSetDrawer,
-  commit,
+  coreCtrl,
   fail,
   failMsg,
-  forceScan,
+  homeCtrl,
   inputById,
   isActivePanelView,
   loadLazy,
   onClick,
-  openSetGroup,
   PANEL_VIEW_LABELS,
   PANEL_VIEW_ORDER,
-  refresh,
-  regRouter,
-  renderCli,
-  renderMonBar,
-  renderOver,
-  renderSess,
+  quotaStore,
+  registerRouterCtrl,
   setChk,
+  settingsCtrl,
   setTxt,
-  syncBridge,
   toast,
+  uiStore,
   type ActivePanelView,
   type PanelCtx,
-  appSnap,
-  curCur,
-  curPer,
-  curView,
-  monSnap,
-  setCurPer,
-  setCurView,
 } from './ctx.ts';
 
 import { getToolboxCmdkKeywords } from '../shared/channel.ts';
@@ -138,13 +126,13 @@ export function initSubviewRouter(ctx: PanelCtx): void {
         .then(({ initHubWizard }) => {
           const ctrl = initHubWizard({
             showToast: toast,
-            onRefreshMainState: refresh,
+            onRefreshMainState: () => coreCtrl.refresh(),
             onSnapshot: (snap) => { s.hub = snap; renderAllToolboxes(); },
-            getAppState: () => appSnap,
+            getAppState: () => appStore.get(),
             isCloudBlocked: () => Boolean(s.rc?.force_blocked),
             getRemoteConfig: () => s.rc,
             bindOpenTrigger: false,
-            onOpen: () => { closeMenus(); closeMenuEd(); closeSetDrawer(); },
+            onOpen: () => { settingsCtrl.closeMenus(); settingsCtrl.closeMenuEd(); settingsCtrl.closeSetDrawer(); },
           });
           hubWizard = ctrl;
           if (pendingHub401) ctrl.onUnauthorized();
@@ -166,19 +154,20 @@ export function initSubviewRouter(ctx: PanelCtx): void {
 
   const toggleWatchdogInline = () => {
     if (watchdogBusy) return;
-    const cur = appSnap?.config.task_watchdog_enabled ?? true;
+    const snap = appStore.get();
+    const cur = snap?.config.task_watchdog_enabled ?? true;
     const next = !cur;
     const msg = next ? '已开启「AI 完工提醒」' : '已关闭「AI 完工提醒」';
     if (!isTauriRuntime()) {
-      if (appSnap) appSnap.config.task_watchdog_enabled = next;
+      if (snap) snap.config.task_watchdog_enabled = next;
       setChk(optTaskWatchdog, next);
       renderAllToolboxes();
       toast(msg);
       return;
     }
     watchdogBusy = true;
-    void ipc.saveSettings({ task_watchdog_enabled: next }).then((snap) => {
-      commit(snap);
+    void ipc.saveSettings({ task_watchdog_enabled: next }).then((nextSnap) => {
+      coreCtrl.commit(nextSnap);
       toast(msg);
     }).catch(failMsg('切换完工提醒失败')).finally(() => { watchdogBusy = false; });
   };
@@ -214,10 +203,11 @@ export function initSubviewRouter(ctx: PanelCtx): void {
 
   const getToolboxInput = (): ToolboxStateInput => {
     const presetMeta = THEME_PRESETS.find((p) => p.id === s.app.theme_preset) ?? THEME_PRESETS[0];
-    const rawEvents = appSnap?.recent_activities ?? [];
-    const groupsCount = s.sess.length > 0 ? s.sess.length : groupActivitiesFallback(rawEvents, appSnap?.active_workspace_id ?? '').length;
+    const snap = appStore.get();
+    const rawEvents = snap?.recent_activities ?? [];
+    const groupsCount = s.sess.length > 0 ? s.sess.length : groupActivitiesFallback(rawEvents, snap?.active_workspace_id ?? '').length;
     return {
-      appSnap: appSnap,
+      appSnap: snap,
       hubSnap: s.hub,
       webQuota: s.wq,
       envShield: s.es,
@@ -235,7 +225,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     onOpenFingerprint: () => openDashboard('fingerprint'),
     onToggleWatchdog: () => toggleWatchdogInline(),
     onOpenSessions: () => switchPanelView('sessions'),
-    onOpenOrbRules: () => openSetGroup('window'),
+    onOpenOrbRules: () => settingsCtrl.openSetGroup('window'),
     onOpenToolboxView: () => switchPanelView('toolbox'),
     onOpenApprovals: () => { if (isTauriRuntime()) void ipc.focusApprovalWindow().catch(fail); },
     onOpenCmdK: () => cmdPalette.open(),
@@ -246,6 +236,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     const a = getToolboxActions();
     const kw = getToolboxCmdkKeywords();
     const isLight = s.app.theme_preset === 'daylight-crystal';
+    const snap = appStore.get();
     return [
       ...tbItems.map((it) => ({
         id: it.id, icon: it.icon, title: it.title, desc: it.desc, keywords: kw[it.id] ?? '', badge: it.status,
@@ -253,15 +244,15 @@ export function initSubviewRouter(ctx: PanelCtx): void {
       })),
       {
         id: 'toggle-full-auto', icon: 'bolt', title: '切换全自动模式',
-        desc: appSnap?.workspace_full_auto ? '已开启 · 点击关闭' : '关闭中 · 点击开启免常规弹窗',
-        keywords: 'full auto 审批', badge: appSnap?.workspace_full_auto ? '开启' : '关闭',
+        desc: snap?.workspace_full_auto ? '已开启 · 点击关闭' : '关闭中 · 点击开启免常规弹窗',
+        keywords: 'full auto 审批', badge: snap?.workspace_full_auto ? '开启' : '关闭',
         run: () => byId('btn-ws-full-auto')?.click(),
       },
       {
         id: 'toggle-theme', icon: 'sparkle',
         title: isLight ? '切到深色皮肤（黑曜光学）' : '切到浅色皮肤（白昼冷晶）',
         desc: '一键切换亮暗皮肤', keywords: 'theme skin dark light 亮暗 换肤',
-        run: () => applyPreset(THEME_PRESETS.find((p) => p.id === (isLight ? 'obsidian-prism' : 'daylight-crystal')) ?? THEME_PRESETS[0]),
+        run: () => appearanceCtrl.applyPreset(THEME_PRESETS.find((p) => p.id === (isLight ? 'obsidian-prism' : 'daylight-crystal')) ?? THEME_PRESETS[0]),
       },
       {
         id: 'open-dashboard', icon: 'chart', title: '打开用量统计仪表板',
@@ -272,7 +263,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
         id: 'engine-versions', icon: 'apps', title: '内置引擎版本与升级',
         desc: '检查并 SHA-256 校验升级 tokscale / 网关 / mihomo / cloudflared',
         keywords: 'engine version tokscale mihomo cloudflared 升级 崩溃',
-        run: () => { openSetGroup('general'); ensureEnginesCenter(true); },
+        run: () => { settingsCtrl.openSetGroup('general'); ensureEnginesCenter(true); },
       },
       {
         id: 'export-diag-bundle', icon: 'shield', title: '一键导出脱敏诊断包',
@@ -298,7 +289,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     const actions = getToolboxActions();
     renderToolboxRail(byId('toolbox-rail-list'), byId('tb-rail-meta'), items, actions, true, health);
     renderToolboxHomeCard(byId('card-toolbox'), items, actions, health);
-    if (curView === 'toolbox') renderToolboxView(byId('panel-toolbox-view'), items, actions, health);
+    if (uiStore.getView() === 'toolbox') renderToolboxView(byId('panel-toolbox-view'), items, actions, health);
   };
 
   const ensureWebQuotaView = async (): Promise<WebQuotaController | null> => {
@@ -312,7 +303,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
         showToast: toast,
         onStatusChange: (next) => { s.wq = next; renderHomeWebQuotaCard(); },
         onEnvShieldChange: (next) => { s.es = next; renderAllToolboxes(); },
-        onOpenNetDiag: () => openSetGroup('bridge'),
+        onOpenNetDiag: () => settingsCtrl.openSetGroup('bridge'),
         onOpenGeminiWizard: () => openHubWizard('gemini'),
       });
     }
@@ -351,33 +342,36 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   };
 
   const syncWebQuotaPolling = () => {
-    const shouldPoll = isTauriRuntime() && !document.hidden && curView === 'webquota';
+    const shouldPoll = isTauriRuntime() && !document.hidden && uiStore.getView() === 'webquota';
     if (!shouldPoll) {
       if (webquotaPollTimer !== null) { window.clearInterval(webquotaPollTimer); webquotaPollTimer = null; }
       return;
     }
     if (webquotaPollTimer === null) {
       webquotaPollTimer = window.setInterval(() => {
-        if (!document.hidden && curView === 'webquota') void webQuotaView?.refresh(true);
+        if (!document.hidden && uiStore.getView() === 'webquota') void webQuotaView?.refresh(true);
       }, 5000);
     }
   };
 
   const openTrendsWithContext = () => {
+    const per = quotaStore.getPeriod();
     s.tv = {
       ...s.tv,
-      days: curPer === 'last30d' || curPer === 'month' ? 30 : curPer === 'all' ? 90 : 7,
+      days: per === 'last30d' || per === 'month' ? 30 : per === 'all' ? 90 : 7,
     };
     switchPanelView('trends');
   };
 
   const currentWorkspaceMetaLabel = () => {
-    const wsPath = appSnap?.config.active_workspace;
+    const snap = appStore.get();
+    const wsPath = snap?.config.active_workspace;
     if (!wsPath) return '未选工作区';
-    return `${basenameOfPath(wsPath)}${appSnap?.active_workspace_readonly ? ' · 只读' : ''}`;
+    return `${basenameOfPath(wsPath)}${snap?.active_workspace_readonly ? ' · 只读' : ''}`;
   };
 
   const renderActiveSubview = () => {
+    const curView = uiStore.getView();
     const stages: Array<[string, ActivePanelView]> = [
       ['panel-tools-view', 'tools'],
       ['panel-projects-view', 'projects'],
@@ -411,28 +405,32 @@ export function initSubviewRouter(ctx: PanelCtx): void {
       if (btn.classList.contains('quick-pill')) btn.hidden = active;
     });
 
-    syncBridge();
+    bridgeCtrl.syncBridge();
 
     if (curView === 'trends') {
       withAnalytics(({ renderTrendsCompareView }) => {
-        if (curView !== 'trends') return;
-        renderTrendsCompareView(byId('panel-trends-view'), monSnap, curCur, s.tv, {
+        if (uiStore.getView() !== 'trends') return;
+        renderTrendsCompareView(byId('panel-trends-view'), quotaStore.getSnap(), quotaStore.getCurrency(), s.tv, {
           onChangeDays: (days) => { s.tv = { ...s.tv, days }; renderActiveSubview(); },
           onChangeMetric: (metric) => { s.tv = { ...s.tv, metric }; renderActiveSubview(); },
           onChangeChartMode: (chartMode) => { s.tv = { ...s.tv, chartMode }; renderActiveSubview(); },
           onOpenWideDashboard: () => openDashboard('trends'),
-          onForceScan: () => forceScan(),
+          onForceScan: () => homeCtrl.forceScan(),
           workspaceLabel: currentWorkspaceMetaLabel(),
         });
       });
     } else if (curView === 'tools') {
       withAnalytics(({ renderToolsDeepView }) => {
-        if (curView !== 'tools') return;
-        renderToolsDeepView(byId('panel-tools-view'), monSnap, curPer, curCur, s.tl, {
-          onChangePeriod: (period) => { s.uPer = true; setCurPer(period); renderOver(); renderCli(); renderActiveSubview(); },
+        if (uiStore.getView() !== 'tools') return;
+        const snap = quotaStore.getSnap();
+        const per = quotaStore.getPeriod();
+        renderToolsDeepView(byId('panel-tools-view'), snap, per, quotaStore.getCurrency(), s.tl, {
+          onChangePeriod: (period) => { s.uPer = true; quotaStore.setPeriod(period); homeCtrl.renderOver(); homeCtrl.renderCli(); renderActiveSubview(); },
           onChangeSort: (sortBy) => { s.tl = { ...s.tl, sortBy }; renderActiveSubview(); },
           onToggleExpand: (clientId) => {
-            const count = (monSnap.periods[curPer] ?? monSnap.periods.today).clients.length;
+            const latestSnap = quotaStore.getSnap();
+            const latestPer = quotaStore.getPeriod();
+            const count = (latestSnap.periods[latestPer] ?? latestSnap.periods.today).clients.length;
             const next = toggleDeepItemExpanded(clientId, count, s.tl.expandedToolId, s.tl.collapsedToolIds);
             s.tl = { ...s.tl, expandedToolId: next.expandedId, collapsedToolIds: next.collapsedIds };
             renderActiveSubview();
@@ -442,32 +440,36 @@ export function initSubviewRouter(ctx: PanelCtx): void {
       });
     } else if (curView === 'projects') {
       withAnalytics(({ renderProjectsDeepView }) => {
-        if (curView !== 'projects') return;
-        renderProjectsDeepView(byId('panel-projects-view'), monSnap, curPer, curCur, s.pj, {
-          onChangePeriod: (period) => { s.uPer = true; setCurPer(period); renderOver(); renderCli(); renderActiveSubview(); },
+        if (uiStore.getView() !== 'projects') return;
+        const snap = quotaStore.getSnap();
+        const per = quotaStore.getPeriod();
+        renderProjectsDeepView(byId('panel-projects-view'), snap, per, quotaStore.getCurrency(), s.pj, {
+          onChangePeriod: (period) => { s.uPer = true; quotaStore.setPeriod(period); homeCtrl.renderOver(); homeCtrl.renderCli(); renderActiveSubview(); },
           onChangeSort: (sortBy) => { s.pj = { ...s.pj, sortBy }; renderActiveSubview(); },
           onToggleExpand: (projectKey) => {
-            const count = ((monSnap.periods[curPer] ?? monSnap.periods.today).projects ?? []).length;
+            const latestSnap = quotaStore.getSnap();
+            const latestPer = quotaStore.getPeriod();
+            const count = ((latestSnap.periods[latestPer] ?? latestSnap.periods.today).projects ?? []).length;
             const next = toggleDeepItemExpanded(projectKey, count, s.pj.expandedProjectKey, s.pj.collapsedProjectKeys);
             s.pj = { ...s.pj, expandedProjectKey: next.expandedId, collapsedProjectKeys: next.collapsedIds };
             renderActiveSubview();
           },
           onOpenWideDashboard: () => openDashboard('projects'),
-          onForceScan: () => forceScan(),
+          onForceScan: () => homeCtrl.forceScan(),
         });
       });
     } else if (curView === 'models') {
       withAnalytics(({ renderModelsDeepView }) => {
-        if (curView !== 'models') return;
-        renderModelsDeepView(byId('panel-models-view'), monSnap, curPer, curCur, s.md, {
-          onChangePeriod: (period) => { s.uPer = true; setCurPer(period); renderOver(); renderCli(); renderActiveSubview(); },
+        if (uiStore.getView() !== 'models') return;
+        renderModelsDeepView(byId('panel-models-view'), quotaStore.getSnap(), quotaStore.getPeriod(), quotaStore.getCurrency(), s.md, {
+          onChangePeriod: (period) => { s.uPer = true; quotaStore.setPeriod(period); homeCtrl.renderOver(); homeCtrl.renderCli(); renderActiveSubview(); },
           onChangeSort: (sortBy) => { s.md = { ...s.md, sortBy }; renderActiveSubview(); },
           onOpenWideDashboard: () => openDashboard('clients'),
           onOpenFingerprint: (model) => openDashboard('fingerprint', model),
         });
       });
     } else if (curView === 'sessions') {
-      renderSess();
+      homeCtrl.renderSess();
     } else if (curView === 'toolbox') {
       renderAllToolboxes();
     }
@@ -475,13 +477,13 @@ export function initSubviewRouter(ctx: PanelCtx): void {
 
   const switchPanelView = (view: ActivePanelView) => {
     const activePanelView = view;
-    setCurView(activePanelView);
-    closeSetDrawer();
-    renderMonBar();
+    uiStore.setView(activePanelView);
+    settingsCtrl.closeSetDrawer();
+    homeCtrl.renderMonBar();
     renderActiveSubview();
     syncWebQuotaPolling();
     if (activePanelView === 'webquota') {
-      void ensureWebQuotaView().then((v) => { if (curView === 'webquota') v?.refresh(); });
+      void ensureWebQuotaView().then((v) => { if (uiStore.getView() === 'webquota') v?.refresh(); });
     }
     document.querySelectorAll<HTMLElement>('.view-stage').forEach((el) => { el.scrollTop = 0; });
     window.scrollTo?.(0, 0);
@@ -489,38 +491,38 @@ export function initSubviewRouter(ctx: PanelCtx): void {
 
   onClick('btn-clients-dashboard', () => switchPanelView('tools'));
   onClick('btn-heatmap-compare', openTrendsWithContext);
-  onClick('btn-sessions-dashboard', () => { syncBridge(); switchPanelView('sessions'); });
+  onClick('btn-sessions-dashboard', () => { bridgeCtrl.syncBridge(); switchPanelView('sessions'); });
   onClick('hero-delta-badge', openTrendsWithContext);
   onClick('btn-footer-dashboard', () => {
     const tabMap: Record<ActivePanelView, 'overview' | 'trends' | 'clients' | 'projects' | 'sessions'> = {
       home: 'overview', tools: 'clients', projects: 'projects', models: 'clients', trends: 'trends', sessions: 'sessions', webquota: 'overview', toolbox: 'overview',
     };
-    openDashboard(tabMap[curView]);
+    openDashboard(tabMap[uiStore.getView()]);
   });
 
   onClick('btn-view-cycle', () => {
-    const idx = PANEL_VIEW_ORDER.indexOf(curView);
-    closeMenus();
+    const idx = PANEL_VIEW_ORDER.indexOf(uiStore.getView());
+    settingsCtrl.closeMenus();
     switchPanelView(PANEL_VIEW_ORDER[(idx + 1) % PANEL_VIEW_ORDER.length]);
   });
   if (btnViewMenu) evOn(btnViewMenu, 'click', (ev) => {
     ev.stopPropagation();
     const willOpen = viewSwitcherMenu?.hidden ?? false;
-    closeMenus();
+    settingsCtrl.closeMenus();
     if (viewSwitcherMenu) viewSwitcherMenu.hidden = !willOpen;
     setAttr(btnViewMenu, 'aria-expanded', String(willOpen));
     btnViewMenu.classList.toggle('is-open', willOpen);
   });
   onClick('btn-bridge-toggle', (ev) => {
     ev.stopPropagation();
-    syncBridge();
+    bridgeCtrl.syncBridge();
     buttonById('btn-tunnel-toggle')?.focus();
   });
   document.querySelectorAll<HTMLButtonElement>('[data-panel-view]').forEach((btn) => {
     evOn(btn, 'click', () => {
       const v = btn.dataset.panelView;
       if (!isActivePanelView(v)) return;
-      closeMenus();
+      settingsCtrl.closeMenus();
       switchPanelView(v);
     });
   });
@@ -535,32 +537,32 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   onClick('btn-open-cmdk', () => { pulseCmdkKeycaps(byId('btn-open-cmdk')); cmdPalette.open(); });
   onClick('btn-open-hub-wizard', () => openHubWizard('home'));
 
-  regRouter(
+  registerRouterCtrl({
     withAnalytics,
-    renderAllToolboxes,
-    renderHomeWebQuotaCard,
-    refreshHomeWebQuota,
-    refreshHubSnapSilent,
-    syncWebQuotaPolling,
-    (silent = true) => { void webQuotaView?.refresh(silent); },
-    openTrendsWithContext,
-    renderActiveSubview,
-    switchPanelView,
-    openHubWizard,
-    () => { hubWizard?.close(); },
-    () => Boolean(hubWizard?.isOpen()),
-    (st: TunnelState) => { hubWizard?.onTunnelState(st); },
-    () => { hubWizard?.onRemoteConfigUpdated(); },
-    () => { pendingHub401 = true; hubWizard?.onUnauthorized(); },
-    ensureEnginesCenter,
-    runExportDiagnosticBundle,
-    () => { pulseCmdkKeycaps(); cmdPalette.toggle(); },
-    () => cmdPalette.isOpen(),
-    () => cmdPalette.close(),
-    () => {
+    renderToolboxes: renderAllToolboxes,
+    renderWqHome: renderHomeWebQuotaCard,
+    refreshWqHome: refreshHomeWebQuota,
+    refreshHub: refreshHubSnapSilent,
+    syncWqPoll: syncWebQuotaPolling,
+    refreshWq: (silent = true) => { void webQuotaView?.refresh(silent); },
+    openTrends: openTrendsWithContext,
+    renderSub: renderActiveSubview,
+    goView: switchPanelView,
+    openHub: openHubWizard,
+    closeHub: () => { hubWizard?.close(); },
+    isHubOpen: () => Boolean(hubWizard?.isOpen()),
+    onHubTun: (st: TunnelState) => { hubWizard?.onTunnelState(st); },
+    onHubRc: () => { hubWizard?.onRemoteConfigUpdated(); },
+    onHub401: () => { pendingHub401 = true; hubWizard?.onUnauthorized(); },
+    ensureEng: ensureEnginesCenter,
+    exportDiag: runExportDiagnosticBundle,
+    cmdToggle: () => { pulseCmdkKeycaps(); cmdPalette.toggle(); },
+    cmdIsOpen: () => cmdPalette.isOpen(),
+    cmdClose: () => cmdPalette.close(),
+    disposeNav: () => {
       if (webquotaPollTimer !== null) window.clearInterval(webquotaPollTimer);
       if (envShieldSpotlightTimer !== null) window.clearTimeout(envShieldSpotlightTimer);
       webQuotaView?.dispose();
     },
-  );
+  });
 }

@@ -24,50 +24,28 @@ import {
   type SettingsSearchItem,
 } from './logic.ts';
 import {
-  applyCur,
-  applyRc,
+  appStore,
+  bridgeCtrl,
   buttonById,
-  closeHub,
-  cmdClose,
-  cmdIsOpen,
-  cmdToggle,
-  commit,
-  copyWithToast,
-  ensureEng,
-  exportDiag,
+  coreCtrl,
   fail,
   failMsg,
-  forceScan,
+  homeCtrl,
   inputById,
   isExportFormat,
-  isHubOpen,
   isUsagePeriodKey,
   mkBtn,
   onClick,
-  refresh,
-  refreshMon,
-  regSettings,
-  renderCli,
-  renderCreds,
-  renderLim,
-  renderOver,
-  runSnap,
-  saveCfg,
+  quotaStore,
+  registerSettingsCtrl,
+  routerCtrl,
   selectById,
   setChk,
   setHid,
   setTxt,
-  syncCur,
   textareaById,
   toast,
   type PanelCtx,
-  appSnap,
-  curCur,
-  curPer,
-  monSnap,
-  setCurCur,
-  setCurPer,
-  setMonSnap,
 } from './ctx.ts';
 
 type MenuShortcutItem = BallMenuShortcut;
@@ -228,8 +206,8 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       setGroupExpanded(group, wide ? active : narrowExpandedGroups.has(gid));
     });
     if (settingsDrawer && !settingsDrawer.hidden) {
-      if (groupId === 'general') ensureEng(false);
-      else if (groupId === 'monitor') renderCreds?.();
+      if (groupId === 'general') routerCtrl.ensureEng(false);
+      else if (groupId === 'monitor') homeCtrl.renderCreds();
     }
   };
   syncSettingsSplitState(activeSettingsGroup);
@@ -305,7 +283,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   const openSettingsGroup = (groupId: string) => {
     closeMenus();
     closeMenuEditorModal();
-    closeHub();
+    routerCtrl.closeHub();
     if (settingsSearchInput && settingsSearchInput.value) {
       settingsSearchInput.value = '';
       applySettingsSearch('');
@@ -360,7 +338,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   onClick('btn-settings-drawer', () => {
     closeMenus();
     closeMenuEditorModal();
-    closeHub();
+    routerCtrl.closeHub();
     if (settingsDrawer?.hidden) openSettingsDrawer();
     else closeSettingsDrawer();
   });
@@ -376,7 +354,8 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
 
   const syncRulesSaveBtn = () => {
     if (!btnSaveRules) return;
-    const ready = Boolean(appSnap?.active_workspace_id && rulesLoader.getLoadedWsId() === appSnap.active_workspace_id);
+    const activeWsId = appStore.get()?.active_workspace_id;
+    const ready = Boolean(activeWsId && rulesLoader.getLoadedWsId() === activeWsId);
     btnSaveRules.disabled = !ready;
     btnSaveRules.textContent = rulesDirty ? '保存项目规矩 *' : '保存项目规矩';
   };
@@ -397,7 +376,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   const rulesLoader = createWorkspaceRulesLoader({
     getWorkspaceRules: ipc.getWorkspaceRules,
     saveWorkspaceRules: ipc.saveWorkspaceRules,
-    getActiveWorkspaceId: () => appSnap?.active_workspace_id ?? '',
+    getActiveWorkspaceId: () => appStore.get()?.active_workspace_id ?? '',
     onRender: renderRulesPayload,
     onError: (e) => { syncRulesSaveBtn(); failMsg('读取规矩失败')(e); },
   });
@@ -464,14 +443,14 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   onClick('btn-copy-diag', () => {
     if (!isTauriRuntime()) return toast('仅桌面端支持导出诊断摘要');
     void ipc.exportRedactedDiagnostics(diagOutput?.textContent || null).then((text) =>
-      copyWithToast(text, '已复制脱敏诊断摘要（所有密码均已隐藏）', false, byId('btn-copy-diag')),
+      bridgeCtrl.copyWithToast(text, '已复制脱敏诊断摘要（所有密码均已隐藏）', false, byId('btn-copy-diag')),
     ).catch(failMsg('生成诊断摘要失败'));
   });
-  onClick('btn-export-diag-bundle', () => void exportDiag());
+  onClick('btn-export-diag-bundle', () => void routerCtrl.exportDiag());
   onClick('btn-check-update', () => {
     if (!isTauriRuntime()) return;
     void ipc.checkAppUpdate().then(async (res) => {
-      void ipc.getRemoteConfigState().then((rc) => applyRc(rc)).catch(() => {});
+      void ipc.getRemoteConfigState().then((rc) => bridgeCtrl.applyRc(rc)).catch(() => {});
       if (res.has_update && res.latest_version) {
         if (isSafeHttpUrl(res.release_url)) {
           if (await askConfirm(`发现新版本 ${res.latest_version}（当前 ${res.current_version}），是否打开下载页？`, '打开下载页')) {
@@ -489,7 +468,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   onClick('btn-save-shortcut', () => {
     const val = inputToggleShortcut?.value.trim() || 'Ctrl+Shift+Space';
     void ipc.setToggleShortcut(val).then((snap) => {
-      commit(snap);
+      coreCtrl.commit(snap);
       toast(`全局呼出快捷键已设为 ${val}`);
     }).catch(failMsg('快捷键设置失败'));
   });
@@ -497,35 +476,35 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   if (selDefaultPeriod) evOn(selDefaultPeriod, 'change', () => {
     const val = selDefaultPeriod.value;
     if (!isUsagePeriodKey(val)) return;
-    setCurPer(val);
-    renderOver();
-    renderCli();
-    if (isTauriRuntime()) runSnap(ipc.updateMonitorConfig({ default_period: val }));
+    quotaStore.setPeriod(val);
+    homeCtrl.renderOver();
+    homeCtrl.renderCli();
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.updateMonitorConfig({ default_period: val }));
   });
-  if (selCurrency) evOn(selCurrency, 'change', () => applyCur(selCurrency.value === 'USD' ? 'USD' : 'CNY'));
+  if (selCurrency) evOn(selCurrency, 'change', () => homeCtrl.applyCur(selCurrency.value === 'USD' ? 'USD' : 'CNY'));
   if (selRefreshInterval) evOn(selRefreshInterval, 'change', () => {
     const sec = Number(selRefreshInterval.value) || 60;
-    if (isTauriRuntime()) runSnap(ipc.updateMonitorConfig({ refresh_interval_sec: sec }));
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.updateMonitorConfig({ refresh_interval_sec: sec }));
   });
   if (selRelayPercent) evOn(selRelayPercent, 'change', () => {
     const pct = Number(selRelayPercent.value) || 100;
     if (isTauriRuntime()) {
-      void ipc.updateMonitorConfig({ relay_price_percent: pct }).then(commit).then(() => {
+      void ipc.updateMonitorConfig({ relay_price_percent: pct }).then((snap) => coreCtrl.commit(snap)).then(() => {
         toast(`已调整费用折算比例为 ${pct}%`);
-        return refreshMon(false);
+        return homeCtrl.refreshMon(false);
       }).catch(fail);
     }
   });
   if (optCredScan) evOn(optCredScan, 'change', () => {
     const allow = optCredScan.checked;
     if (isTauriRuntime()) {
-      void ipc.updateMonitorConfig({ allow_third_party_cred_scan: allow }).then(commit).then(() => {
+      void ipc.updateMonitorConfig({ allow_third_party_cred_scan: allow }).then((snap) => coreCtrl.commit(snap)).then(() => {
         toast(allow ? '已允许扫描本机 AI 客户端额度' : '已关闭本机额度读取');
-        if (allow) forceScan();
+        if (allow) homeCtrl.forceScan();
         else void ipc.refreshLimits(null).then((limits) => {
-          setMonSnap({ ...monSnap, limits });
-          renderLim();
-          renderCreds();
+          quotaStore.setSnap({ ...quotaStore.getSnap(), limits });
+          homeCtrl.renderLim();
+          homeCtrl.renderCreds();
         }).catch(fail);
       }).catch(fail);
     }
@@ -535,18 +514,18 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     const enabled = optEdgeDock.checked;
     setHid('edge-dock-side-row', !enabled);
     const side: 'left' | 'right' = selEdgeDockSide?.value === 'left' ? 'left' : 'right';
-    if (isTauriRuntime()) runSnap(ipc.setEdgeDock(enabled, side), enabled ? '已开启侧边停靠条' : '已关闭侧边停靠条');
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.setEdgeDock(enabled, side), enabled ? '已开启侧边停靠条' : '已关闭侧边停靠条');
   });
   if (selEdgeDockSide) evOn(selEdgeDockSide, 'change', () => {
     const side: 'left' | 'right' = selEdgeDockSide.value === 'left' ? 'left' : 'right';
-    if (isTauriRuntime()) runSnap(ipc.setEdgeDock(optEdgeDock?.checked ?? false, side));
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.setEdgeDock(optEdgeDock?.checked ?? false, side));
   });
 
   const bindBoolCfg = (
     el: HTMLInputElement | null,
     key: 'auto_approve_readonly_cmds' | 'auto_approve_normal_writes' | 'auto_connect' | 'show_ball' | 'task_watchdog_enabled' | 'task_watchdog_sound' | 'keep_awake_on_tunnel',
   ) => {
-    if (el) evOn(el, 'change', () => saveCfg({ [key]: el.checked }));
+    if (el) evOn(el, 'change', () => bridgeCtrl.saveCfg({ [key]: el.checked }));
   };
   bindBoolCfg(optKeepAwake, 'keep_awake_on_tunnel');
   bindBoolCfg(optAutoRo, 'auto_approve_readonly_cmds');
@@ -560,7 +539,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     const raw = Number(inputDailyBudget?.value ?? 0);
     const amount = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
     const cur = selBudgetCurrency?.value === 'USD' ? 'USD' : 'CNY';
-    saveCfg({ daily_budget_amount: amount, daily_budget_currency: cur });
+    bridgeCtrl.saveCfg({ daily_budget_amount: amount, daily_budget_currency: cur });
   };
   evOn(inputDailyBudget, 'change', commitBudget);
   evOn(selBudgetCurrency, 'change', commitBudget);
@@ -636,7 +615,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   const saveMenuShortcuts = (next: MenuShortcutItem[]) => {
     currentMenuShortcuts = next.slice(0, MAX_MENU_SHORTCUTS);
     renderMenuShortcutsEditor(currentMenuShortcuts);
-    saveCfg({ ball_menu_shortcuts: currentMenuShortcuts });
+    bridgeCtrl.saveCfg({ ball_menu_shortcuts: currentMenuShortcuts });
   };
 
   const openMenuEditorModal = () => {
@@ -728,7 +707,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   });
 
   if (optAutoReconnect) evOn(optAutoReconnect, 'change', () => {
-    if (isTauriRuntime()) runSnap(ipc.setAutoReconnectTunnel(optAutoReconnect.checked));
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.setAutoReconnectTunnel(optAutoReconnect.checked));
   });
   if (optAutostart) evOn(optAutostart, 'change', () => {
     void ipc.setAutostart(optAutostart.checked).then((en) => {
@@ -741,7 +720,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       edge_peek: optEdgePeek?.checked ?? false,
       hide_fullscreen: optHideFs?.checked ?? true,
       capture_stealth: optStealth?.checked ?? false,
-      smart_avoid: appSnap?.config.stealth.smart_avoid ?? true,
+      smart_avoid: appStore.get()?.config.stealth.smart_avoid ?? true,
     }).catch(fail);
   };
   for (const el of [optEdgePeek, optHideFs, optStealth]) evOn(el, 'change', syncStealth);
@@ -759,7 +738,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     onClick(id, async (e) => {
       e.preventDefault();
       if (await askConfirm('重置后旧连接地址立刻失效，确定继续？', '确认重置')) {
-        void ipc.resetMcpToken().then((snap) => { commit(snap); toast('连接密码已重置'); }).catch(fail);
+        void ipc.resetMcpToken().then((snap) => { coreCtrl.commit(snap); toast('连接密码已重置'); }).catch(fail);
       }
     });
   }
@@ -792,12 +771,12 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       closeMenus();
-      cmdToggle();
+      routerCtrl.cmdToggle();
       return;
     }
     if (e.key !== 'Escape') return;
-    if (cmdIsOpen()) return cmdClose();
-    if (isHubOpen()) return closeHub();
+    if (routerCtrl.cmdIsOpen()) return routerCtrl.cmdClose();
+    if (routerCtrl.isHubOpen()) return routerCtrl.closeHub();
     if (menuEditorModal && !menuEditorModal.hidden) return closeMenuEditorModal();
     closeMenus();
     closeSettingsDrawer();
@@ -809,9 +788,9 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     const normPeriod = (p?: string): UsagePeriodKey =>
       p === 'week' ? 'last7d' : p === 'month' ? 'last30d' : isUsagePeriodKey(p) ? p : 'today';
     const defPeriod = normPeriod(monitorCfg.default_period);
-    setCurCur(monitorCfg.currency ?? 'CNY');
-    if (!s.uPer) setCurPer(defPeriod);
-    syncCur();
+    quotaStore.setCurrency(monitorCfg.currency ?? 'CNY');
+    if (!s.uPer) quotaStore.setPeriod(defPeriod);
+    homeCtrl.syncCur();
     if (selDefaultPeriod) selDefaultPeriod.value = defPeriod;
     if (selRefreshInterval) selRefreshInterval.value = String(monitorCfg.refresh_interval_sec ?? 60);
     if (selRelayPercent) selRelayPercent.value = String(monitorCfg.relay_price_percent ?? 100);
@@ -847,12 +826,12 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       for (const client of snap.oauth_clients) {
         const li = mk('li', 'row-between');
         const revBtn = mkBtn('micro-btn', '吊销');
-        evOn(revBtn, 'click', () => void ipc.revokeOAuthClient(client.client_id).then(() => refresh()).catch(fail));
+        evOn(revBtn, 'click', () => void ipc.revokeOAuthClient(client.client_id).then(() => coreCtrl.refresh()).catch(fail));
         li.append(mk('span', 'small', `${client.name} (${client.read_only ? '仅只读' : '允许写入'})`), revBtn);
         oauthList.append(li);
       }
     }
-    renderCreds?.();
+    homeCtrl.renderCreds();
   };
   const invRules = (wsId: string) => {
     const wsChanged = wsId !== rulesLoader.getLoadedWsId();
@@ -862,15 +841,15 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       syncRulesSaveBtn();
     }
   };
-  regSettings(
+  registerSettingsCtrl({
     closeMenus,
-    openSettingsDrawer,
-    closeSettingsDrawer,
-    syncSettingsSplitState,
-    openSettingsGroup,
-    openMenuEditorModal,
-    closeMenuEditorModal,
+    openSetDrawer: openSettingsDrawer,
+    closeSetDrawer: closeSettingsDrawer,
+    syncSetSplit: syncSettingsSplitState,
+    openSetGroup: openSettingsGroup,
+    openMenuEd: openMenuEditorModal,
+    closeMenuEd: closeMenuEditorModal,
     renderSetSnap,
     invRules,
-  );
+  });
 }

@@ -33,32 +33,25 @@ import {
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import { getWindowBehaviorMeta, isMiniCardViewport, nextWindowBehavior } from './logic.ts';
 import {
-  appSnap,
+  appStore,
+  bridgeCtrl,
   buttonById,
-  closeMenus,
-  commit,
+  coreCtrl,
   CUSTOM_SKIN_KEY,
   fail,
   failMsg,
+  homeCtrl,
   inputById,
   isWindowBehavior,
   mkBtn,
   onClick,
-  openSetGroup,
-  regAppearance,
-  renderCli,
-  renderHeat,
-  renderLim,
-  renderOver,
-  renderSub,
-  renderToolboxes,
-  runSnap,
-  saveCfg,
+  registerAppearanceCtrl,
+  routerCtrl,
   selectById,
   setChk,
   setHid,
+  settingsCtrl,
   setTxt,
-  syncSetSplit,
   toast,
   type PanelCtx,
 } from './ctx.ts';
@@ -172,7 +165,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
   if (typeof ResizeObserver !== 'undefined') {
     const shellRo = new ResizeObserver(() => {
       syncMiniCardMode();
-      syncSetSplit();
+      settingsCtrl.syncSetSplit();
     });
     shellRo.observe(shell);
     ctx.unlisteners.push(() => shellRo.disconnect());
@@ -311,8 +304,9 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
       const sz = normalizeOrbSize(btn.dataset.ballSize);
       const label = sz === 'sm' ? '小巧' : sz === 'lg' ? '醒目' : '标准';
       syncBallSizeUi(sz);
-      if (appSnap) appSnap.config.ball_size = sz;
-      saveCfg({ ball_size: sz }, `悬浮球已切为「${label}」尺寸`);
+      const snap = appStore.get();
+      if (snap) snap.config.ball_size = sz;
+      bridgeCtrl.saveCfg({ ball_size: sz }, `悬浮球已切为「${label}」尺寸`);
     });
   });
 
@@ -333,9 +327,10 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     localStorage.removeItem(CUSTOM_SKIN_KEY);
     syncCustomSkinButton();
     syncActiveOrbSkinUi(id);
-    if (appSnap) appSnap.config.skin = id;
+    const snap = appStore.get();
+    if (snap) snap.config.skin = id;
     void ipc.clearBallCustomSkin().catch(failMsg('清除自定义悬浮球皮肤失败'));
-    saveCfg({ skin: id }, `已切换悬浮球「${name}」`);
+    bridgeCtrl.saveCfg({ skin: id }, `已切换悬浮球「${name}」`);
   };
 
   const triggerCustomOrbImagePicker = (): void => {
@@ -374,7 +369,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
           const dataUrl = cv.toDataURL('image/png');
           localStorage.setItem(CUSTOM_SKIN_KEY, dataUrl);
           syncCustomSkinButton();
-          syncActiveOrbSkinUi(appSnap?.config.skin ?? 'prism');
+          syncActiveOrbSkinUi(appStore.get()?.config.skin ?? 'prism');
           void ipc.setBallCustomSkin(dataUrl).then(() => toast('已更换自定义悬浮球图片')).catch(fail);
         } catch (e) {
           toast(`处理图片失败：${formatIpcError(e)}`);
@@ -422,12 +417,12 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     }
     syncAppearanceControls(resolved);
     syncMiniCardMode();
-    renderOver();
-    renderLim();
-    renderCli();
-    renderHeat();
-    renderSub();
-    renderToolboxes();
+    homeCtrl.renderOver();
+    homeCtrl.renderLim();
+    homeCtrl.renderCli();
+    homeCtrl.renderHeat();
+    routerCtrl.renderSub();
+    routerCtrl.renderToolboxes();
     return resolved;
   };
 
@@ -436,7 +431,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     if (appearanceSaveTimer !== null) window.clearTimeout(appearanceSaveTimer);
     appearanceSaveTimer = window.setTimeout(() => {
       if (!isTauriRuntime()) return;
-      runSnap(ipc.updateAppearance(next), undefined, '保存外观失败');
+      coreCtrl.runSnap(ipc.updateAppearance(next), undefined, '保存外观失败');
     }, 120);
   };
 
@@ -451,7 +446,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
       },
       preset.baseTheme,
     );
-    closeMenus();
+    settingsCtrl.closeMenus();
   };
 
   const presetChipsWrap = byId('theme-preset-chips');
@@ -511,8 +506,8 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     const previewJumpBtn = mkBtn('skin-menu-preview-link', '放大预览与试色 ›');
     evOn(previewJumpBtn, 'click', (ev) => {
       ev.stopPropagation();
-      closeMenus();
-      openSetGroup('window');
+      settingsCtrl.closeMenus();
+      settingsCtrl.openSetGroup('window');
       window.setTimeout(() => {
         syncOrbPreviewStage();
         byId('orb-preview-studio')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -543,7 +538,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     popUploadBtn.append(upDot, mk('span', 'orb-swatch-lb', '选图'));
     evOn(popUploadBtn, 'click', (ev) => {
       ev.stopPropagation();
-      closeMenus();
+      settingsCtrl.closeMenus();
       triggerCustomOrbImagePicker();
     });
     orbRow.append(popUploadBtn);
@@ -556,17 +551,19 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     skinBallToggleBtn.append(mk('span', '', '桌面悬浮球'), skinBallStatePill);
     evOn(skinBallToggleBtn, 'click', (ev) => {
       ev.stopPropagation();
-      const cur = appSnap?.config.show_ball ?? (optShowBall?.checked ?? true);
+      const snap = appStore.get();
+      const cur = snap?.config.show_ball ?? (optShowBall?.checked ?? true);
       const next = !cur;
       setChk(optShowBall, next);
       syncSkinBallToggle(next);
-      if (appSnap) appSnap.config.show_ball = next;
+      if (snap) snap.config.show_ball = next;
       void ipc.saveSettings({ show_ball: next }).then(() => {
         toast(next ? '已显示桌面悬浮球' : '已隐藏桌面悬浮球，可随时在皮肤菜单或托盘打开');
       }).catch((e: unknown) => {
         setChk(optShowBall, cur);
         syncSkinBallToggle(cur);
-        if (appSnap) appSnap.config.show_ball = cur;
+        const latest = appStore.get();
+        if (latest) latest.config.show_ball = cur;
         toast(`切换悬浮球失败：${formatIpcError(e)}`);
       });
     });
@@ -577,7 +574,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     ev.stopPropagation();
     if (!skinPickerPopover) return;
     const willOpen = skinPickerPopover.hidden;
-    closeMenus();
+    settingsCtrl.closeMenus();
     if (willOpen) hydrateOrbSkinThumbnails();
     skinPickerPopover.hidden = !willOpen;
     setAttr(btnSkinPicker, 'aria-expanded', String(willOpen));
@@ -632,7 +629,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     const next = nextWindowBehavior(s.wb);
     syncWindowBehaviorUi(next);
     toast(`窗口模式：${getWindowBehaviorMeta(next).label}`);
-    if (isTauriRuntime()) runSnap(ipc.setWindowBehavior(next), undefined, '切换窗口模式失败');
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.setWindowBehavior(next), undefined, '切换窗口模式失败');
   });
 
   document.querySelectorAll<HTMLButtonElement>('[data-win-behavior]').forEach((btn) => {
@@ -640,7 +637,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
       const mode = btn.dataset.winBehavior;
       if (!isWindowBehavior(mode)) return;
       syncWindowBehaviorUi(mode);
-      if (isTauriRuntime()) runSnap(ipc.setWindowBehavior(mode), undefined, '切换窗口模式失败');
+      if (isTauriRuntime()) coreCtrl.runSnap(ipc.setWindowBehavior(mode), undefined, '切换窗口模式失败');
     });
   });
 
@@ -673,7 +670,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
         void ipc.setBackgroundImage(dataUrl).then((snap) => {
           const rev = snap.config.appearance.background_image_rev;
           if (rev) primeBackgroundCache(rev, dataUrl);
-          commit(snap);
+          coreCtrl.commit(snap);
           toast('已压缩并应用背景图');
         }).catch(failMsg('保存背景图失败'));
       })
@@ -683,13 +680,13 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
   onClick('btn-clear-bg-image', () => {
     if (inputBgImage) inputBgImage.value = '';
     clearBackgroundCache();
-    if (isTauriRuntime()) runSnap(ipc.setBackgroundImage(null), '已清除自定义背景图', '清除背景图失败');
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.setBackgroundImage(null), '已清除自定义背景图', '清除背景图失败');
   });
 
   onClick('btn-clear-custom-skin', () => {
     localStorage.removeItem(CUSTOM_SKIN_KEY);
     syncCustomSkinButton();
-    syncActiveOrbSkinUi(appSnap?.config.skin ?? 'prism');
+    syncActiveOrbSkinUi(appStore.get()?.config.skin ?? 'prism');
     void ipc.clearBallCustomSkin().catch(failMsg('清除自定义皮肤失败'));
     toast('已恢复内置皮肤');
   });
@@ -702,20 +699,20 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
   const disposePrism = installPrismPointerFx(document);
   const disposeGlisse = initGlisseGlass(document);
 
-  regAppearance(
-    applyAndSyncAppearance,
+  registerAppearanceCtrl({
+    applyLook: applyAndSyncAppearance,
     applyPreset,
-    syncActiveOrbSkinUi,
-    syncCustomSkinButton,
-    syncBallSizeUi,
-    syncSkinBallToggle,
-    syncWindowBehaviorUi,
-    triggerCustomOrbImagePicker,
-    () => {
+    syncSkinUi: syncActiveOrbSkinUi,
+    syncSkinBtn: syncCustomSkinButton,
+    syncBallSize: syncBallSizeUi,
+    syncBallToggle: syncSkinBallToggle,
+    syncWinBehav: syncWindowBehaviorUi,
+    pickOrbImg: triggerCustomOrbImagePicker,
+    disposeLook: () => {
       disposePreviewOrb();
       disposeGlisse();
       disposePrism();
       if (appearanceSaveTimer !== null) window.clearTimeout(appearanceSaveTimer);
     },
-  );
+  });
 }

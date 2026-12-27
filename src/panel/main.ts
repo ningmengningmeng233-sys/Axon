@@ -20,66 +20,27 @@ import {
 } from '../shared/ipc.ts';
 import { basenameOfPath, byId, evOn, localTodayKey } from '../shared/format.ts';
 import {
-  applyLook,
-  applyMods,
-  applyRc,
-  closeHub,
-  closeMenuEd,
-  closeMenus,
-  closeSetDrawer,
+  appearanceCtrl,
+  appStore,
+  bridgeCtrl,
+  clearToastTimer,
   createInitialPanelState,
-  disposeHome,
-  disposeLook,
-  disposeNav,
   fail,
   failMsg,
-  goView,
+  homeCtrl,
   inputById,
-  invRules,
-  loadCps,
   onClick,
-  onHub401,
-  onHubTun,
-  openHub,
-  openMenuEd,
-  openSetDrawer,
-  pickOrbImg,
-  refreshHub,
-  refreshMon,
-  refreshSess,
-  refreshWq,
-  refreshWqHome,
-  regCore,
-  renderConn,
-  renderHeat,
-  renderModPrefs,
-  renderMon,
-  renderOver,
-  renderSess,
-  renderSetSnap,
-  renderToolboxes,
-  renderTun,
-  renderWqHome,
-  renderWs,
+  quotaStore,
+  registerCoreCtrl,
+  routerCtrl,
   setChk,
   setHid,
+  settingsCtrl,
   setTxt,
-  stopRec,
-  syncBallSize,
-  syncBallToggle,
-  syncSkinBtn,
-  syncSkinUi,
-  syncWinBehav,
-  syncWqPoll,
   toast,
-  clearToastTimer,
+  uiStore,
   type ActivePanelView,
   type PanelCtx,
-  appSnap,
-  curView,
-  monSnap,
-  setAppSnap,
-  setMonSnap,
 } from './ctx.ts';
 import { initAppearanceCtrl } from './appearance_ctrl.ts';
 import { initHomeCards } from './home_cards.ts';
@@ -104,18 +65,18 @@ function initPanelUi(): void {
   let reauthNoticed = false;
 
   const renderSnapshot = (snap: AppStateSnapshot) => {
-    setAppSnap(snap);
+    appStore.set(snap);
     const cfg = snap.config;
-    applyLook(cfg.appearance ?? DEFAULT_APPEARANCE_CONFIG, snap.theme);
-    renderSetSnap(snap);
+    appearanceCtrl.applyLook(cfg.appearance ?? DEFAULT_APPEARANCE_CONFIG, snap.theme);
+    settingsCtrl.renderSetSnap(snap);
     setHid('temp-dir-banner', !snap.running_in_temp);
-    applyMods((cfg.monitor ?? DEFAULT_MONITOR_CONFIG).home_modules ?? DEFAULT_HOME_MODULE_PREFS);
-    renderModPrefs();
-    syncWinBehav(cfg.window_behavior ?? 'normal');
-    renderWs(snap);
-    syncSkinUi(cfg.skin || 'prism');
-    syncBallToggle(cfg.show_ball);
-    syncBallSize(cfg.ball_size);
+    homeCtrl.applyMods((cfg.monitor ?? DEFAULT_MONITOR_CONFIG).home_modules ?? DEFAULT_HOME_MODULE_PREFS);
+    homeCtrl.renderModPrefs();
+    appearanceCtrl.syncWinBehav(cfg.window_behavior ?? 'normal');
+    bridgeCtrl.renderWs(snap);
+    appearanceCtrl.syncSkinUi(cfg.skin || 'prism');
+    appearanceCtrl.syncBallToggle(cfg.show_ball);
+    appearanceCtrl.syncBallSize(cfg.ball_size);
 
     const appVer = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.3.0';
     const verText = snap.is_portable ? `智枢 v${appVer}（绿色便携）` : `智枢 v${appVer}`;
@@ -140,12 +101,12 @@ function initPanelUi(): void {
       s.wsId = null;
       s.wsName = null;
     }
-    renderConn();
-    renderOver();
-    renderSess();
-    renderToolboxes();
-    syncSkinBtn();
-    invRules(snap.active_workspace_id);
+    bridgeCtrl.renderConn();
+    homeCtrl.renderOver();
+    homeCtrl.renderSess();
+    routerCtrl.renderToolboxes();
+    appearanceCtrl.syncSkinBtn();
+    settingsCtrl.invRules(snap.active_workspace_id);
   };
 
   const commit = (snap: AppStateSnapshot) => {
@@ -163,9 +124,9 @@ function initPanelUi(): void {
   const runSnap = (p: Promise<AppStateSnapshot>, msg?: string, errPrefix?: string) =>
     void p.then(commit).then(() => { if (msg) toast(msg); }).catch(errPrefix ? failMsg(errPrefix) : fail);
 
-  const refreshAll = () => Promise.allSettled([refresh(), refreshSess(), loadCps()]);
+  const refreshAll = () => Promise.allSettled([refresh(), homeCtrl.refreshSess(), homeCtrl.loadCps()]);
 
-  regCore(runSnap, commit, refresh, refreshAll);
+  registerCoreCtrl({ runSnap, commit, refresh, refreshAll });
   const ctx: PanelCtx = { shell, modulesFlow, heroTokens, s, unlisteners };
 
   initAppearanceCtrl(ctx);
@@ -174,7 +135,7 @@ function initPanelUi(): void {
   initSubviewRouter(ctx);
   initSettingsCtrl(ctx);
 
-  const switchPanelView = (v: ActivePanelView) => goView(v);
+  const switchPanelView = (v: ActivePanelView) => routerCtrl.goView(v);
   onClick('cloud-conn-banner', () => switchPanelView('sessions'));
   evOn(byId('cloud-conn-banner'), 'keydown', (e: KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -198,16 +159,16 @@ function initPanelUi(): void {
     if (pendingAppearance) {
       const p = pendingAppearance;
       pendingAppearance = null;
-      applyLook(p.appearance, p.theme);
+      appearanceCtrl.applyLook(p.appearance, p.theme);
     }
     if (dirtyMonitor) {
       dirtyMonitor = false;
-      renderMon(monSnap);
+      homeCtrl.renderMon(quotaStore.getSnap());
     }
     if (dirtyToken) {
       dirtyToken = false;
-      renderOver();
-      renderHeat();
+      homeCtrl.renderOver();
+      homeCtrl.renderHeat();
     }
     if (dirtyState) {
       dirtyState = false;
@@ -215,9 +176,9 @@ function initPanelUi(): void {
     }
     if (dirtySessions) {
       dirtySessions = false;
-      quiet(refreshSess());
+      quiet(homeCtrl.refreshSess());
     }
-    renderConn();
+    bridgeCtrl.renderConn();
   };
 
   const scheduleActivityRefresh = (withSessions: boolean) => {
@@ -225,61 +186,64 @@ function initPanelUi(): void {
     activityRefreshTimer = window.setTimeout(() => {
       activityRefreshTimer = null;
       quiet(refresh());
-      if (withSessions) quiet(refreshSess());
+      if (withSessions) quiet(homeCtrl.refreshSess());
     }, 350);
   };
 
-  trackUnlisten(listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => syncSkinBtn()));
+  trackUnlisten(listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => appearanceCtrl.syncSkinBtn()));
   trackUnlisten(listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, (ev) => {
+    const snap = appStore.get();
     if (ev?.skin && !document.hidden) {
-      if (appSnap) appSnap.config.skin = ev.skin;
-      syncSkinUi(ev.skin);
+      if (snap) snap.config.skin = ev.skin;
+      appearanceCtrl.syncSkinUi(ev.skin);
     }
     if (
-      appSnap &&
-      (appSnap.kill_switched !== ev.kill_switched ||
-        appSnap.config.skin !== ev.skin ||
-        (ev.workspace_trusted !== undefined && Boolean(appSnap.workspace_trusted) !== ev.workspace_trusted) ||
-        (ev.workspace_full_auto !== undefined && Boolean(appSnap.workspace_full_auto) !== ev.workspace_full_auto))
+      snap &&
+      (snap.kill_switched !== ev.kill_switched ||
+        snap.config.skin !== ev.skin ||
+        (ev.workspace_trusted !== undefined && Boolean(snap.workspace_trusted) !== ev.workspace_trusted) ||
+        (ev.workspace_full_auto !== undefined && Boolean(snap.workspace_full_auto) !== ev.workspace_full_auto))
     ) {
-      appSnap.kill_switched = ev.kill_switched;
-      appSnap.config.skin = ev.skin;
-      if (ev.workspace_trusted !== undefined) appSnap.workspace_trusted = ev.workspace_trusted;
-      if (ev.workspace_full_auto !== undefined) appSnap.workspace_full_auto = ev.workspace_full_auto;
+      snap.kill_switched = ev.kill_switched;
+      snap.config.skin = ev.skin;
+      if (ev.workspace_trusted !== undefined) snap.workspace_trusted = ev.workspace_trusted;
+      if (ev.workspace_full_auto !== undefined) snap.workspace_full_auto = ev.workspace_full_auto;
       if (document.hidden) { dirtyState = true; return; }
-      renderTun(appSnap.tunnel_state, ev.kill_switched, appSnap);
+      bridgeCtrl.renderTun(snap.tunnel_state, ev.kill_switched, snap);
       quiet(refresh());
     }
   }));
   trackUnlisten(listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (stats) => {
     s.tok = stats;
     if (document.hidden) { dirtyToken = true; return; }
-    renderOver();
-    renderHeat();
+    homeCtrl.renderOver();
+    homeCtrl.renderHeat();
   }));
-  trackUnlisten(listenEvent<RemoteConfigState>(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, (rc) => applyRc(rc)));
+  trackUnlisten(listenEvent<RemoteConfigState>(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, (rc) => bridgeCtrl.applyRc(rc)));
   trackUnlisten(listenEvent<void>(TAURI_EVENTS.MCP_UNAUTHORIZED, () => {
     setHid('mcp-401-banner', false);
-    onHub401();
+    routerCtrl.onHub401();
     toast('检测到云电脑还在用旧地址重连，点上方按钮复制最新地址去替换');
   }));
   trackUnlisten(listenEvent<McpClientConnectedEvent>(TAURI_EVENTS.MCP_CLIENT_CONNECTED, (ev) => {
     if (!ev?.workspace_id) return;
+    const snap = appStore.get();
     s.wsId = ev.workspace_id;
-    s.wsName = ev.workspace_name || basenameOfPath(appSnap?.config.active_workspace);
-    if (appSnap) {
-      appSnap.last_mcp_connected = ev;
-      appSnap.cloud_connected = true;
-      appSnap.last_cloud_workspace_name = s.wsName;
+    s.wsName = ev.workspace_name || basenameOfPath(snap?.config.active_workspace);
+    if (snap) {
+      snap.last_mcp_connected = ev;
+      snap.cloud_connected = true;
+      snap.last_cloud_workspace_name = s.wsName;
     }
-    if (!document.hidden) renderConn();
+    if (!document.hidden) bridgeCtrl.renderConn();
   }));
   trackUnlisten(listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (st) => {
-    if (appSnap) {
-      appSnap.tunnel_state = st;
-      if (!document.hidden) renderTun(st, appSnap.kill_switched, appSnap);
+    const snap = appStore.get();
+    if (snap) {
+      snap.tunnel_state = st;
+      if (!document.hidden) bridgeCtrl.renderTun(st, snap.kill_switched, snap);
     }
-    onHubTun(st);
+    routerCtrl.onHubTun(st);
     if (document.hidden) { dirtyState = true; return; }
     if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
     tunnelRefreshTimer = window.setTimeout(() => { tunnelRefreshTimer = null; quiet(refresh()); }, 180);
@@ -295,64 +259,66 @@ function initPanelUi(): void {
     if (wsId && s.wsId && wsId !== s.wsId) {
       s.wsId = null;
       s.wsName = null;
-      if (!document.hidden) renderConn();
+      if (!document.hidden) bridgeCtrl.renderConn();
     }
     if (document.hidden) { dirtyState = true; dirtySessions = true; return; }
     scheduleActivityRefresh(true);
-    quiet(loadCps());
+    quiet(homeCtrl.loadCps());
   }));
   trackUnlisten(listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
-    closeMenus();
+    settingsCtrl.closeMenus();
     if (
       target === 'hub-wizard' || target === 'hub-services' || target === 'hub-qr' ||
       target === 'hub-wechat' || target === 'hub-gemini' || target === 'hub-phone'
     ) {
-      closeSetDrawer();
-      closeMenuEd();
+      settingsCtrl.closeSetDrawer();
+      settingsCtrl.closeMenuEd();
       const tab = target === 'hub-services' || target === 'hub-qr' ? 'apps'
         : target === 'hub-wechat' ? 'wechat'
         : target === 'hub-gemini' ? 'gemini'
         : target === 'hub-phone' ? 'phone'
         : 'home';
-      openHub(tab);
+      routerCtrl.openHub(tab);
       return;
     }
-    closeHub();
-    if (target === 'ball-menu-editor') { closeSetDrawer(); openMenuEd(); return; }
-    if (target === 'pick-orb-image') { pickOrbImg(); return; }
-    closeMenuEd();
-    openSetDrawer();
+    routerCtrl.closeHub();
+    if (target === 'ball-menu-editor') { settingsCtrl.closeSetDrawer(); settingsCtrl.openMenuEd(); return; }
+    if (target === 'pick-orb-image') { appearanceCtrl.pickOrbImg(); return; }
+    settingsCtrl.closeMenuEd();
+    settingsCtrl.openSetDrawer();
   }));
   trackUnlisten(listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {
-    if (document.hidden) { setMonSnap(snap); dirtyMonitor = true; return; }
-    renderMon(snap);
+    if (document.hidden) { quotaStore.setSnap(snap); dirtyMonitor = true; return; }
+    homeCtrl.renderMon(snap);
   }));
   trackUnlisten(listenEvent<BallPrefsPayload>(TAURI_EVENTS.BALL_PREFS_UPDATED, (p) => {
     if (p?.ball_size) {
-      syncBallSize(p.ball_size);
-      if (appSnap) appSnap.config.ball_size = p.ball_size;
+      appearanceCtrl.syncBallSize(p.ball_size);
+      const snap = appStore.get();
+      if (snap) snap.config.ball_size = p.ball_size;
     }
   }));
   trackUnlisten(listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
     const show = Boolean(visible);
     setChk(optShowBall, show);
-    syncBallToggle(show);
-    if (appSnap) appSnap.config.show_ball = show;
+    appearanceCtrl.syncBallToggle(show);
+    const snap = appStore.get();
+    if (snap) snap.config.show_ball = show;
   }));
   trackUnlisten(listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
     if (document.hidden) { pendingAppearance = payload; return; }
-    applyLook(payload.appearance, payload.theme);
+    appearanceCtrl.applyLook(payload.appearance, payload.theme);
   }));
   trackUnlisten(listenEvent<{ reason?: string }>('env-shield-tripped', (ev) => {
     toast(`通道断流保护：${ev?.reason || '出口变动'}`);
-    refreshWq(true);
+    routerCtrl.refreshWq(true);
   }));
 
   evOn(window, 'beforeunload', () => {
-    disposeLook();
-    disposeHome();
-    disposeNav();
-    stopRec();
+    appearanceCtrl.disposeLook();
+    homeCtrl.disposeHome();
+    routerCtrl.disposeNav();
+    bridgeCtrl.stopRec();
     clearToastTimer();
     if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
     if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
@@ -362,25 +328,25 @@ function initPanelUi(): void {
     }
   });
 
-  applyMods(s.mods);
-  renderModPrefs();
-  renderMon(monSnap);
-  renderWqHome();
-  renderSess();
-  renderToolboxes();
-  syncWinBehav(s.wb);
+  homeCtrl.applyMods(s.mods);
+  homeCtrl.renderModPrefs();
+  homeCtrl.renderMon(quotaStore.getSnap());
+  routerCtrl.renderWqHome();
+  homeCtrl.renderSess();
+  routerCtrl.renderToolboxes();
+  appearanceCtrl.syncWinBehav(s.wb);
 
   if (isTauriRuntime()) {
     void Promise.allSettled([
       refresh(),
-      refreshMon(false),
-      refreshWqHome(),
-      refreshHub(),
-      refreshSess(),
-      loadCps(),
-      ipc.getTokenStats().then((stats) => { s.tok = stats; renderOver(); renderHeat(); }),
+      homeCtrl.refreshMon(false),
+      routerCtrl.refreshWqHome(),
+      routerCtrl.refreshHub(),
+      homeCtrl.refreshSess(),
+      homeCtrl.loadCps(),
+      ipc.getTokenStats().then((stats) => { s.tok = stats; homeCtrl.renderOver(); homeCtrl.renderHeat(); }),
       ipc.getAutostart().then((en) => { if (optAutostart) optAutostart.checked = en; }),
-      ipc.getRemoteConfigState().then((rc) => applyRc(rc)),
+      ipc.getRemoteConfigState().then((rc) => bridgeCtrl.applyRc(rc)),
     ]);
 
     let lastRenderedDayKey = localTodayKey();
@@ -390,15 +356,16 @@ function initPanelUi(): void {
       const nowKey = localTodayKey();
       if (nowKey !== lastRenderedDayKey) {
         lastRenderedDayKey = nowKey;
-        quiet(refreshMon(false));
+        quiet(homeCtrl.refreshMon(false));
       }
     }, 60_000);
     evOn(document, 'visibilitychange', () => {
-      syncWqPoll();
-      if (document.visibilityState !== 'visible') return stopRec();
-      if (curView === 'webquota') refreshWq(true);
-      if (appSnap?.tunnel_state.phase === 'DegradedReconnecting') {
-        renderTun(appSnap.tunnel_state, appSnap.kill_switched, appSnap);
+      routerCtrl.syncWqPoll();
+      if (document.visibilityState !== 'visible') return bridgeCtrl.stopRec();
+      if (uiStore.getView() === 'webquota') routerCtrl.refreshWq(true);
+      const snap = appStore.get();
+      if (snap?.tunnel_state.phase === 'DegradedReconnecting') {
+        bridgeCtrl.renderTun(snap.tunnel_state, snap.kill_switched, snap);
       }
       const hadDirtyState = dirtyState;
       flushDeferredPanelUpdates();
@@ -407,8 +374,8 @@ function initPanelUi(): void {
       if (nowKey !== lastRenderedDayKey || nowMs - lastVisibleRefreshMs >= 45_000) {
         lastRenderedDayKey = nowKey;
         lastVisibleRefreshMs = nowMs;
-        quiet(refreshMon(false));
-        quiet(refreshHub());
+        quiet(homeCtrl.refreshMon(false));
+        quiet(routerCtrl.refreshHub());
         if (!hadDirtyState) quiet(refresh());
       }
     });

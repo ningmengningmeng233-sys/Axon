@@ -27,11 +27,10 @@ import {
   tunnelRetryDelaySeconds,
 } from './logic.ts';
 import {
-  appSnap,
+  appStore,
   buttonById,
   CH_META,
-  closeMenus,
-  commit,
+  coreCtrl,
   DISMISSED_VER_KEY,
   fail,
   failMsg,
@@ -41,17 +40,13 @@ import {
   mkBtn,
   mkBusyBtn,
   onClick,
-  onHubRc,
-  openHub,
-  openSetGroup,
-  refresh,
-  regBridge,
+  registerBridgeCtrl,
   renderTechErrorBox,
-  renderToolboxes,
-  runSnap,
+  routerCtrl,
   selectById,
   setChk,
   setHid,
+  settingsCtrl,
   setTxt,
   toast,
   type PanelCtx,
@@ -205,7 +200,10 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     }
   };
 
-  const activeMcpUrl = () => appSnap?.mcp_endpoint_url || appSnap?.mcp_local_url || '';
+  const activeMcpUrl = () => {
+    const snap = appStore.get();
+    return snap?.mcp_endpoint_url || snap?.mcp_local_url || '';
+  };
 
   const announceCopyStatus = (msg: string) => {
     const live = byId('sr-live-polite');
@@ -216,7 +214,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   const copyTextWithToast = (text: string, okMsg: string, warnLocal = true, btn?: HTMLElement | null) => {
     if (!text) return announceCopyStatus('连接地址尚未就绪');
     const seq = ++copyOpSeq;
-    const suffix = warnLocal && isLocalFallbackState(appSnap) ? '（本机地址，点「开始连接」才有公网）' : '';
+    const suffix = warnLocal && isLocalFallbackState(appStore.get()) ? '（本机地址，点「开始连接」才有公网）' : '';
     void writeClipboardText(text)
       .then((ok) => {
         if (seq !== copyOpSeq) return;
@@ -238,10 +236,11 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   const renderCloudConnBanner = () => {
     const banner = byId('cloud-conn-banner');
     if (!banner) return;
+    const snap = appStore.get();
     const tunnelAlive =
-      !appSnap?.kill_switched &&
-      (appSnap?.tunnel_state.phase !== 'Off' || appSnap?.config.tunnel_kind === 'none');
-    const sameWs = !s.wsId || !appSnap?.active_workspace_id || s.wsId === appSnap.active_workspace_id;
+      !snap?.kill_switched &&
+      (snap?.tunnel_state.phase !== 'Off' || snap?.config.tunnel_kind === 'none');
+    const sameWs = !s.wsId || !snap?.active_workspace_id || s.wsId === snap.active_workspace_id;
     if (s.wsName && tunnelAlive && sameWs) {
       banner.replaceChildren(
         mk('span', 'cloud-conn-txt', formatCloudConnectedBanner(s.wsName)),
@@ -313,7 +312,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
           if (s.rc?.force_blocked) return toast('当前版本过旧，已暂停开启新的云电脑连接');
           toast(`正在切换至${labelText}并连接…`);
           return ipc.startTunnel(nextKind).then(async (nextSt) => {
-            await refresh();
+            await coreCtrl.refresh();
             if (nextSt.phase === 'Online') copyTextWithToast(activeMcpUrl(), `已连上${labelText}并复制地址`, false);
           }).catch(failMsg('连接失败'));
         };
@@ -325,14 +324,14 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         } else if (runK === 'cloudflare') {
           if (snap?.has_ngrok_token) addBtn('改用固定域名连接', true, () => switchAndConnect('ngrok', '固定域名'));
           addBtn('改用 Tailscale 连接', !snap?.has_ngrok_token, () => switchAndConnect('tailscale', 'Tailscale'));
-          addBtn('网络自诊', false, () => openSetGroup('bridge'));
+          addBtn('网络自诊', false, () => settingsCtrl.openSetGroup('bridge'));
         } else if (runK === 'ngrok') {
           addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
-          addBtn('网络自诊', false, () => openSetGroup('bridge'));
+          addBtn('网络自诊', false, () => settingsCtrl.openSetGroup('bridge'));
         } else {
           addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
         }
-        addBtn('打开连接向导', false, () => openHub('home'));
+        addBtn('打开连接向导', false, () => routerCtrl.openHub('home'));
         if (actRow.childElementCount > 0) err.append(actRow);
       }
     }
@@ -412,7 +411,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
       pendingBtn.hidden = pendingCount <= 0;
       pendingBtn.textContent = `待确认 ${pendingCount}`;
     }
-    renderToolboxes();
+    routerCtrl.renderToolboxes();
   };
 
   const updateTunnelSubBoxes = (kind: TunnelKind) => {
@@ -437,7 +436,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   const renderExtraWorkspaces = bindExtraWorkspaces(
     buttonById('btn-add-ws'),
     byId('ws-extra-bar'),
-    () => refresh(),
+    () => coreCtrl.refresh(),
     toast,
     failMsg,
   );
@@ -507,19 +506,19 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         );
         btn.append(top, mk('span', 'ws-menu-path', bm.path));
         evOn(btn, 'click', () => {
-          closeMenus();
+          settingsCtrl.closeMenus();
           if (isCur) return;
           void ipc.switchWorkspace(bm.path, false).then(async (res) => {
             if (await completeSwitchWithConfirm(res, bm.path)) {
               toast('已切换给 AI 的文件夹');
-              await refresh();
+              await coreCtrl.refresh();
             }
           }).catch(failMsg('切换失败'));
         });
         wsSelectMenu.append(btn);
       }
       const addBtn = mkBtn('ws-menu-add', '+ 选择其他文件夹…');
-      evOn(addBtn, 'click', () => { closeMenus(); byId('btn-pick-ws')?.click(); });
+      evOn(addBtn, 'click', () => { settingsCtrl.closeMenus(); byId('btn-pick-ws')?.click(); });
       wsSelectMenu.append(addBtn);
     }
 
@@ -535,7 +534,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         evOn(revBtn, 'click', () => {
           void ipc.setWorkspaceTrust(false).then(() => {
             toast('已收回「始终允许此文件夹」');
-            return refresh();
+            return coreCtrl.refresh();
           }).catch(fail);
         });
         chip.append(mk('span', undefined, '例外：始终允许此文件夹'), revBtn);
@@ -549,7 +548,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         evOn(revBtn, 'click', () => {
           void ipc.revokeCommandPrefix(snap.active_workspace_id, prefix).then((ok) => {
             toast(ok ? `已收回「${prefix}」自动放行` : '未找到该放行规则');
-            return refresh();
+            return coreCtrl.refresh();
           }).catch(fail);
         });
         chip.append(lbl, revBtn);
@@ -593,8 +592,9 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     if (updText && rc.latest_version) updText.textContent = formatVersionUpdateText(rc.latest_version, rc.release_notes);
     if (updDlBtn) updDlBtn.hidden = !isSafeHttpUrl(rc.download_url);
 
-    if (appSnap) renderTunnelStatus(appSnap.tunnel_state, appSnap.kill_switched, appSnap);
-    onHubRc();
+    const curSnap = appStore.get();
+    if (curSnap) renderTunnelStatus(curSnap.tunnel_state, curSnap.kill_switched, curSnap);
+    routerCtrl.onHubRc();
   };
 
   const openRemoteDownload = () => {
@@ -615,7 +615,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   document.querySelectorAll<HTMLButtonElement>('.copy-preset-btn').forEach((btn) => {
     evOn(btn, 'click', () => {
       const mode = btn.dataset.copyMode;
-      closeMenus();
+      settingsCtrl.closeMenus();
       if (!isCopyMode(mode)) return;
       const url = activeMcpUrl();
       if (!url) return toast('请先点击「开始连接」');
@@ -626,7 +626,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   });
 
   onClick('btn-quick-oauth', () => {
-    closeMenus();
+    settingsCtrl.closeMenus();
     void ipc.startOAuthPairing(300).then((r) => {
       setTxt('oauth-pin-badge', `配对码: ${r.pin} (${r.expires_in_secs}s)`);
       setHid('oauth-pin-badge', false);
@@ -642,15 +642,15 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     if (!isBusy && s.rc?.force_blocked) return toast('当前版本过旧，已暂停开启新的云电脑连接，请先在顶部下载新版');
     if (isBusy) {
       btnTunnelToggle.disabled = true;
-      void ipc.stopTunnel().then(refresh).then(() => toast('已断开连接')).catch(fail).finally(() => { btnTunnelToggle.disabled = false; });
+      void ipc.stopTunnel().then(() => coreCtrl.refresh()).then(() => toast('已断开连接')).catch(fail).finally(() => { btnTunnelToggle.disabled = false; });
       return;
     }
     btnTunnelToggle.disabled = true;
     const checkedTunnel = document.querySelector<HTMLInputElement>('input[name="tunnel"]:checked')?.value;
-    const kind = isTunnelKind(checkedTunnel) ? checkedTunnel : appSnap?.config.tunnel_kind ?? 'cloudflare';
+    const kind = isTunnelKind(checkedTunnel) ? checkedTunnel : appStore.get()?.config.tunnel_kind ?? 'cloudflare';
     const unlockTimer = window.setTimeout(() => { if (btnTunnelToggle) btnTunnelToggle.disabled = false; }, 350);
     void ipc.startTunnel(kind).then(async (ts) => {
-      await refresh();
+      await coreCtrl.refresh();
       if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), '已连上并复制连接地址', false);
     }).catch(failMsg('连接失败')).finally(() => {
       window.clearTimeout(unlockTimer);
@@ -666,9 +666,9 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         holdLabel: '长按以断开',
         onConfirm: () => {
           killBtn.disabled = true;
-          const killed = Boolean(appSnap?.kill_switched);
+          const killed = Boolean(appStore.get()?.kill_switched);
           return (killed ? ipc.releaseKillSwitch() : ipc.triggerKillSwitch())
-            .then(refresh)
+            .then(() => coreCtrl.refresh())
             .then(() => toast(killed ? '已恢复云电脑连接' : '已断开，AI 暂时无法操作电脑'))
             .catch(fail)
             .finally(() => { killBtn.disabled = false; });
@@ -684,20 +684,21 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         s.sSeq += 1;
         s.lSeq += 1;
         toast('已切换给 AI 的文件夹');
-        await refresh();
+        await coreCtrl.refresh();
       }
     }).catch(failMsg('选择文件夹失败'));
   });
   onClick('btn-open-ws', () => void ipc.openPathInExplorer('workspace').catch(fail));
   onClick('btn-ws-trust', () => {
-    void ipc.setWorkspaceTrust(!(appSnap?.workspace_trusted ?? false)).then((ok) => {
+    void ipc.setWorkspaceTrust(!(appStore.get()?.workspace_trusted ?? false)).then((ok) => {
       toast(ok ? '已切为「自动批准写入」（高危红线仍弹窗）' : '已切为「写入前确认」');
-      return refresh();
+      return coreCtrl.refresh();
     }).catch(fail);
   });
   let faStretchTm: number | null = null;
   evOn(btnWsFullAuto, 'click', () => {
-    if (appSnap?.active_workspace_readonly) return toast('只读模式下不可开启全自动模式');
+    const snap = appStore.get();
+    if (snap?.active_workspace_readonly) return toast('只读模式下不可开启全自动模式');
     if (btnWsFullAuto && !window.matchMedia?.('(prefers-reduced-motion:reduce)').matches) {
       btnWsFullAuto.classList.add('is-stretch');
       if (faStretchTm !== null) window.clearTimeout(faStretchTm);
@@ -706,51 +707,52 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         faStretchTm = null;
       }, 170);
     }
-    const next = !(appSnap?.workspace_full_auto ?? false);
+    const next = !(snap?.workspace_full_auto ?? false);
     void ipc.setWorkspaceFullAuto(next).then((ok) => {
       toast(ok ? '已开启「全自动模式」（高危红线仍弹窗）' : '已切回「先确认」');
-      return refresh();
+      return coreCtrl.refresh();
     }).catch(fail);
   });
   onClick('btn-ws-readonly', () => {
-    const nextRo = !(appSnap?.active_workspace_readonly ?? false);
+    const nextRo = !(appStore.get()?.active_workspace_readonly ?? false);
     void ipc.toggleWorkspaceReadonly(nextRo).then(() => {
       toast(nextRo ? '已设为「仅只读」' : '已设为「允许写入」');
-      return refresh();
+      return coreCtrl.refresh();
     }).catch(fail);
   });
 
   const saveLegacySettings = (p: Parameters<typeof ipc.saveSettings>[0], msg?: string) => {
-    if (isTauriRuntime()) runSnap(ipc.saveSettings(p), msg);
+    if (isTauriRuntime()) coreCtrl.runSnap(ipc.saveSettings(p), msg);
   };
 
   const needsCreds = (k: TunnelKind): boolean => {
-    if (!appSnap) return false;
-    if (k === 'ngrok') return !appSnap.has_ngrok_token;
+    const snap = appStore.get();
+    if (!snap) return false;
+    if (k === 'ngrok') return !snap.has_ngrok_token;
     if (k === 'cloudflare') {
-      return appSnap.config.cf_named_tunnel && (!appSnap.has_cf_token || !appSnap.config.custom_tunnel_url);
+      return snap.config.cf_named_tunnel && (!snap.has_cf_token || !snap.config.custom_tunnel_url);
     }
-    return k === 'custom' && !appSnap.config.custom_tunnel_url;
+    return k === 'custom' && !snap.config.custom_tunnel_url;
   };
 
   const selectTunnelKind = (kind: TunnelKind, autoReconnect = true) => {
-    closeMenus();
+    settingsCtrl.closeMenus();
     updateTunnelSubBoxes(kind);
     const lbl = CH_META.find((m) => m[0] === kind)?.[1] ?? kind;
     if (needsCreds(kind)) {
       void ipc.saveSettings({ tunnel_kind: kind }).then((snap) => {
-        commit(snap);
-        openSetGroup('bridge');
+        coreCtrl.commit(snap);
+        settingsCtrl.openSetGroup('bridge');
         toast(`请先填写 ${lbl} 凭证`);
       }).catch(fail);
       return;
     }
-    if (autoReconnect && btnTunnelToggle?.dataset.busy === '1' && appSnap?.active_tunnel_kind !== kind) {
+    if (autoReconnect && btnTunnelToggle?.dataset.busy === '1' && appStore.get()?.active_tunnel_kind !== kind) {
       if (s.rc?.force_blocked) return toast('当前版本过旧，已暂停开启新的云电脑连接，请先在顶部下载新版');
       btnTunnelToggle.disabled = true;
       toast(`正在热切至 ${lbl}…`);
       void ipc.startTunnel(kind).then(async (ts) => {
-        await refresh();
+        await coreCtrl.refresh();
         if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), `已切至 ${lbl} 并复制地址`, false);
       }).catch(failMsg('切换失败')).finally(() => { btnTunnelToggle.disabled = false; });
       return;
@@ -782,7 +784,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   ] as const) evOn(el, 'input', fn);
 
   onClick('btn-save-ngrok', () => {
-    const proxyMode = resolveProxyModeForSave(selProxyMode?.value, appSnap?.config.proxy_mode ?? lastSyncedProxyMode);
+    const proxyMode = resolveProxyModeForSave(selProxyMode?.value, appStore.get()?.config.proxy_mode ?? lastSyncedProxyMode);
     const payload: SaveSettingsPayload = {
       tunnel_kind: 'ngrok',
       ngrok_authtoken: inputNgrokToken?.value.trim() || null,
@@ -830,7 +832,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     void ipc.applyLegacyImport().then((o) => {
       s.dDirty = false;
       try { localStorage.setItem('axon.v2.legacyImported', '1'); } catch {}
-      commit(o.snapshot);
+      coreCtrl.commit(o.snapshot);
       const p = [o.workspace_applied && '文件夹', o.tunnel_applied && '连接线路', o.secrets_imported && '连接密码'].filter(Boolean);
       const msg = p.length ? `已导入：${p.join('、')}` : '未发现需覆盖项';
       setTxt('legacy-preview', msg);
@@ -877,14 +879,14 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   });
   onClick('btn-401-dismiss', () => setHid('mcp-401-banner', true));
 
-  regBridge(
-    renderCloudConnBanner,
-    renderTunnelStatus,
-    stopReconnectTimer,
-    syncBridgeBarVisibility,
-    renderBridgeWorkspace,
-    copyTextWithToast,
-    applyRemoteConfigState,
-    saveLegacySettings,
-  );
+  registerBridgeCtrl({
+    renderConn: renderCloudConnBanner,
+    renderTun: renderTunnelStatus,
+    stopRec: stopReconnectTimer,
+    syncBridge: syncBridgeBarVisibility,
+    renderWs: renderBridgeWorkspace,
+    copyWithToast: copyTextWithToast,
+    applyRc: applyRemoteConfigState,
+    saveCfg: saveLegacySettings,
+  });
 }

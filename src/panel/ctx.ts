@@ -186,14 +186,14 @@ export function loadLazy<T>(
   set: (p: Promise<T | null> | null) => void,
   load: () => Promise<T>,
   errLabel: string,
-  failMsg: (prefix: string) => (err: unknown) => void,
+  failMsgFn: (prefix: string) => (err: unknown) => void,
 ): Promise<T | null> {
   return (
     get() ??
     (() => {
       const p = load().catch((err) => {
         set(null);
-        failMsg(errLabel)(err);
+        failMsgFn(errLabel)(err);
         return null;
       });
       set(p);
@@ -225,17 +225,6 @@ export interface PanelState {
   lSeq: number;
   dDirty: boolean;
 }
-
-export let appSnap: AppStateSnapshot | null = null;
-export let monSnap: MonitorSnapshot = createEmptyMonitorSnapshot('CNY');
-export let curView: ActivePanelView = 'home';
-export let curPer: UsagePeriodKey = 'today';
-export let curCur: CurrencyCode = 'CNY';
-export function setAppSnap(v: AppStateSnapshot | null): void { appSnap = v; }
-export function setMonSnap(v: MonitorSnapshot): void { monSnap = v; }
-export function setCurView(v: ActivePanelView): void { curView = v; }
-export function setCurPer(v: UsagePeriodKey): void { curPer = v; }
-export function setCurCur(v: CurrencyCode): void { curCur = v; }
 
 export interface PanelCtx {
   shell: HTMLElement;
@@ -271,14 +260,48 @@ export function createInitialPanelState(): PanelState {
   };
 }
 
+// ── Domain State Stores (zero `export let`) ──
+
+const appData: { snap: AppStateSnapshot | null } = { snap: null };
+export const appStore = {
+  get: (): AppStateSnapshot | null => appData.snap,
+  set: (v: AppStateSnapshot | null): void => { appData.snap = v; },
+};
+
+const quotaData: { snap: MonitorSnapshot; period: UsagePeriodKey; currency: CurrencyCode } = {
+  snap: createEmptyMonitorSnapshot('CNY'),
+  period: 'today',
+  currency: 'CNY',
+};
+export const quotaStore = {
+  getSnap: (): MonitorSnapshot => quotaData.snap,
+  setSnap: (v: MonitorSnapshot): void => { quotaData.snap = v; },
+  getPeriod: (): UsagePeriodKey => quotaData.period,
+  setPeriod: (v: UsagePeriodKey): void => { quotaData.period = v; },
+  getCurrency: (): CurrencyCode => quotaData.currency,
+  setCurrency: (v: CurrencyCode): void => { quotaData.currency = v; },
+};
+
+const uiData: { view: ActivePanelView } = { view: 'home' };
+export const uiStore = {
+  getView: (): ActivePanelView => uiData.view,
+  setView: (v: ActivePanelView): void => { uiData.view = v; },
+};
+
+// ── Toast Stack ──
+
 interface ToastItem { el: HTMLElement; tm: number | null; t0: number; left: number; gone: boolean; }
 const toastQueue: ToastItem[] = [];
-let toastOpen = false, toastPaused = false, toastLeaveTm: number | null = null;
+const toastState: { open: boolean; paused: boolean; leaveTm: number | null } = {
+  open: false,
+  paused: false,
+  leaveTm: null,
+};
 
 export function clearToastTimer(): void {
-  if (toastLeaveTm !== null) { window.clearTimeout(toastLeaveTm); toastLeaveTm = null; }
+  if (toastState.leaveTm !== null) { window.clearTimeout(toastState.leaveTm); toastState.leaveTm = null; }
   for (const t of toastQueue) { if (t.tm !== null) window.clearTimeout(t.tm); t.gone = true; t.el.remove(); }
-  toastQueue.length = 0; toastOpen = false; toastPaused = false;
+  toastQueue.length = 0; toastState.open = false; toastState.paused = false;
   const host = byId('toast-bar');
   if (host) { host.hidden = true; host.classList.remove('is-paused'); }
 }
@@ -303,11 +326,11 @@ function layoutToasts(host: HTMLElement): void {
   const live = toastQueue.filter((t) => !t.gone), n = live.length;
   live.forEach((t, k) => {
     const i = n - 1 - k, h = t.el.offsetHeight || 40;
-    t.el.style.setProperty('--ty', `${toastOpen ? -i * (h + 8) : -i * 9}px`);
-    t.el.style.setProperty('--ts', (toastOpen ? 1 : 1 - i * 0.045).toFixed(3));
+    t.el.style.setProperty('--ty', `${toastState.open ? -i * (h + 8) : -i * 9}px`);
+    t.el.style.setProperty('--ts', (toastState.open ? 1 : 1 - i * 0.045).toFixed(3));
     t.el.style.setProperty('--to', i < 3 ? '1' : '0');
     t.el.style.zIndex = String(20 - i);
-    t.el.classList.toggle('is-back', !toastOpen && i > 0);
+    t.el.classList.toggle('is-back', !toastState.open && i > 0);
   });
   host.hidden = n === 0;
 }
@@ -325,18 +348,18 @@ function dismissToast(t: ToastItem, host: HTMLElement): void {
 function startToastTimer(t: ToastItem, host: HTMLElement): void {
   if (t.tm !== null) window.clearTimeout(t.tm);
   t.t0 = Date.now();
-  if (!toastPaused) t.tm = window.setTimeout(() => dismissToast(t, host), t.left);
+  if (!toastState.paused) t.tm = window.setTimeout(() => dismissToast(t, host), t.left);
 }
 
 export function toast(msg: string): void {
   const host = byId('toast-bar');
   if (!host) return;
-  host.className = `toast-stack${toastPaused ? ' is-paused' : ''}`;
+  host.className = `toast-stack${toastState.paused ? ' is-paused' : ''}`;
   if (!host.dataset.stackBound) {
     host.dataset.stackBound = '1';
     const setOpen = (v: boolean) => {
-      if (toastOpen === v) return;
-      toastOpen = v; toastPaused = v; host.classList.toggle('is-paused', v);
+      if (toastState.open === v) return;
+      toastState.open = v; toastState.paused = v; host.classList.toggle('is-paused', v);
       for (const it of toastQueue) {
         if (it.gone) continue;
         if (v) { if (it.tm !== null) { window.clearTimeout(it.tm); it.tm = null; } it.left = Math.max(600, it.left - (Date.now() - it.t0)); }
@@ -344,8 +367,8 @@ export function toast(msg: string): void {
       }
       layoutToasts(host);
     };
-    evOn(host, 'pointerenter', () => { if (toastLeaveTm !== null) { window.clearTimeout(toastLeaveTm); toastLeaveTm = null; } setOpen(true); });
-    evOn(host, 'pointerleave', () => { if (toastLeaveTm !== null) window.clearTimeout(toastLeaveTm); toastLeaveTm = window.setTimeout(() => { if (!host.contains(document.activeElement)) setOpen(false); }, 120); });
+    evOn(host, 'pointerenter', () => { if (toastState.leaveTm !== null) { window.clearTimeout(toastState.leaveTm); toastState.leaveTm = null; } setOpen(true); });
+    evOn(host, 'pointerleave', () => { if (toastState.leaveTm !== null) window.clearTimeout(toastState.leaveTm); toastState.leaveTm = window.setTimeout(() => { if (!host.contains(document.activeElement)) setOpen(false); }, 120); });
     evOn(host, 'focusin', () => setOpen(true));
     evOn(host, 'focusout', (e: FocusEvent) => { if (!host.contains(e.relatedTarget as Node | null)) setOpen(false); });
   }
@@ -373,189 +396,212 @@ export function failMsg(prefix: string): (err: unknown) => void {
 }
 
 export function isStale(reqWsId: string): boolean {
-  return Boolean(reqWsId && appSnap?.active_workspace_id && appSnap.active_workspace_id !== reqWsId);
+  const activeWsId = appStore.get()?.active_workspace_id;
+  return Boolean(reqWsId && activeWsId && activeWsId !== reqWsId);
 }
 export async function confirmUndo(ev: MouseEvent, msg: string, title: string, op: () => Promise<void>, errPrefix: string): Promise<void> {
   ev.stopPropagation();
   if (!(await askConfirm(msg, title))) return;
-  void op().then(() => refreshAll()).catch(failMsg(errPrefix));
+  void op().then(() => coreCtrl.refreshAll()).catch(failMsg(errPrefix));
 }
 
-export let runSnap!: (p: Promise<AppStateSnapshot>, msg?: string, errPrefix?: string) => void;
-export let commit!: (snap: AppStateSnapshot) => void;
-export let refresh!: () => Promise<void>;
-export let refreshAll!: () => Promise<PromiseSettledResult<unknown>[]>;
-export function regCore(
-  rSnap: typeof runSnap,
-  cmt: typeof commit,
-  ref: typeof refresh,
-  refAll: typeof refreshAll,
-): void {
-  runSnap = rSnap;
-  commit = cmt;
-  refresh = ref;
-  refreshAll = refAll;
+// ── Domain Controller Registries (init-order independent, safe defaults) ──
+
+function assignCtrl<T extends object>(target: T, patch: Partial<T>): void {
+  for (const key of Object.keys(patch) as Array<keyof T>) {
+    const val = patch[key];
+    if (val !== undefined) target[key] = val;
+  }
 }
 
-export let applyLook!: (partial: Partial<AppearanceConfig>, themeHint?: AppStateSnapshot['theme']) => AppearanceConfig;
-export let applyPreset!: (preset: ThemePreset) => void;
-export let syncSkinUi!: (skinId: string) => void;
-export let syncSkinBtn!: () => void;
-export let syncBallSize!: (raw?: string | null) => void;
-export let syncBallToggle!: (show: boolean) => void;
-export let syncWinBehav!: (behavior: WindowBehavior) => void;
-export let pickOrbImg!: () => void;
-export let disposeLook!: () => void;
-export function regAppearance(
-  a: typeof applyLook,
-  b: typeof applyPreset,
-  c: typeof syncSkinUi,
-  d: typeof syncSkinBtn,
-  e: typeof syncBallSize,
-  f: typeof syncBallToggle,
-  g: typeof syncWinBehav,
-  h: typeof pickOrbImg,
-  i: typeof disposeLook,
-): void {
-  applyLook = a; applyPreset = b; syncSkinUi = c; syncSkinBtn = d; syncBallSize = e;
-  syncBallToggle = f; syncWinBehav = g; pickOrbImg = h; disposeLook = i;
-}
+const noop = (): void => {};
+const noopAsync = async (): Promise<void> => {};
 
-export let applyMods!: (prefs: ReadonlyArray<HomeModulePref>) => void;
-export let renderModPrefs!: () => void;
-export let renderHeat: () => void = () => {};
-export let renderMonBar!: () => void;
-export let syncCur!: () => void;
-export let renderOver: () => void = () => {};
-export let renderLim: () => void = () => {};
-export let renderCli: () => void = () => {};
-export let renderSess!: () => void;
-export let renderCreds!: () => void;
-export let renderMon!: (snap: MonitorSnapshot) => void;
-export let applyCur!: (next: CurrencyCode) => void;
-export let refreshMon!: (force?: boolean) => Promise<void>;
-export let refreshSess!: () => Promise<void>;
-export let forceScan!: () => void;
-export let loadCps!: (showError?: boolean) => Promise<void>;
-export let disposeHome!: () => void;
-export function regHome(
-  a: typeof applyMods,
-  b: typeof renderModPrefs,
-  c: typeof renderHeat,
-  d: typeof renderMonBar,
-  e: typeof syncCur,
-  f: typeof renderOver,
-  g: typeof renderLim,
-  h: typeof renderCli,
-  i: typeof renderSess,
-  j: typeof renderCreds,
-  k: typeof renderMon,
-  l: typeof applyCur,
-  m: typeof refreshMon,
-  n: typeof refreshSess,
-  o: typeof forceScan,
-  p: typeof loadCps,
-  q: typeof disposeHome,
-): void {
-  applyMods = a; renderModPrefs = b; renderHeat = c; renderMonBar = d; syncCur = e; renderOver = f;
-  renderLim = g; renderCli = h; renderSess = i; renderCreds = j; renderMon = k; applyCur = l;
-  refreshMon = m; refreshSess = n; forceScan = o; loadCps = p; disposeHome = q;
+export interface CoreCtrl {
+  runSnap: (p: Promise<AppStateSnapshot>, msg?: string, errPrefix?: string) => void;
+  commit: (snap: AppStateSnapshot) => void;
+  refresh: () => Promise<void>;
+  refreshAll: () => Promise<PromiseSettledResult<unknown>[]>;
 }
+const defaultCoreCtrl = (): CoreCtrl => ({
+  runSnap: (p) => { void p.catch(noop); },
+  commit: noop,
+  refresh: noopAsync,
+  refreshAll: async () => [],
+});
+export const coreCtrl: CoreCtrl = defaultCoreCtrl();
+export function registerCoreCtrl(patch: Partial<CoreCtrl>): void { assignCtrl(coreCtrl, patch); }
 
-export let renderConn!: () => void;
-export let renderTun!: (st: TunnelState, kill: boolean, snap: AppStateSnapshot | null) => void;
-export let stopRec!: () => void;
-export let syncBridge!: () => void;
-export let renderWs!: (snap: AppStateSnapshot) => void;
-export let copyWithToast!: (text: string, okMsg: string, warnLocal?: boolean, btn?: HTMLElement | null) => void;
-export let applyRc!: (rc: RemoteConfigState) => void;
-export let saveCfg!: (p: Parameters<typeof ipc.saveSettings>[0], msg?: string) => void;
-export function regBridge(
-  a: typeof renderConn,
-  b: typeof renderTun,
-  c: typeof stopRec,
-  d: typeof syncBridge,
-  e: typeof renderWs,
-  f: typeof copyWithToast,
-  g: typeof applyRc,
-  h: typeof saveCfg,
-): void {
-  renderConn = a; renderTun = b; stopRec = c; syncBridge = d;
-  renderWs = e; copyWithToast = f; applyRc = g; saveCfg = h;
+export interface AppearanceCtrl {
+  applyLook: (partial: Partial<AppearanceConfig>, themeHint?: AppStateSnapshot['theme']) => AppearanceConfig;
+  applyPreset: (preset: ThemePreset) => void;
+  syncSkinUi: (skinId: string) => void;
+  syncSkinBtn: () => void;
+  syncBallSize: (raw?: string | null) => void;
+  syncBallToggle: (show: boolean) => void;
+  syncWinBehav: (behavior: WindowBehavior) => void;
+  pickOrbImg: () => void;
+  disposeLook: () => void;
 }
+const defaultAppearanceCtrl = (): AppearanceCtrl => ({
+  applyLook: (partial) => ({ ...DEFAULT_APPEARANCE_CONFIG, ...partial }),
+  applyPreset: noop,
+  syncSkinUi: noop,
+  syncSkinBtn: noop,
+  syncBallSize: noop,
+  syncBallToggle: noop,
+  syncWinBehav: noop,
+  pickOrbImg: noop,
+  disposeLook: noop,
+});
+export const appearanceCtrl: AppearanceCtrl = defaultAppearanceCtrl();
+export function registerAppearanceCtrl(patch: Partial<AppearanceCtrl>): void { assignCtrl(appearanceCtrl, patch); }
 
-export let withAnalytics!: (fn: (m: AnalyticsMod) => void) => void;
-export let renderToolboxes: () => void = () => {};
-export let renderWqHome!: () => void;
-export let refreshWqHome!: () => Promise<void>;
-export let refreshHub!: () => Promise<void>;
-export let syncWqPoll!: () => void;
-export let refreshWq!: (silent?: boolean) => void;
-export let openTrends!: () => void;
-export let renderSub: () => void = () => {};
-export let goView!: (view: ActivePanelView) => void;
-export let openHub!: (tab?: HubTabId) => void;
-export let closeHub!: () => void;
-export let isHubOpen!: () => boolean;
-export let onHubTun!: (st: TunnelState) => void;
-export let onHubRc!: () => void;
-export let onHub401!: () => void;
-export let ensureEng!: (forceRefresh?: boolean) => void;
-export let exportDiag!: () => Promise<void>;
-export let cmdToggle!: () => void;
-export let cmdIsOpen!: () => boolean;
-export let cmdClose!: () => void;
-export let disposeNav!: () => void;
-export function regRouter(
-  a: typeof withAnalytics,
-  b: typeof renderToolboxes,
-  c: typeof renderWqHome,
-  d: typeof refreshWqHome,
-  e: typeof refreshHub,
-  f: typeof syncWqPoll,
-  g: typeof refreshWq,
-  h: typeof openTrends,
-  i: typeof renderSub,
-  j: typeof goView,
-  k: typeof openHub,
-  l: typeof closeHub,
-  m: typeof isHubOpen,
-  n: typeof onHubTun,
-  o: typeof onHubRc,
-  p: typeof onHub401,
-  q: typeof ensureEng,
-  r: typeof exportDiag,
-  t: typeof cmdToggle,
-  u: typeof cmdIsOpen,
-  v: typeof cmdClose,
-  w: typeof disposeNav,
-): void {
-  withAnalytics = a; renderToolboxes = b; renderWqHome = c; refreshWqHome = d; refreshHub = e;
-  syncWqPoll = f; refreshWq = g; openTrends = h; renderSub = i; goView = j; openHub = k;
-  closeHub = l; isHubOpen = m; onHubTun = n; onHubRc = o; onHub401 = p; ensureEng = q;
-  exportDiag = r; cmdToggle = t; cmdIsOpen = u; cmdClose = v; disposeNav = w;
+export interface HomeCtrl {
+  applyMods: (prefs: ReadonlyArray<HomeModulePref>) => void;
+  renderModPrefs: () => void;
+  renderHeat: () => void;
+  renderMonBar: () => void;
+  syncCur: () => void;
+  renderOver: () => void;
+  renderLim: () => void;
+  renderCli: () => void;
+  renderSess: () => void;
+  renderCreds: () => void;
+  renderMon: (snap: MonitorSnapshot) => void;
+  applyCur: (next: CurrencyCode) => void;
+  refreshMon: (force?: boolean) => Promise<void>;
+  refreshSess: () => Promise<void>;
+  forceScan: () => void;
+  loadCps: (showError?: boolean) => Promise<void>;
+  disposeHome: () => void;
 }
+const defaultHomeCtrl = (): HomeCtrl => ({
+  applyMods: noop,
+  renderModPrefs: noop,
+  renderHeat: noop,
+  renderMonBar: noop,
+  syncCur: noop,
+  renderOver: noop,
+  renderLim: noop,
+  renderCli: noop,
+  renderSess: noop,
+  renderCreds: noop,
+  renderMon: noop,
+  applyCur: noop,
+  refreshMon: noopAsync,
+  refreshSess: noopAsync,
+  forceScan: noop,
+  loadCps: noopAsync,
+  disposeHome: noop,
+});
+export const homeCtrl: HomeCtrl = defaultHomeCtrl();
+export function registerHomeCtrl(patch: Partial<HomeCtrl>): void { assignCtrl(homeCtrl, patch); }
 
-export let closeMenus: () => void = () => {};
-export let openSetDrawer!: () => void;
-export let closeSetDrawer!: () => void;
-export let syncSetSplit: (groupId?: string) => void = () => {};
-export let openSetGroup!: (groupId: string) => void;
-export let openMenuEd!: () => void;
-export let closeMenuEd!: () => void;
-export let renderSetSnap!: (snap: AppStateSnapshot) => void;
-export let invRules!: (wsId: string) => void;
-export function regSettings(
-  a: typeof closeMenus,
-  b: typeof openSetDrawer,
-  c: typeof closeSetDrawer,
-  d: typeof syncSetSplit,
-  e: typeof openSetGroup,
-  f: typeof openMenuEd,
-  g: typeof closeMenuEd,
-  h: typeof renderSetSnap,
-  i: typeof invRules,
-): void {
-  closeMenus = a; openSetDrawer = b; closeSetDrawer = c; syncSetSplit = d;
-  openSetGroup = e; openMenuEd = f; closeMenuEd = g; renderSetSnap = h; invRules = i;
+export interface BridgeCtrl {
+  renderConn: () => void;
+  renderTun: (st: TunnelState, kill: boolean, snap: AppStateSnapshot | null) => void;
+  stopRec: () => void;
+  syncBridge: () => void;
+  renderWs: (snap: AppStateSnapshot) => void;
+  copyWithToast: (text: string, okMsg: string, warnLocal?: boolean, btn?: HTMLElement | null) => void;
+  applyRc: (rc: RemoteConfigState) => void;
+  saveCfg: (p: Parameters<typeof ipc.saveSettings>[0], msg?: string) => void;
+}
+const defaultBridgeCtrl = (): BridgeCtrl => ({
+  renderConn: noop,
+  renderTun: noop,
+  stopRec: noop,
+  syncBridge: noop,
+  renderWs: noop,
+  copyWithToast: noop,
+  applyRc: noop,
+  saveCfg: noop,
+});
+export const bridgeCtrl: BridgeCtrl = defaultBridgeCtrl();
+export function registerBridgeCtrl(patch: Partial<BridgeCtrl>): void { assignCtrl(bridgeCtrl, patch); }
+
+export interface RouterCtrl {
+  withAnalytics: (fn: (m: AnalyticsMod) => void) => void;
+  renderToolboxes: () => void;
+  renderWqHome: () => void;
+  refreshWqHome: () => Promise<void>;
+  refreshHub: () => Promise<void>;
+  syncWqPoll: () => void;
+  refreshWq: (silent?: boolean) => void;
+  openTrends: () => void;
+  renderSub: () => void;
+  goView: (view: ActivePanelView) => void;
+  openHub: (tab?: HubTabId) => void;
+  closeHub: () => void;
+  isHubOpen: () => boolean;
+  onHubTun: (st: TunnelState) => void;
+  onHubRc: () => void;
+  onHub401: () => void;
+  ensureEng: (forceRefresh?: boolean) => void;
+  exportDiag: () => Promise<void>;
+  cmdToggle: () => void;
+  cmdIsOpen: () => boolean;
+  cmdClose: () => void;
+  disposeNav: () => void;
+}
+const defaultRouterCtrl = (): RouterCtrl => ({
+  withAnalytics: noop,
+  renderToolboxes: noop,
+  renderWqHome: noop,
+  refreshWqHome: noopAsync,
+  refreshHub: noopAsync,
+  syncWqPoll: noop,
+  refreshWq: noop,
+  openTrends: noop,
+  renderSub: noop,
+  goView: noop,
+  openHub: noop,
+  closeHub: noop,
+  isHubOpen: () => false,
+  onHubTun: noop,
+  onHubRc: noop,
+  onHub401: noop,
+  ensureEng: noop,
+  exportDiag: noopAsync,
+  cmdToggle: noop,
+  cmdIsOpen: () => false,
+  cmdClose: noop,
+  disposeNav: noop,
+});
+export const routerCtrl: RouterCtrl = defaultRouterCtrl();
+export function registerRouterCtrl(patch: Partial<RouterCtrl>): void { assignCtrl(routerCtrl, patch); }
+
+export interface SettingsCtrl {
+  closeMenus: () => void;
+  openSetDrawer: () => void;
+  closeSetDrawer: () => void;
+  syncSetSplit: (groupId?: string) => void;
+  openSetGroup: (groupId: string) => void;
+  openMenuEd: () => void;
+  closeMenuEd: () => void;
+  renderSetSnap: (snap: AppStateSnapshot) => void;
+  invRules: (wsId: string) => void;
+}
+const defaultSettingsCtrl = (): SettingsCtrl => ({
+  closeMenus: noop,
+  openSetDrawer: noop,
+  closeSetDrawer: noop,
+  syncSetSplit: noop,
+  openSetGroup: noop,
+  openMenuEd: noop,
+  closeMenuEd: noop,
+  renderSetSnap: noop,
+  invRules: noop,
+});
+export const settingsCtrl: SettingsCtrl = defaultSettingsCtrl();
+export function registerSettingsCtrl(patch: Partial<SettingsCtrl>): void { assignCtrl(settingsCtrl, patch); }
+
+export function resetPanelCtrls(): void {
+  assignCtrl(coreCtrl, defaultCoreCtrl());
+  assignCtrl(appearanceCtrl, defaultAppearanceCtrl());
+  assignCtrl(homeCtrl, defaultHomeCtrl());
+  assignCtrl(bridgeCtrl, defaultBridgeCtrl());
+  assignCtrl(routerCtrl, defaultRouterCtrl());
+  assignCtrl(settingsCtrl, defaultSettingsCtrl());
 }

@@ -4214,7 +4214,17 @@ test('custom API plan IPC signatures, helpers, and browser_push/panel UI contrac
   const { applyTestResultToDraft, buildCustomPlanId, createEmptyCustomPlan } = await import('./home_cards.ts');
   const typesSrc = readFileSync(new URL('../shared/ipc/types.ts', import.meta.url), 'utf8');
   const clientSrc = readFileSync(new URL('../shared/ipc/client.ts', import.meta.url), 'utf8');
-  const homeCardsSrc = readFileSync(new URL('./home_cards.ts', import.meta.url), 'utf8');
+  const homeCardFiles = [
+    'home_cards.ts',
+    'home_cards_order.ts',
+    'home_cards_render.ts',
+    'home_cards_limits.ts',
+    'home_cards_sessions.ts',
+    'home_creds_form.ts',
+    'home_custom_plans.ts',
+  ];
+  const homeCardsSources = homeCardFiles.map((f) => readFileSync(new URL(`./${f}`, import.meta.url), 'utf8'));
+  const homeCardsSrc = homeCardsSources.join('\n');
   const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
 
   for (const method of [
@@ -4230,7 +4240,7 @@ test('custom API plan IPC signatures, helpers, and browser_push/panel UI contrac
   assert.match(clientSrc, /delete_custom_api_plan[\s\S]*planId/);
   assert.match(clientSrc, /test_custom_api_plan[\s\S]*curlText/);
 
-  for (const src of [typesSrc, clientSrc, homeCardsSrc]) {
+  for (const src of [typesSrc, clientSrc, ...homeCardsSources]) {
     assert.doesNotMatch(src, /\bany\b|@ts-ignore/);
   }
   assert.doesNotMatch(typesSrc, /CustomApiPlan(?:Mode|AuthKind|Unit)\s*\|\s*string/);
@@ -4432,7 +4442,7 @@ test('console_url guard, home 控制台/移除 buttons, and settings 快捷预�
       return el;
     };
 
-    const prevSnap = ctxMod.monSnap;
+    const prevSnap = ctxMod.quotaStore.getSnap();
     try {
       globals.Option = StubOption;
       globals.HTMLSelectElement = FakeDomNode;
@@ -4492,9 +4502,9 @@ test('console_url guard, home 控制台/移除 buttons, and settings 快捷预�
           console_url: 'javascript:alert(1)',
         },
       ];
-      ctxMod.setMonSnap(snap);
-      ctxMod.renderLim();
-      ctxMod.renderCreds();
+      ctxMod.quotaStore.setSnap(snap);
+      ctxMod.homeCtrl.renderLim();
+      ctxMod.homeCtrl.renderCreds();
 
       const walk = (n: FakeDomNode): FakeDomNode[] => [n, ...n.children.flatMap(walk)];
       const limitNodes = walk(limitsList);
@@ -4560,7 +4570,7 @@ test('console_url guard, home 控制台/移除 buttons, and settings 快捷预�
       await new Promise((r) => setTimeout(r, 5));
       assert.equal(openedUrls.at(-1), OPENDESIGN_DASHBOARD_URL);
     } finally {
-      ctxMod.setMonSnap(prevSnap);
+      ctxMod.quotaStore.setSnap(prevSnap);
       delete win.__TAURI_INTERNALS__;
       if (prevOption === undefined) delete globals.Option;
       else globals.Option = prevOption;
@@ -4616,8 +4626,8 @@ test('WO-04/05: deleteCustomApiPlan preserves single-arg compat and sends explic
     attachAfter(credsWrap);
     attachAfter(credsSection);
 
-    const prevSnap = ctxMod.monSnap;
-    const prevRefresh = ctxMod.refresh;
+    const prevSnap = ctxMod.quotaStore.getSnap();
+    const prevRefresh = ctxMod.coreCtrl.refresh;
     try {
       globals.HTMLSelectElement = FakeDomNode;
       globals.HTMLButtonElement = FakeDomNode;
@@ -4649,12 +4659,12 @@ test('WO-04/05: deleteCustomApiPlan preserves single-arg compat and sends explic
       invokeCalls.length = 0;
 
       // 2) Settings custom plans list delete passes explicit source per plan mode
-      ctxMod.regCore(
-        () => {},
-        () => {},
-        async () => {},
-        async () => [],
-      );
+      ctxMod.registerCoreCtrl({
+        runSnap: () => {},
+        commit: () => {},
+        refresh: async () => {},
+        refreshAll: async () => [],
+      });
       initHomeCards({
         shell: new FakeDomNode('DIV') as unknown as HTMLElement,
         modulesFlow: new FakeDomNode('DIV') as unknown as HTMLElement,
@@ -4663,7 +4673,7 @@ test('WO-04/05: deleteCustomApiPlan preserves single-arg compat and sends explic
         unlisteners: [],
       });
       await new Promise((r) => setTimeout(r, 10));
-      ctxMod.renderCreds();
+      ctxMod.homeCtrl.renderCreds();
 
       const walk = (n: FakeDomNode): FakeDomNode[] => [n, ...n.children.flatMap(walk)];
       const customSec = doc.body.children[doc.body.children.indexOf(credsSection) + 1];
@@ -4697,8 +4707,8 @@ test('WO-04/05: deleteCustomApiPlan preserves single-arg compat and sends explic
         ],
       );
     } finally {
-      ctxMod.setMonSnap(prevSnap);
-      if (prevRefresh) ctxMod.regCore(ctxMod.runSnap, ctxMod.commit, prevRefresh, ctxMod.refreshAll);
+      ctxMod.quotaStore.setSnap(prevSnap);
+      ctxMod.registerCoreCtrl({ refresh: prevRefresh });
       delete win.__TAURI_INTERNALS__;
       if (prevSel === undefined) delete globals.HTMLSelectElement;
       else globals.HTMLSelectElement = prevSel;
@@ -4768,8 +4778,8 @@ test('WO-03B: ProxyMode::Custom survives ngrok save round-trip and System option
       byIdMap.get(id) ?? null;
 
     const savedPayloads: Array<Record<string, unknown>> = [];
-    const prevAppSnap = ctxMod.appSnap;
-    const prevRunSnap = ctxMod.runSnap;
+    const prevAppSnap = ctxMod.appStore.get();
+    const prevRunSnap = ctxMod.coreCtrl.runSnap;
     try {
       globals.HTMLSelectElement = FakeDomNode;
       globals.HTMLInputElement = FakeDomNode;
@@ -4782,12 +4792,12 @@ test('WO-03B: ProxyMode::Custom survives ngrok save round-trip and System option
           return null;
         },
       };
-      ctxMod.regCore(
-        (p) => { void p.catch(() => {}); },
-        () => {},
-        async () => {},
-        async () => [],
-      );
+      ctxMod.registerCoreCtrl({
+        runSnap: (p) => { void p.catch(() => {}); },
+        commit: () => {},
+        refresh: async () => {},
+        refreshAll: async () => [],
+      });
       initBridgeCtrl({
         shell: new FakeDomNode('DIV') as unknown as HTMLElement,
         modulesFlow: new FakeDomNode('DIV') as unknown as HTMLElement,
@@ -4853,8 +4863,8 @@ test('WO-03B: ProxyMode::Custom survives ngrok save round-trip and System option
       });
 
       const customSnap = makeSnap({ custom: 'http://127.0.0.1:7890' });
-      ctxMod.setAppSnap(customSnap);
-      ctxMod.renderWs(customSnap);
+      ctxMod.appStore.set(customSnap);
+      ctxMod.bridgeCtrl.renderWs(customSnap);
 
       // Select box must keep custom option selected and visible
       assert.equal(selProxy.value, 'custom');
@@ -4878,13 +4888,13 @@ test('WO-03B: ProxyMode::Custom survives ngrok save round-trip and System option
       assert.equal(savedPayloads[1].proxy_mode, 'system');
 
       const sysSnap = makeSnap('system');
-      ctxMod.setAppSnap(sysSnap);
+      ctxMod.appStore.set(sysSnap);
       syncProxyModeSelect(selProxy as unknown as HTMLSelectElement, sysSnap.config.proxy_mode);
       assert.equal(selProxy.value, 'system');
       assert.equal(selProxy.children.some((c) => c.getAttribute('value') === 'custom'), false);
     } finally {
-      ctxMod.setAppSnap(prevAppSnap);
-      if (prevRunSnap) ctxMod.regCore(prevRunSnap, ctxMod.commit, ctxMod.refresh, ctxMod.refreshAll);
+      ctxMod.appStore.set(prevAppSnap);
+      ctxMod.registerCoreCtrl({ runSnap: prevRunSnap });
       delete win.__TAURI_INTERNALS__;
       if (prevSel === undefined) delete globals.HTMLSelectElement;
       else globals.HTMLSelectElement = prevSel;
@@ -4967,7 +4977,7 @@ test('R7: 20x consecutive renderMon refreshes preserve cred input DOM identity, 
       return el;
     };
 
-    const prevSnap = ctxMod.monSnap;
+    const prevSnap = ctxMod.quotaStore.getSnap();
     try {
       globals.localStorage = mkStorage(localMap);
       globals.sessionStorage = mkStorage(sessionMap);
@@ -5030,12 +5040,12 @@ test('R7: 20x consecutive renderMon refreshes preserve cred input DOM identity, 
       };
 
       // 1) Drawer hidden -> renderMon marks dirty and skips DOM build
-      ctxMod.renderMon(makeMonSnap(0));
+      ctxMod.homeCtrl.renderMon(makeMonSnap(0));
       assert.equal(credsWrap.children.length, 0, 'hidden settings drawer must defer cred list rendering');
 
       // 2) Open drawer and render -> builds provider rows
       settingsDrawer.hidden = false;
-      ctxMod.renderCreds();
+      ctxMod.homeCtrl.renderCreds();
       assert.ok(credsWrap.children.length >= 11, 'opening drawer must render provider list');
 
       // 3) Expand thirdparty provider (has both text baseUrl input and password secret input)
@@ -5063,7 +5073,7 @@ test('R7: 20x consecutive renderMon refreshes preserve cred input DOM identity, 
 
       // 4) Fire 20 consecutive renderMon() updates with changing balances & deepseek source
       for (let i = 1; i <= 20; i += 1) {
-        ctxMod.renderMon(makeMonSnap(i));
+        ctxMod.homeCtrl.renderMon(makeMonSnap(i));
       }
 
       const tpInputsAfter = walk(tpBox).filter((n) => n.tagName === 'INPUT') as Array<
@@ -5094,7 +5104,7 @@ test('R7: 20x consecutive renderMon refreshes preserve cred input DOM identity, 
       assert.equal(secretInput.value, '', 'cancelling cred edit must immediately clear secret input value');
       assert.equal(walk(tpBox).filter((n) => n.className.includes('limit-cred-form')).length, 0);
     } finally {
-      ctxMod.setMonSnap(prevSnap);
+      ctxMod.quotaStore.setSnap(prevSnap);
       if (prevLocal === undefined) delete globals.localStorage;
       else globals.localStorage = prevLocal;
       if (prevSession === undefined) delete globals.sessionStorage;
@@ -5145,36 +5155,19 @@ test('WO-05: home_trend_lite decouples cold start from analytics_views.ts and sk
       byIdMap.get(id) ?? null;
 
     let analyticsLoads = 0;
-    const prevWithAnalytics = ctxMod.withAnalytics;
-    const prevSnap = ctxMod.monSnap;
+    const prevWithAnalytics = ctxMod.routerCtrl.withAnalytics;
+    const prevOpenTrends = ctxMod.routerCtrl.openTrends;
+    const prevRenderSub = ctxMod.routerCtrl.renderSub;
+    const prevSnap = ctxMod.quotaStore.getSnap();
     try {
       globals.HTMLSelectElement = FakeDomNode;
       globals.HTMLButtonElement = FakeDomNode;
       globals.HTMLDetailsElement = FakeDomNode;
-      ctxMod.regRouter(
-        () => { analyticsLoads += 1; },
-        ctxMod.renderToolboxes,
-        ctxMod.renderWqHome,
-        ctxMod.refreshWqHome,
-        ctxMod.refreshHub,
-        ctxMod.syncWqPoll,
-        ctxMod.refreshWq,
-        () => {},
-        () => {},
-        ctxMod.goView,
-        ctxMod.openHub,
-        ctxMod.closeHub,
-        ctxMod.isHubOpen,
-        ctxMod.onHubTun,
-        ctxMod.onHubRc,
-        ctxMod.onHub401,
-        ctxMod.ensureEng,
-        ctxMod.exportDiag,
-        ctxMod.cmdToggle,
-        ctxMod.cmdIsOpen,
-        ctxMod.cmdClose,
-        ctxMod.disposeNav,
-      );
+      ctxMod.registerRouterCtrl({
+        withAnalytics: () => { analyticsLoads += 1; },
+        openTrends: () => {},
+        renderSub: () => {},
+      });
 
       const s = ctxMod.createInitialPanelState();
       initHomeCards({
@@ -5194,57 +5187,211 @@ test('WO-05: home_trend_lite decouples cold start from analytics_views.ts and sk
         { date: '2026-12-25', weekday: 5, total_tokens: 9_000, input_tokens: 6_000, output_tokens: 3_000, cache_read_tokens: 0, cost_usd: 0.6, message_count: 5, by_client: { claude: 9_000 }, by_client_cost: { claude: 0.6 } },
       ];
 
-      ctxMod.renderMon(snap);
+      ctxMod.homeCtrl.renderMon(snap);
       assert.equal(analyticsLoads, 0, 'cold start renderMon must NEVER eagerly load analytics_views.ts');
       assert.ok(plotHost.children.some((c) => c.tagName === 'SVG'), 'home_trend_lite must render SVG spline');
       assert.equal(datesEl.children.length, 3, 'home_trend_lite must render 3 axis dates');
 
       // Hide heatmap module -> paintHomeTrend early-exits and skips DOM drawing
-      ctxMod.applyMods(s.mods.map((m) => (m.id === 'heatmap' ? { ...m, visible: false } : m)));
+      ctxMod.homeCtrl.applyMods(s.mods.map((m) => (m.id === 'heatmap' ? { ...m, visible: false } : m)));
       plotHost.replaceChildren();
       datesEl.replaceChildren();
-      ctxMod.renderMon(snap);
+      ctxMod.homeCtrl.renderMon(snap);
       assert.equal(plotHost.children.length, 0, 'hidden heatmap module must skip home trend drawing');
       assert.equal(analyticsLoads, 0);
 
       // Re-show heatmap module -> dirty flag flushes and renders immediately
-      ctxMod.applyMods(s.mods.map((m) => (m.id === 'heatmap' ? { ...m, visible: true } : m)));
+      ctxMod.homeCtrl.applyMods(s.mods.map((m) => (m.id === 'heatmap' ? { ...m, visible: true } : m)));
       assert.ok(plotHost.children.some((c) => c.tagName === 'SVG'), 're-showing heatmap must flush deferred trend render');
       assert.equal(analyticsLoads, 0);
     } finally {
-      ctxMod.setMonSnap(prevSnap);
-      if (prevWithAnalytics) {
-        ctxMod.regRouter(
-          prevWithAnalytics,
-          ctxMod.renderToolboxes,
-          ctxMod.renderWqHome,
-          ctxMod.refreshWqHome,
-          ctxMod.refreshHub,
-          ctxMod.syncWqPoll,
-          ctxMod.refreshWq,
-          ctxMod.openTrends,
-          ctxMod.renderSub,
-          ctxMod.goView,
-          ctxMod.openHub,
-          ctxMod.closeHub,
-          ctxMod.isHubOpen,
-          ctxMod.onHubTun,
-          ctxMod.onHubRc,
-          ctxMod.onHub401,
-          ctxMod.ensureEng,
-          ctxMod.exportDiag,
-          ctxMod.cmdToggle,
-          ctxMod.cmdIsOpen,
-          ctxMod.cmdClose,
-          ctxMod.disposeNav,
-        );
-      }
+      ctxMod.quotaStore.setSnap(prevSnap);
+      ctxMod.registerRouterCtrl({
+        withAnalytics: prevWithAnalytics,
+        openTrends: prevOpenTrends,
+        renderSub: prevRenderSub,
+      });
       if (prevSel === undefined) delete globals.HTMLSelectElement;
       else globals.HTMLSelectElement = prevSel;
       if (prevBtn === undefined) delete globals.HTMLButtonElement;
       else globals.HTMLButtonElement = prevBtn;
       if (prevDet === undefined) delete globals.HTMLDetailsElement;
       else globals.HTMLDetailsElement = prevDet;
+    }
+  });
+});
+
+test('Wave1: ctx.ts has zero export let and home_cards split modules are each <= 600 lines', () => {
+  const ctxSrc = readFileSync(new URL('./ctx.ts', import.meta.url), 'utf8');
+  const exportLets = ctxSrc.match(/^\s*export\s+let\b/gm) ?? [];
+  assert.equal(exportLets.length, 0, `ctx.ts must have 0 export let declarations, found ${exportLets.length}`);
+  assert.doesNotMatch(ctxSrc, /\bany\b|@ts-ignore/);
+  assert.match(ctxSrc, /export const appStore\b/);
+  assert.match(ctxSrc, /export const quotaStore\b/);
+  assert.match(ctxSrc, /export const uiStore\b/);
+  assert.match(ctxSrc, /export const homeCtrl\b/);
+  assert.match(ctxSrc, /export function resetPanelCtrls\b/);
+
+  const homeFiles = [
+    'home_cards.ts',
+    'home_cards_order.ts',
+    'home_cards_render.ts',
+    'home_cards_limits.ts',
+    'home_cards_sessions.ts',
+    'home_creds_form.ts',
+    'home_custom_plans.ts',
+  ];
+  for (const file of homeFiles) {
+    const src = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
+    const lineCount = src.split(/\r?\n/).length;
+    assert.ok(lineCount <= 600, `${file} must be <= 600 lines, got ${lineCount}`);
+    assert.doesNotMatch(src, /\bany\b|@ts-ignore/, `${file} must not contain any or @ts-ignore`);
+  }
+
+  const credsSrc = readFileSync(new URL('./home_creds_form.ts', import.meta.url), 'utf8');
+  assert.match(credsSrc, /credsDirty/);
+  assert.match(credsSrc, /MutationObserver/);
+  assert.match(credsSrc, /drawerObserver\?\.disconnect\(\)/);
+});
+
+test('Wave1: panel controllers initialize cleanly in arbitrary order without implicit init-order crashes', async () => {
+  const ctxMod = await import('./ctx.ts');
+  const { initAppearanceCtrl } = await import('./appearance_ctrl.ts');
+  const { initHomeCards } = await import('./home_cards.ts');
+  const { initBridgeCtrl } = await import('./bridge_ctrl.ts');
+  const { initSubviewRouter } = await import('./subview_router.ts');
+  const { initSettingsCtrl } = await import('./settings_ctrl.ts');
+
+  type InitEntry = readonly [string, (c: import('./ctx.ts').PanelCtx) => void];
+  const entries: readonly InitEntry[] = [
+    ['appearance', initAppearanceCtrl],
+    ['home', initHomeCards],
+    ['bridge', initBridgeCtrl],
+    ['router', initSubviewRouter],
+    ['settings', initSettingsCtrl],
+  ];
+
+  const orders: ReadonlyArray<readonly number[]> = [
+    [0, 1, 2, 3, 4],
+    [4, 3, 2, 1, 0],
+    [4, 0, 2, 3, 1],
+    [3, 1, 4, 0, 2],
+    [1, 3, 0, 4, 2],
+  ];
+
+  await withDomEnv({}, async ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const prevLocal = globals.localStorage;
+    const prevSel = globals.HTMLSelectElement;
+    const prevBtn = globals.HTMLButtonElement;
+    const prevInp = globals.HTMLInputElement;
+    const prevTa = globals.HTMLTextAreaElement;
+    const prevDet = globals.HTMLDetailsElement;
+    const prevEl = globals.Element;
+    const prevHtmlEl = globals.HTMLElement;
+    const prevSvgEl = globals.SVGElement;
+    const localMap = new Map<string, string>();
+    const prevSnap = ctxMod.quotaStore.getSnap();
+    const prevApp = ctxMod.appStore.get();
+    const prevView = ctxMod.uiStore.getView();
+
+    try {
+      globals.localStorage = {
+        getItem: (k: string) => localMap.get(k) ?? null,
+        setItem: (k: string, v: string) => { localMap.set(k, String(v)); },
+        removeItem: (k: string) => { localMap.delete(k); },
+      };
+      globals.HTMLSelectElement = FakeDomNode;
+      globals.HTMLButtonElement = FakeDomNode;
+      globals.HTMLInputElement = FakeDomNode;
+      globals.HTMLTextAreaElement = FakeDomNode;
+      globals.HTMLDetailsElement = FakeDomNode;
+      globals.Element = FakeDomNode;
+      globals.HTMLElement = FakeDomNode;
+      globals.SVGElement = FakeDomNode;
+
+      const rootStyle = (doc as unknown as { documentElement?: { style?: Record<string, unknown> } }).documentElement?.style;
+      if (rootStyle && typeof rootStyle.removeProperty !== 'function') rootStyle.removeProperty = () => '';
+      if (rootStyle && typeof rootStyle.setProperty !== 'function') rootStyle.setProperty = () => {};
+      const shell = new FakeDomNode('DIV');
+      const modulesFlow = new FakeDomNode('DIV');
+      const heroTokens = new FakeDomNode('DIV');
+      const settingsDrawer = new FakeDomNode('DIV');
+      settingsDrawer.hidden = false;
+      doc.body.append(shell, modulesFlow, heroTokens, settingsDrawer);
+      const byIdMap = new Map<string, FakeDomNode>([
+        ['app-shell', shell],
+        ['home-modules-flow', modulesFlow],
+        ['hero-tokens', heroTokens],
+        ['settings-drawer', settingsDrawer],
+      ]);
+      (doc as unknown as { getElementById: (id: string) => FakeDomNode | null }).getElementById = (id: string) =>
+        byIdMap.get(id) ?? null;
+
+      // Before any controller registers, default safe no-ops must never throw
+      ctxMod.resetPanelCtrls();
+      ctxMod.homeCtrl.renderOver();
+      ctxMod.homeCtrl.renderCreds();
+      ctxMod.settingsCtrl.closeMenus();
+      ctxMod.settingsCtrl.syncSetSplit();
+      ctxMod.routerCtrl.renderSub();
+      ctxMod.routerCtrl.ensureEng(false);
+      ctxMod.bridgeCtrl.renderConn();
+      assert.equal(ctxMod.routerCtrl.isHubOpen(), false);
+      assert.equal(ctxMod.routerCtrl.cmdIsOpen(), false);
+
+      for (const perm of orders) {
+        ctxMod.resetPanelCtrls();
+        const unlisteners: Array<() => void> = [];
+        const ctx: import('./ctx.ts').PanelCtx = {
+          shell: shell as unknown as HTMLElement,
+          modulesFlow: modulesFlow as unknown as HTMLElement,
+          heroTokens: heroTokens as unknown as HTMLElement,
+          s: ctxMod.createInitialPanelState(),
+          unlisteners,
+        };
+        for (const idx of perm) {
+          const [name, initFn] = entries[idx];
+          try {
+            initFn(ctx);
+          } catch (err) {
+            assert.fail(`controller ${name} failed in init order [${perm.map((i) => entries[i][0]).join(' -> ')}]: ${String(err)}`);
+          }
+        }
+        // Cross-controller calls after full init must work identically in every permutation
+        const snap = createEmptyMonitorSnapshot('CNY');
+        ctxMod.homeCtrl.renderMon(snap);
+        ctxMod.routerCtrl.goView('home');
+        assert.equal(ctxMod.uiStore.getView(), 'home');
+        ctxMod.appearanceCtrl.disposeLook();
+        ctxMod.homeCtrl.disposeHome();
+        ctxMod.routerCtrl.disposeNav();
+        ctxMod.bridgeCtrl.stopRec();
+        for (const fn of unlisteners) fn();
+      }
+    } finally {
+      ctxMod.resetPanelCtrls();
+      ctxMod.quotaStore.setSnap(prevSnap);
+      ctxMod.appStore.set(prevApp);
+      ctxMod.uiStore.setView(prevView);
+      if (prevLocal === undefined) delete globals.localStorage;
+      else globals.localStorage = prevLocal;
+      if (prevSel === undefined) delete globals.HTMLSelectElement;
+      else globals.HTMLSelectElement = prevSel;
+      if (prevBtn === undefined) delete globals.HTMLButtonElement;
+      else globals.HTMLButtonElement = prevBtn;
+      if (prevInp === undefined) delete globals.HTMLInputElement;
+      else globals.HTMLInputElement = prevInp;
+      if (prevTa === undefined) delete globals.HTMLTextAreaElement;
+      else globals.HTMLTextAreaElement = prevTa;
+      if (prevDet === undefined) delete globals.HTMLDetailsElement;
+      else globals.HTMLDetailsElement = prevDet;
+      if (prevEl === undefined) delete globals.Element;
+      else globals.Element = prevEl;
+      if (prevHtmlEl === undefined) delete globals.HTMLElement;
+      else globals.HTMLElement = prevHtmlEl;
+      if (prevSvgEl === undefined) delete globals.SVGElement;
+      else globals.SVGElement = prevSvgEl;
     }
   });
 });
