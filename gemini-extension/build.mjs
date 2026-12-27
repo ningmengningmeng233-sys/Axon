@@ -12,8 +12,14 @@ import { fileURLToPath } from "node:url";
 import { buildOverlay } from "./build_overlay.mjs";
 
 const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(EXT_DIR, "..");
 const SRC_DIR = path.join(EXT_DIR, "src");
 const DIST_DIR = path.join(EXT_DIR, "dist");
+
+const LEGAL_FILES = [
+  { src: path.join(EXT_DIR, "LICENSE"), name: "LICENSE" },
+  { src: path.join(REPO_ROOT, "THIRD_PARTY_NOTICES.md"), name: "THIRD_PARTY_NOTICES.md" },
+];
 
 // 正式扩展包仅打包运行时文件，排除演示假数据
 const RUNTIME_FILES = [
@@ -63,6 +69,15 @@ function copyRuntimeFiles(targetDir) {
     }
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
+  }
+}
+
+function copyLegalFiles(targetDir) {
+  for (const item of LEGAL_FILES) {
+    if (!fs.existsSync(item.src)) {
+      throw new Error(`Missing extension legal notice file: ${item.src}`);
+    }
+    fs.copyFileSync(item.src, path.join(targetDir, item.name));
   }
 }
 
@@ -127,6 +142,7 @@ for (const target of list) {
   const outDir = path.join(DIST_DIR, target.name);
   ensureCleanDir(outDir);
   copyRuntimeFiles(outDir);
+  copyLegalFiles(outDir);
   const manifestSrc = path.join(EXT_DIR, target.manifest);
   validateManifest(manifestSrc);
   const manifestDst = path.join(outDir, "manifest.json");

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   PRIVACY_SCAN_RULES,
+  buildRuntimePrivacyRules,
   deepBinaryPrivacyScan,
   scanBufferPrivacy,
 } from './scan_binary_privacy.mjs';
@@ -49,10 +50,12 @@ function makeUtf16OddBuf(text, trailingEvenTotal = false) {
   return Buffer.concat(parts);
 }
 
-test('PRIVACY_SCAN_RULES deduplicates startoken vs startokenc1connect', () => {
+test('PRIVACY_SCAN_RULES deduplicates startoken vs startokenc1connect and includes non-ASCII public markers', () => {
   const names = PRIVACY_SCAN_RULES.map((r) => r.name);
   assert.ok(names.includes('startoken'));
   assert.ok(!names.includes('startokenc1connect'));
+  assert.ok(names.includes('hark账号指挥台'));
+  assert.ok(names.includes('e2e-test-hooks'));
 });
 
 test('scanBufferPrivacy table-driven matrix across ASCII, UTF-16LE even/odd offsets, and f:/ai boundary', async (t) => {
@@ -143,6 +146,27 @@ test('scanBufferPrivacy table-driven matrix across ASCII, UTF-16LE even/odd offs
       expectNeedles: ['customleakuser99'],
       expectEncoding: 'utf16le-odd',
     },
+    {
+      name: 'non-ASCII UTF-8 hit on Hark账号指挥台 (mixed case)',
+      buf: Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00]), Buffer.from('label=HARK账号指挥台', 'utf8'), Buffer.from([0x00])]),
+      expectOk: false,
+      expectNeedles: ['hark账号指挥台'],
+      expectEncoding: 'utf8',
+    },
+    {
+      name: 'non-ASCII UTF-16LE odd-offset hit on Hark账号指挥台',
+      buf: makeUtf16OddBuf('title=Hark账号指挥台', true),
+      expectOk: false,
+      expectNeedles: ['hark账号指挥台'],
+      expectEncoding: 'utf16le-odd',
+    },
+    {
+      name: 'non-ASCII UTF-16LE even-offset hit on Hark账号指挥台',
+      buf: makeUtf16EvenBuf('title=hark账号指挥台'),
+      expectOk: false,
+      expectNeedles: ['hark账号指挥台'],
+      expectEncoding: 'utf16le-even',
+    },
   ];
 
   for (const tc of cases) {
@@ -210,6 +234,89 @@ test('deepBinaryPrivacyScan and CLI print matched needle names on leak and pass 
     assert.equal(cliLeaky.status, 1, 'expected CLI exit 1 on privacy leak');
     assert.match(cliLeaky.stderr, /DEEP_BINARY_PRIVACY_LEAK/);
     assert.match(cliLeaky.stderr, /matched \[f:\/ai, hark-gateway\]/);
+    assert.equal(cliLeaky.stderr.includes(tmpDir), false, 'CLI error must not print full local temp path');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runtime privacy rules cover workspace, home, cargo/rustup/target env, and username without leaking raw values', () => {
+  const secretWs = 'D:\\SecretProjAlpha\\repo';
+  const secretHome = 'C:\\Users\\PrivateOperator\\home';
+  const secretCargo = 'D:\\CustomCargoHome';
+  const secretRustup = 'D:\\CustomRustupHome';
+  const secretTarget = 'D:\\CustomTargetDir';
+  const secretUser = 'PrivateOperator';
+
+  const rules = buildRuntimePrivacyRules({
+    workspaceRoot: secretWs,
+    homedir: secretHome,
+    env: {
+      CARGO_HOME: secretCargo,
+      RUSTUP_HOME: secretRustup,
+      CARGO_TARGET_DIR: secretTarget,
+    },
+    runtimeUsername: secretUser,
+  });
+
+  // 确认规则名稳定且不包含任何原始路径或用户名
+  for (const r of rules) {
+    assert.equal(r.name.includes(secretUser), false);
+    assert.equal(r.name.includes('SecretProjAlpha'), false);
+    assert.equal(r.name.includes('CustomCargoHome'), false);
+  }
+
+  // 非 ASCII 工作区 + 大小写/正反斜杠变体 + UTF-16LE 奇偶位全部命中且不泄原值
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'axon-bin-runtime-'));
+  try {
+    const binPath = path.join(tmpDir, 'runtime-leak.bin');
+    fs.writeFileSync(
+      binPath,
+      Buffer.concat([
+        makeAsciiBuf('ws=d:/secretprojalpha/repo cargo=D:\\CUSTOMCARGOHOME'),
+        makeUtf16OddBuf('rustup=d:/customrustuphome target=d:/customtargetdir'),
+        makeUtf16EvenBuf(`home=d:/other/${secretUser.toLowerCase()}`),
+      ]),
+    );
+
+    assert.throws(
+      () =>
+        deepBinaryPrivacyScan(binPath, [], {
+          workspaceRoot: secretWs,
+          homedir: secretHome,
+          env: {
+            CARGO_HOME: secretCargo,
+            RUSTUP_HOME: secretRustup,
+            CARGO_TARGET_DIR: secretTarget,
+          },
+          runtimeUsername: secretUser,
+        }),
+      (err) => {
+        for (const expectedName of [
+          'workspace_root',
+          'env_CARGO_HOME',
+          'env_RUSTUP_HOME',
+          'env_CARGO_TARGET_DIR',
+          'runtime_username',
+        ]) {
+          assert.ok(err.message.includes(expectedName), `expected rule name ${expectedName} in ${err.message}`);
+        }
+        for (const rawSecret of ['secretprojalpha', 'customcargohome', 'customrustuphome', 'customtargetdir', 'privateoperator']) {
+          assert.equal(err.message.toLowerCase().includes(rawSecret), false, `error must not leak raw value ${rawSecret}`);
+        }
+        assert.equal(err.message.includes(tmpDir), false, 'error must not leak local directory path');
+        return true;
+      },
+    );
+
+    // 个人版 includePublicDistRules=false 时仍拦 e2e-test-hooks 与动态路径，但放行公开版专属词
+    const internalBuf = makeAsciiBuf('gateway=hark-gateway brand=Hark账号指挥台');
+    const internalRes = scanBufferPrivacy(internalBuf, [], { includePublicDistRules: false });
+    assert.equal(internalRes.ok, true);
+
+    const hookRes = scanBufferPrivacy(makeAsciiBuf('flag=e2e-test-hooks'), [], { includePublicDistRules: false });
+    assert.equal(hookRes.ok, false);
+    assert.deepEqual(hookRes.matchedNeedles, ['e2e-test-hooks']);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

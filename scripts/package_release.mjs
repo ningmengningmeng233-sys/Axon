@@ -1,4 +1,5 @@
 import { liteSizePolicy } from './lite_size_policy.mjs';
+import { deepBinaryPrivacyScan } from './scan_binary_privacy.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -416,67 +417,10 @@ function runCli() {
   const litePolicy = liteSizePolicy(process.argv, process.env, MAX_LITE_ZIP_BYTES);
   const { publicDistAudit } = litePolicy;
 
-  function auditReleaseBinary(binPath) {
-    const buf = fs.readFileSync(binPath);
-    const ascii = buf.toString('latin1');
-    const utf16 = buf.toString('utf16le');
-
-    const runtimeUser = (() => {
-      try {
-        return os.userInfo().username || '';
-      } catch {
-        return '';
-      }
-    })();
-
-    const forbiddenNeedles = [
-      { label: 'e2e-test-hooks', value: 'e2e-test-hooks', ci: true },
-      { label: 'windows_users_dir', value: 'C:\\Users\\', ci: true },
-      { label: 'windows_users_slash', value: 'C:/Users/', ci: true },
-      { label: 'mac_runner_path', value: '/Users/runner', ci: true },
-      { label: 'linux_runner_path', value: '/home/runner', ci: true },
-      { label: 'workspace_root', value: root, ci: true },
-      { label: 'user_home', value: os.homedir(), ci: true },
-    ];
-
-    for (const envKey of ['CARGO_HOME', 'RUSTUP_HOME', 'CARGO_TARGET_DIR']) {
-      const val = process.env[envKey];
-      if (val && val.trim().length >= 4) {
-        forbiddenNeedles.push({ label: `env_${envKey}`, value: val.trim(), ci: true });
-      }
-    }
-    if (runtimeUser && runtimeUser.length >= 4 && !/^(root|user|admin|runner)$/i.test(runtimeUser)) {
-      forbiddenNeedles.push({ label: 'runtime_username', value: runtimeUser, ci: false });
-    }
-    if (publicDistAudit) {
-      for (const token of [
-        'StarTokenC1Connect',
-        'StarToken',
-        'Hark账号指挥台',
-        'hark-gateway',
-        'cmdc-pak',
-        'cmdc-pool',
-        'magpie-codex',
-        'magpie-windows-amd64',
-        'haoran168',
-        'dafeiyu',
-      ]) {
-        forbiddenNeedles.push({ label: `public_dist_${token}`, value: token, ci: true });
-      }
-    }
-
-    for (const item of forbiddenNeedles) {
-      const needle = item.ci ? item.value.toLowerCase() : item.value;
-      const hayA = item.ci ? ascii.toLowerCase() : ascii;
-      const hayU = item.ci ? utf16.toLowerCase() : utf16;
-      assert.ok(
-        !hayA.includes(needle) && !hayU.includes(needle),
-        `BINARY PRIVACY VIOLATION (${item.label}): sensitive marker leaked in ${binPath}`,
-      );
-    }
-  }
-
-  auditReleaseBinary(exePath);
+  deepBinaryPrivacyScan(exePath, [], {
+    includePublicDistRules: publicDistAudit,
+    workspaceRoot: root,
+  });
 
   const thirdPartyPath = path.join(root, 'THIRD_PARTY_NOTICES.md');
   assert.ok(fs.existsSync(thirdPartyPath), `Missing required ${thirdPartyPath}`);

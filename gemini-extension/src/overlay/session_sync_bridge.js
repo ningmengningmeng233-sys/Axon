@@ -1,6 +1,6 @@
 // @ts-check
 /// <reference path="./overlay.d.ts" />
-// 会话凭证绑定、连接器状态同步、全量数据轮询、标题自动同步与更新检测桥接
+// 会话凭证绑定、连接器状态同步、全量数据轮询与更新检测桥接
 
 import { getLang, syncLangFromDashboard, t as tr } from "../i18n.js";
 import { isHighRiskItem } from "../renderers.js";
@@ -36,7 +36,6 @@ export function createSessionSyncBridge(ctx) {
   /** @type {ReturnType<typeof setInterval> | null} */
   let pollTimer = null;
   let lastSilentSig = "";
-  const syncedSessionTitles = new Map();
 
   function effectiveConnectorName() {
     const cleaned = normalizeConnectorName(state.connectorName);
@@ -506,69 +505,6 @@ export function createSessionSyncBridge(ctx) {
     }
   }
 
-  function detectGeminiSessionTitle() {
-    const fromDoc = String(document.title ?? "")
-      .replace(/\s*[-–|]\s*Google Gemini$/i, "")
-      .replace(/\s*[-–|]\s*Gemini$/i, "")
-      .trim();
-    let candidate = fromDoc;
-    if (!candidate || /^(google\s+)?gemini$/i.test(candidate)) {
-      try {
-        const active = document.querySelector(
-          'a[aria-current="page"], [class*="conversation"][class*="selected"], [data-test-id="conversation"].selected'
-        );
-        if (active) {
-          const titleNode =
-            typeof active.querySelector === "function"
-              ? active.querySelector('.conversation-title, [class*="title"]')
-              : null;
-          let raw = "";
-          if (titleNode) {
-            raw = String(titleNode.textContent || "");
-          } else if (typeof active.cloneNode === "function") {
-            const clone = /** @type {Element} */ (active.cloneNode(true));
-            if (typeof clone.querySelectorAll === "function") {
-              clone
-                .querySelectorAll(
-                  'mat-icon, svg, button, [aria-hidden="true"], .google-symbols, .material-icons, .material-symbols-outlined'
-                )
-                .forEach((node) => node.remove?.());
-            }
-            raw = String(clone.textContent || "");
-          } else {
-            raw = String(active.textContent || "");
-          }
-          candidate = raw.replace(/\s+/g, " ").trim();
-        }
-      } catch {
-        candidate = "";
-      }
-    }
-    if (!candidate || /^(google\s+)?gemini$|^新对话$|^开启对话$|^new chat$/i.test(candidate)) {
-      return "";
-    }
-    return candidate.length > 32 ? candidate.slice(0, 32).trim() : candidate;
-  }
-
-  /** @param {OverlayDashboard | null | undefined} [dash] */
-  function maybeAutoSyncSessionTitle(dash = state.dashboard) {
-    if (typeof transport.setSessionName !== "function") return;
-    const curSess = currentChatSession(dash);
-    if (!curSess?.number) return;
-    const title = detectGeminiSessionTitle();
-    if (!title) return;
-    const prev = syncedSessionTitles.get(curSess.number);
-    const shouldSync = !curSess.name || (prev && curSess.name === prev && prev !== title);
-    if (!shouldSync || prev === title) return;
-    syncedSessionTitles.set(curSess.number, title);
-    Promise.resolve(transport.setSessionName(curSess.number, title)).catch(() => {
-      if (syncedSessionTitles.get(curSess.number) === title) {
-        if (prev === undefined) syncedSessionTitles.delete(curSess.number);
-        else syncedSessionTitles.set(curSess.number, prev);
-      }
-    });
-  }
-
   /** @param {string} mode */
   async function submitSessionMode(mode) {
     const dash = state.dashboard;
@@ -702,7 +638,6 @@ export function createSessionSyncBridge(ctx) {
       }
       if (ctx.isDestroyed()) return;
       ctx.syncPolicySelection(resetDraft);
-      maybeAutoSyncSessionTitle(state.dashboard);
       ensureRunningPoll();
     } catch (caught) {
       const error = /** @type {Error & { message?: string }} */ (caught);

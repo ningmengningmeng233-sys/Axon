@@ -287,7 +287,6 @@ interface OverlayTransport {
   ): Promise<{ project?: OverlayProject; id?: string; isDefault?: boolean }>;
   removeWorkspace?(projectId: string): Promise<{ defaultProjectId?: string } | null | undefined>;
   setSessionMode?(cid: string, path: string, mode: string): Promise<unknown>;
-  setSessionName?(sessionNumber: number, title: string): Promise<unknown>;
   setSessionTitle?(cid: string, path: string, title: string): Promise<unknown>;
   chatTicket?(cid: string, key: string, token?: string | null, lookupOnly?: boolean): Promise<{ sessionToken?: string }>;
   revealPath?(path: string, projectId?: string): Promise<unknown>;

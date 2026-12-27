@@ -213,7 +213,7 @@ pub async fn run_host_env_diagnostic_with_browser(
                 passed: false,
                 severity: "block",
                 summary: "未识别到可用物理网卡（当前仅存在虚拟网卡或网络已断开）".to_string(),
-                fix_hint: Some("请检查 Wi-Fi / 网线连接，或在节点卡片中手动指定真实物理网卡".to_string()),
+                fix_hint: Some("请检查 Wi-Fi / 网线连接，或在节点卡片中手动指定真实物理网卡；若 Cloudflare 免注册隧道不通，请在代理规则中放行 cftunnel.com 与 argotunnel.com".to_string()),
             });
         }
     }
@@ -277,7 +277,7 @@ pub async fn run_host_env_diagnostic_with_browser(
             } else {
                 format!("专属通道尚未启动（端口 127.0.0.1:{} 未监听）", local_proxy_port)
             },
-            fix_hint: Some("请先给账号槽位绑定节点，并点击「启动通道」通过出口核验".to_string()),
+            fix_hint: Some("请先给账号槽位绑定节点，并点击「启动通道」通过出口核验；如独立安装第三方扩展 MCP-SuperAssistant-G v0.3.7，请使用专属可撤销 /mcp 凭据直连，勿混用 WebQuota 8084 端口".to_string()),
         },
     });
 
@@ -314,7 +314,7 @@ pub async fn run_host_env_diagnostic_with_browser(
                 "已检测到本机浏览器（{}）；专属终端已注入虚拟时区 {} 与独立配置目录，Windows 浏览器会锁定专属代理与语言 {}（注意：Windows 浏览器不读取 TZ 环境变量，网页时区仍跟随电脑系统）",
                 bin_name, expected_capsule.iana_tz, expected_capsule.bcp47_lang
             ),
-            Some("若网页端需要严格时区对齐，请配合系统时区或浏览器时区扩展保持与出口国一致".to_string()),
+            Some("若网页端需要严格时区对齐，请配合系统时区或浏览器时区扩展保持与出口国一致；Edge 中文版如需英文界面排障，可在启动参数可选追加 --lang=en-US".to_string()),
         );
         #[cfg(not(windows))]
         let (passed, severity, summary, fix_hint) = (

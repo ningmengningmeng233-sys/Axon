@@ -5,7 +5,7 @@
 // 2. 仅在已打开的控制台页面登录态上下文内执行只读探测；
 // 3. 所有推送载荷经 api.js 单一清洗真源 sanitizePlanPushPayload 校验脱敏。
 
-import { sanitizeConsoleUrl, sanitizePlanPushPayload } from "./api.js";
+import { normalizePlanProviderId, sanitizeConsoleUrl, sanitizePlanPushPayload } from "./api.js";
 import { createPlanBindingStore } from "./plan_binding_store.js";
 import {
   collectConsoleQuotaInPage,
@@ -91,8 +91,7 @@ export function sanitizeBoundPlanSite(raw) {
     return null;
   }
 
-  const rawId = typeof obj.id === "string" ? obj.id.trim().toLowerCase() : "";
-  const id = /^webplan-[a-z0-9_-]{1,40}$/.test(rawId) ? rawId : buildProviderSlug(host);
+  const id = normalizePlanProviderId(obj.id) || buildProviderSlug(host);
   const rawLabel = typeof obj.label === "string" ? obj.label.trim() : "";
   const label = (rawLabel || host).slice(0, 80);
 
