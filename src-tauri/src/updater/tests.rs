@@ -795,6 +795,87 @@ async fn happy_path_upgrade_and_healthy_startup_cleans_old_backup_and_blocks_zip
     srv.abort();
 }
 
+// ============================================================================
+// 启动自检失败且 `.old` 备份缺失 -> 必须返回 `RollbackFailed` / `Error`，绝不误报 `RolledBack`
+// ============================================================================
+#[test]
+fn startup_self_check_failure_with_missing_old_backup_reports_rollback_failed_error() {
+    let sb = PortableSandbox::new();
+    let (_, pub32) = gen_test_keypair();
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.4.0",
+        pub32,
+        "http://127.0.0.1:1/latest.json".into(),
+        "http://127.0.0.1:1/latest.json".into(),
+        true,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+
+    // 场景 A：合法 `.update_pending.json` 自检失败，但 `.old` 备份文件不存在
+    let exe_sha = super::swap::sha256_file_hex(&sb.exe_path).unwrap();
+    let marker = super::swap::UpdatePendingMarker {
+        schema_version: 1,
+        from_version: "2.3.0".into(),
+        to_version: "2.4.0".into(),
+        old_exe_sha256: "0".repeat(64),
+        new_exe_sha256: exe_sha,
+        created_unix: 1_700_000_000,
+    };
+    let marker_path = pending_marker_path(&sb.exe_dir);
+    fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+    assert!(!old_exe_path(&sb.exe_path).exists());
+
+    let outcome = mgr.run_startup_self_check_with(None, |_m| {
+        Err("simulated startup health probe failure".into())
+    });
+    match outcome {
+        StartupCheckOutcome::RollbackFailed {
+            from_version,
+            failed_version,
+            reason,
+            rollback_error,
+        } => {
+            assert_eq!(from_version, "2.3.0");
+            assert_eq!(failed_version, "2.4.0");
+            assert!(reason.contains("simulated startup health probe failure"));
+            assert!(rollback_error.contains(".old"));
+        }
+        other => panic!("expected RollbackFailed when .old is missing, got {:?}", other),
+    }
+    let st = mgr.status();
+    assert_eq!(st.state, UpdateStateKind::RollbackFailed);
+    assert_ne!(st.state, UpdateStateKind::RolledBack);
+    let err_text = st.error.unwrap_or_default();
+    assert!(
+        err_text.contains(".old") && err_text.contains("失败"),
+        "error message should diagnose failed rollback: {}",
+        err_text
+    );
+    assert!(!marker_path.exists());
+    sb.assert_data_dir_intact();
+
+    // 场景 B：损坏的 `.update_pending.json` 且 `.old` 缺失 -> 同样返回 RollbackFailed / Error
+    fs::write(&marker_path, b"{not-valid-json").unwrap();
+    let corrupted_outcome = mgr.run_startup_self_check(None);
+    assert!(
+        matches!(corrupted_outcome, StartupCheckOutcome::RollbackFailed { .. }),
+        "corrupted marker with missing .old must return RollbackFailed, got {:?}",
+        corrupted_outcome
+    );
+    assert_eq!(mgr.status().state, UpdateStateKind::RollbackFailed);
+    assert_ne!(mgr.status().state, UpdateStateKind::RolledBack);
+    sb.assert_data_dir_intact();
+
+    // 场景 C：拉起新版失败且 `.old` 缺失 -> rollback_after_relaunch_failure 也必须报告 RollbackFailed 而非 RolledBack
+    let rb_status = mgr.rollback_after_relaunch_failure("simulated spawn error", None);
+    assert_eq!(rb_status.state, UpdateStateKind::RollbackFailed);
+    assert_ne!(rb_status.state, UpdateStateKind::RolledBack);
+    assert!(rb_status.error.unwrap_or_default().contains(".old"));
+    sb.assert_data_dir_intact();
+}
+
 fn create_test_release_zip(work_parent: &Path, exe_bytes: &[u8]) -> Vec<u8> {
     #[cfg(windows)]
     {

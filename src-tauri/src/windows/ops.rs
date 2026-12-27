@@ -282,10 +282,13 @@ pub(crate) fn show_or_create_window_bg(
                     .iter()
                     .find(|w| w.label == label)?
                     .clone();
-                let built = tauri::WebviewWindowBuilder::from_config(&app, &cfg)
-                    .ok()?
-                    .build()
-                    .ok()?;
+                let mut builder = tauri::WebviewWindowBuilder::from_config(&app, &cfg).ok()?;
+                if let Some(title) =
+                    crate::i18n::window_title(crate::i18n::current_locale(), label)
+                {
+                    builder = builder.title(title);
+                }
+                let built = builder.build().ok()?;
                 apply_window_app_icon(&app, &built);
                 crate::platform::harden_webview_release(&built);
                 if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {

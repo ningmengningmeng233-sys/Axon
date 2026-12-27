@@ -110,12 +110,32 @@ pub const fn tray_labels(locale: UiLocale) -> TrayLabels {
     }
 }
 
-pub const fn tray_tooltip(locale: UiLocale, connected: bool) -> &'static str {
-    match (locale, connected) {
-        (UiLocale::ZhCn, true) => "智枢 · Axon — 已连接",
-        (UiLocale::ZhCn, false) => "智枢 · Axon — 未连接",
-        (UiLocale::En, true) => "Axon — Connected",
-        (UiLocale::En, false) => "Axon — Disconnected",
+/// Formats a localized system tray tooltip for any live `TunnelState` transition.
+pub fn tray_tooltip_for_tunnel(locale: UiLocale, state: &crate::tunnel::TunnelState) -> String {
+    use crate::tunnel::TunnelState;
+    match (locale, state) {
+        (UiLocale::ZhCn, TunnelState::Online { latency_ms, .. }) => {
+            format!("智枢 · Axon — 已连接（{}ms）", latency_ms)
+        }
+        (UiLocale::ZhCn, TunnelState::Starting | TunnelState::Probing { .. }) => {
+            "智枢 · Axon — 连接中...".to_string()
+        }
+        (UiLocale::ZhCn, TunnelState::DegradedReconnecting { attempt, .. }) => {
+            format!("智枢 · Axon — 断线重连中（第{}次）", attempt)
+        }
+        (UiLocale::ZhCn, TunnelState::Error { .. }) => "智枢 · Axon — 连接线路异常".to_string(),
+        (UiLocale::ZhCn, TunnelState::Off) => "智枢 · Axon — 未连接".to_string(),
+        (UiLocale::En, TunnelState::Online { latency_ms, .. }) => {
+            format!("Axon — Connected ({}ms)", latency_ms)
+        }
+        (UiLocale::En, TunnelState::Starting | TunnelState::Probing { .. }) => {
+            "Axon — Connecting...".to_string()
+        }
+        (UiLocale::En, TunnelState::DegradedReconnecting { attempt, .. }) => {
+            format!("Axon — Reconnecting (attempt {})", attempt)
+        }
+        (UiLocale::En, TunnelState::Error { .. }) => "Axon — Connection Error".to_string(),
+        (UiLocale::En, TunnelState::Off) => "Axon — Disconnected".to_string(),
     }
 }
 
@@ -244,26 +264,6 @@ mod tests {
                 en_text
             );
         }
-
-        for connected in [false, true] {
-            let zh_tip = tray_tooltip(UiLocale::ZhCn, connected);
-            let en_tip = tray_tooltip(UiLocale::En, connected);
-            assert!(!zh_tip.trim().is_empty());
-            assert!(!en_tip.trim().is_empty());
-            assert!(
-                !contains_cjk(en_tip),
-                "en tray tooltip must not contain CJK: {}",
-                en_tip
-            );
-        }
-        assert_ne!(
-            tray_tooltip(UiLocale::ZhCn, true),
-            tray_tooltip(UiLocale::ZhCn, false)
-        );
-        assert_ne!(
-            tray_tooltip(UiLocale::En, true),
-            tray_tooltip(UiLocale::En, false)
-        );
     }
 
     #[test]
@@ -308,5 +308,58 @@ mod tests {
         let en = format_merged_notification_for(UiLocale::En, "Approval pending", 5);
         assert_eq!(en, "Approval pending (5 notifications merged)");
         assert!(!contains_cjk(&en));
+    }
+
+    #[test]
+    fn tray_tooltip_for_tunnel_covers_all_states_without_cjk_in_en() {
+        use crate::tunnel::TunnelState;
+
+        let states = [
+            TunnelState::Off,
+            TunnelState::Starting,
+            TunnelState::Probing {
+                public_url: "https://example.trycloudflare.com".into(),
+            },
+            TunnelState::Online {
+                public_url: "https://example.trycloudflare.com".into(),
+                latency_ms: 42,
+            },
+            TunnelState::DegradedReconnecting {
+                attempt: 3,
+                reason: "timeout".into(),
+            },
+            TunnelState::Error {
+                message: "failed".into(),
+                suggestion: "retry".into(),
+            },
+        ];
+
+        for st in &states {
+            let zh = tray_tooltip_for_tunnel(UiLocale::ZhCn, st);
+            let en = tray_tooltip_for_tunnel(UiLocale::En, st);
+            assert!(!zh.trim().is_empty());
+            assert!(!en.trim().is_empty());
+            assert!(
+                !contains_cjk(&en),
+                "en tunnel tooltip must not contain CJK: {}",
+                en
+            );
+        }
+        assert!(tray_tooltip_for_tunnel(
+            UiLocale::En,
+            &TunnelState::Online {
+                public_url: "https://example.com".into(),
+                latency_ms: 42,
+            }
+        )
+        .contains("42ms"));
+        assert!(tray_tooltip_for_tunnel(
+            UiLocale::En,
+            &TunnelState::DegradedReconnecting {
+                attempt: 3,
+                reason: "timeout".into(),
+            }
+        )
+        .contains("3"));
     }
 }

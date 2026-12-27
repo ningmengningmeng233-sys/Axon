@@ -114,19 +114,7 @@ pub(crate) fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts
     emit_ball_state(app, state, "");
     sync_keep_awake(state);
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let tip = match ts {
-            TunnelState::Online { latency_ms, .. } => {
-                format!("智枢 · Axon — 已连接（{}ms）", latency_ms)
-            }
-            TunnelState::Starting | TunnelState::Probing { .. } => {
-                "智枢 · Axon — 连接中...".to_string()
-            }
-            TunnelState::DegradedReconnecting { attempt, .. } => {
-                format!("智枢 · Axon — 断线重连中（第{}次）", attempt)
-            }
-            TunnelState::Error { .. } => "智枢 · Axon — 连接线路异常".to_string(),
-            TunnelState::Off => "智枢 · Axon — 未连接".to_string(),
-        };
+        let tip = crate::i18n::tray_tooltip_for_tunnel(crate::i18n::current_locale(), ts);
         let _ = tray.set_tooltip(Some(&tip));
     }
 }

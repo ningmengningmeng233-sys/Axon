@@ -35,7 +35,8 @@ export type UpdateStateKind =
   | 'ready'
   | 'up_to_date'
   | 'error'
-  | 'rolled_back';
+  | 'rolled_back'
+  | 'rollback_failed';
 
 export interface UpdateStatusDto {
   state: UpdateStateKind;

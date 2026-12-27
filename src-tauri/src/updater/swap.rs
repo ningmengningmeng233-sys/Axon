@@ -58,6 +58,12 @@ pub enum StartupCheckOutcome {
         failed_version: String,
         reason: String,
     },
+    RollbackFailed {
+        from_version: String,
+        failed_version: String,
+        reason: String,
+        rollback_error: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -920,12 +926,20 @@ where
     let marker = match parsed_marker {
         Ok(m) => m,
         Err(reason) => {
-            let _ = restore_old_backup(target_exe, current_version, "unknown", &reason);
+            let rb_res = restore_old_backup(target_exe, current_version, "unknown", &reason);
             let _ = fs::remove_file(&rb_path);
-            return StartupCheckOutcome::RolledBack {
-                from_version: current_version.to_string(),
-                failed_version: "unknown".to_string(),
-                reason,
+            return match rb_res {
+                Ok(()) => StartupCheckOutcome::RolledBack {
+                    from_version: current_version.to_string(),
+                    failed_version: "unknown".to_string(),
+                    reason,
+                },
+                Err(rollback_error) => StartupCheckOutcome::RollbackFailed {
+                    from_version: current_version.to_string(),
+                    failed_version: "unknown".to_string(),
+                    reason,
+                    rollback_error,
+                },
             };
         }
     };
@@ -964,17 +978,25 @@ where
             }
         }
         Err(reason) => {
-            let _ = restore_old_backup(
+            let rb_res = restore_old_backup(
                 target_exe,
                 &marker.from_version,
                 &marker.to_version,
                 &reason,
             );
             let _ = fs::remove_file(&rb_path);
-            StartupCheckOutcome::RolledBack {
-                from_version: marker.from_version,
-                failed_version: marker.to_version,
-                reason,
+            match rb_res {
+                Ok(()) => StartupCheckOutcome::RolledBack {
+                    from_version: marker.from_version,
+                    failed_version: marker.to_version,
+                    reason,
+                },
+                Err(rollback_error) => StartupCheckOutcome::RollbackFailed {
+                    from_version: marker.from_version,
+                    failed_version: marker.to_version,
+                    reason,
+                    rollback_error,
+                },
             }
         }
     }

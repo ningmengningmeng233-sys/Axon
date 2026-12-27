@@ -39,6 +39,7 @@ pub enum UpdateStateKind {
     UpToDate,
     Error,
     RolledBack,
+    RollbackFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +218,25 @@ impl UpdateManager {
                 guard.status.error = Some(msg);
                 guard.status.progress_pct = None;
             }
+            StartupCheckOutcome::RollbackFailed {
+                from_version,
+                failed_version,
+                reason,
+                rollback_error,
+            } => {
+                let msg = format!(
+                    "升级至 v{} 未通过启动健康自检（{}），且自动回滚至 v{} 失败（{}），无法恢复 .old 备份",
+                    failed_version, reason, from_version, rollback_error
+                );
+                if let Some(lv) = log_vault {
+                    lv.emit_log("ERROR", "updater", &msg);
+                }
+                let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                guard.status.state = UpdateStateKind::RollbackFailed;
+                guard.status.latest_version = Some(failed_version.clone());
+                guard.status.error = Some(msg);
+                guard.status.progress_pct = None;
+            }
         }
         outcome
     }
@@ -243,7 +263,12 @@ impl UpdateManager {
         ) {
             return Ok(cur_state);
         }
-        if !manual && cur_state.state == UpdateStateKind::RolledBack {
+        if !manual
+            && matches!(
+                cur_state.state,
+                UpdateStateKind::RolledBack | UpdateStateKind::RollbackFailed
+            )
+        {
             return Ok(cur_state);
         }
 
@@ -587,26 +612,35 @@ impl UpdateManager {
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
 
-        let msg = if let Some(ref exe_path) = self.target_exe {
+        let (next_state, msg) = if let Some(ref exe_path) = self.target_exe {
             match restore_old_backup(exe_path, &self.current_version, &target_ver, err_msg) {
-                Ok(()) => format!(
-                    "拉起新版程序失败（{}），已自动回滚并保留当前稳定版 v{}",
-                    err_msg, self.current_version
+                Ok(()) => (
+                    UpdateStateKind::RolledBack,
+                    format!(
+                        "拉起新版程序失败（{}），已自动回滚并保留当前稳定版 v{}",
+                        err_msg, self.current_version
+                    ),
                 ),
-                Err(rb_err) => format!(
-                    "拉起新版程序失败（{}），尝试回滚失败：{}",
-                    err_msg, rb_err
+                Err(rb_err) => (
+                    UpdateStateKind::RollbackFailed,
+                    format!(
+                        "拉起新版程序失败（{}），且自动回滚失败：{}",
+                        err_msg, rb_err
+                    ),
                 ),
             }
         } else {
-            format!("拉起新版程序失败：{}", err_msg)
+            (
+                UpdateStateKind::Error,
+                format!("拉起新版程序失败：{}", err_msg),
+            )
         };
 
         if let Some(lv) = log_vault {
             lv.emit_log("ERROR", "updater", &msg);
         }
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        guard.status.state = UpdateStateKind::RolledBack;
+        guard.status.state = next_state;
         guard.status.error = Some(msg);
         guard.status.progress_pct = None;
         guard.status.clone()

@@ -316,9 +316,9 @@ pub fn save_settings(
     }
     if let Some(ref new_locale) = effects.locale_changed {
         let parsed = crate::i18n::parse_locale(new_locale);
-        let connected = matches!(state.tunnel_manager.state(), TunnelState::Online { .. });
+        let live_tunnel = state.tunnel_manager.state();
         crate::i18n::set_current_locale(parsed);
-        crate::bootstrap::menu::refresh_system_tray_locale(&app, parsed, connected);
+        crate::bootstrap::menu::refresh_system_tray_locale(&app, parsed, &live_tunnel);
         crate::bootstrap::menu::refresh_window_titles_locale(&app, parsed);
         let _ = app.emit(EVENT_LOCALE_CHANGED, new_locale);
     }
@@ -778,6 +778,10 @@ pub async fn apply_app_update(
             let _ = app_emit.emit(EVENT_UPDATE_STATUS, st);
         })
         .await?;
+
+    if status.state != crate::updater::UpdateStateKind::Ready {
+        return Ok(status);
+    }
 
     if let Err(spawn_err) = state.updater.spawn_relaunch_process() {
         let rb_status = state

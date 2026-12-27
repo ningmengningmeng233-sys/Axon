@@ -1,4 +1,7 @@
-use crate::i18n::{current_locale, tray_labels, tray_tooltip, window_title, UiLocale, WINDOW_LABELS};
+use crate::i18n::{
+    current_locale, tray_labels, tray_tooltip_for_tunnel, window_title, UiLocale, WINDOW_LABELS,
+};
+use crate::tunnel::TunnelState;
 use crate::windows::{embedded_app_icon, toggle_main_panel};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -52,7 +55,7 @@ fn try_build_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let mut tray = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip(tray_tooltip(locale, false));
+        .tooltip(tray_tooltip_for_tunnel(locale, &TunnelState::Off));
     if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
         tray = tray.icon(icon);
     }
@@ -72,12 +75,16 @@ fn try_build_system_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 /// Live-updates the system tray menu labels and tooltip for `locale` without restarting.
-pub(crate) fn refresh_system_tray_locale(app: &AppHandle, locale: UiLocale, connected: bool) {
+pub(crate) fn refresh_system_tray_locale(
+    app: &AppHandle,
+    locale: UiLocale,
+    tunnel_state: &TunnelState,
+) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         if let Ok(menu) = build_tray_menu(app, locale) {
             let _ = tray.set_menu(Some(menu));
         }
-        let _ = tray.set_tooltip(Some(tray_tooltip(locale, connected)));
+        let _ = tray.set_tooltip(Some(tray_tooltip_for_tunnel(locale, tunnel_state)));
     }
 }
 

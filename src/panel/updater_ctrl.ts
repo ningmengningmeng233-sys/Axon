@@ -127,6 +127,19 @@ function renderUpdateBanner(status: UpdateStatusDto): void {
     return;
   }
 
+  if (status.state === 'rollback_failed') {
+    const detail = status.error ? `（${formatIpcError(status.error)}）` : '';
+    const textWrap = mk('div', 'update-banner-text');
+    textWrap.append(
+      mk('strong', undefined, '自动回滚失败，请手动恢复'),
+      mk('span', 'update-banner-note', `新版本启动未通过自检且自动回滚未成功${detail}。请关闭智枢后将目录中的 Axon.exe.old 改名为 Axon.exe（data/ 数据不受影响）。`),
+    );
+    const acts = mk('div', 'update-banner-actions');
+    acts.append(domBtn('micro-btn', '知道了', () => { host.hidden = true; }));
+    show(status.state, textWrap, acts);
+    return;
+  }
+
   if (!st.interactive) {
     host.hidden = true;
     return;
@@ -160,6 +173,8 @@ async function runApplyUpdate(): Promise<void> {
     renderUpdateBanner(res);
     if (res.state === 'error') toast(`升级失败：${formatIpcError(res.error || '请稍后重试')}`);
     else if (res.state === 'rolled_back') toast('新版本未通过自检，已自动回滚');
+    else if (res.state === 'rollback_failed') toast('新版本启动失败且自动回滚未成功，请按顶部提示手动恢复 Axon.exe.old');
+    else if (res.state === 'up_to_date') toast(`当前已是最新版本（v${res.current_version}）`);
     else if (res.state === 'ready') toast('新版本校验通过，正在重启');
   } catch (err) {
     const msg = formatIpcError(err);
