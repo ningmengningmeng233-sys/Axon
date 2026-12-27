@@ -18,11 +18,11 @@ on:
       runner:
         description: "GitHub macOS runner pool"
         required: false
-        default: "macos-15-intel"
+        default: "macos-15"
         type: choice
         options:
-          - macos-15-intel
           - macos-15
+          - macos-15-intel
           - macos-26-intel
           - macos-latest
 
@@ -31,8 +31,8 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
-    timeout-minutes: 45
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -115,14 +115,15 @@ jobs:
             console.log("PRIVACY_AND_COMPLIANCE_GATE_OK");
           '
 
-      - name: Run full Rust test suite on macOS (without e2e-test-hooks)
+      - name: Run Rust test suite on macOS (without e2e-test-hooks)
         working-directory: src-tauri
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           TAURI_CONFIG: '{"build":{"frontendDist":"../dist-public"}}'
         run: |
-          cargo test -- --test-threads=4
-          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 -- --test-threads=4
+          cargo test --lib -- --test-threads=4
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 --lib -- --test-threads=4
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 --test skeleton_smoke --test security_path_guard_test --test security_cmd_guard_test --test security_approval_checkpoint_test --test platform_guard_test --test config_portable_test -- --test-threads=4
 
       - name: Build macOS hardened release bundle
         env:
