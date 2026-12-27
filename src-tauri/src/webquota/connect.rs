@@ -8,9 +8,12 @@ use crate::webquota::client_tx::{
     PreparedClientPlan,
 };
 #[cfg(test)]
-use crate::webquota::client_tx::{ClientAttachConfig, ClientTargetId, CommitOutcomeState};
+use crate::webquota::client_tx::{
+    derive_managed_connection_id, ClientAttachConfig, ClientTargetId, CommitOutcomeState,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +21,12 @@ pub struct WebQuotaConnectResult {
     pub path: String,
     pub backup_path: String,
     pub models_written: Vec<String>,
+    #[serde(default)]
+    pub needs_safe_storage_key_sync: bool,
+    #[serde(default)]
+    pub key_binding_state: String,
+    #[serde(default)]
+    pub short_id_collision_detected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +46,12 @@ pub struct WebQuotaRevertPlan {
     pub conflicts: Vec<WebQuotaRevertConflict>,
     pub unknown_fields_preserved: bool,
     pub snapshot_token: String,
+    #[serde(default)]
+    pub needs_safe_storage_key_sync: bool,
+    #[serde(default)]
+    pub key_binding_state: String,
+    #[serde(default)]
+    pub short_id_collision_detected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +127,9 @@ pub fn revert_plan_from_prepared(plan: &PreparedClientPlan) -> WebQuotaRevertPla
             action: c.action.clone(),
         })
         .collect();
-    let can_revert = !plan.revert_to_remove.is_empty() || !conflicts.is_empty();
+    let can_revert = !plan.revert_to_remove.is_empty()
+        || !conflicts.is_empty()
+        || (plan.preview.plan_id.is_some() && !plan.legacy_backup_only);
     WebQuotaRevertPlan {
         can_revert,
         legacy_backup_only: plan.legacy_backup_only,
@@ -121,11 +138,14 @@ pub fn revert_plan_from_prepared(plan: &PreparedClientPlan) -> WebQuotaRevertPla
         conflicts,
         unknown_fields_preserved: !plan.legacy_backup_only,
         snapshot_token: plan.snapshot_token.clone(),
+        needs_safe_storage_key_sync: plan.needs_safe_storage_key_sync,
+        key_binding_state: plan.key_binding_state.clone(),
+        short_id_collision_detected: plan.short_id_collision_detected,
     }
 }
 
 pub async fn request_plan_approval_and_commit(
-    coord: &ClientTxCoordinator,
+    coord: Arc<ClientTxCoordinator>,
     gate: &ApprovalGate,
     plan: PreparedClientPlan,
     title: String,
@@ -133,7 +153,16 @@ pub async fn request_plan_approval_and_commit(
     sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
 ) -> Result<crate::webquota::client_tx::ClientCommitDetails, FusionError> {
     if plan.preview.plan_id.is_none() {
-        return coord.finish_noop_plan(plan);
+        return tokio::task::spawn_blocking(move || coord.finish_noop_plan(plan))
+            .await
+            .map_err(|e| {
+                ferr(
+                    FusionErrorCode::Unavailable,
+                    &format!("后台客户端配置收尾任务异常终止: {}", e),
+                    true,
+                    "retry_later",
+                )
+            })?;
     }
 
     let request_id = format!("client-tx-{}", uuid::Uuid::new_v4().simple());
@@ -183,7 +212,30 @@ pub async fn request_plan_approval_and_commit(
 
     match decision {
         ApprovalDecision::ApprovedOnce => {
-            coord.commit_with_receipt(gate, &plan.plan_id, &request_id)
+            let gate_cloned = gate.clone();
+            let plan_id = plan.plan_id.clone();
+            let conn_path = plan.target_paths.connections_path.clone();
+            let slots_path = plan.target_paths.slots_path.clone();
+            let expected_conn_sha = plan.preview_connections_sha256.clone();
+            let expected_slots_sha = plan.preview_slots_sha256.clone();
+            tokio::task::spawn_blocking(move || {
+                coord.verify_post_approval_snapshot(
+                    &conn_path,
+                    &slots_path,
+                    expected_conn_sha.as_deref(),
+                    expected_slots_sha.as_deref(),
+                )?;
+                coord.commit_with_receipt(&gate_cloned, &plan_id, &request_id)
+            })
+            .await
+            .map_err(|e| {
+                ferr(
+                    FusionErrorCode::Unavailable,
+                    &format!("后台客户端配置提交任务异常终止: {}", e),
+                    true,
+                    "retry_later",
+                )
+            })?
         }
         ApprovalDecision::KillSwitched => Err(ferr(
             FusionErrorCode::Denied,
@@ -204,8 +256,23 @@ pub fn preview_revert_antigravity_with_coord(
     coord: &ClientTxCoordinator,
     paths: &ClientTargetPaths,
 ) -> Result<WebQuotaRevertPlan, FusionError> {
+    preview_revert_antigravity_with_coord_and_key(coord, paths, None)
+}
+
+pub fn preview_revert_antigravity_with_coord_and_key(
+    coord: &ClientTxCoordinator,
+    paths: &ClientTargetPaths,
+    current_local_key: Option<&str>,
+) -> Result<WebQuotaRevertPlan, FusionError> {
     let plan = coord.preview(paths, ClientAction::Withdraw, None, None, None, None)?;
-    Ok(revert_plan_from_prepared(&plan))
+    let mut rev = revert_plan_from_prepared(&plan);
+    if let Ok(st) = coord.inspect_target_status(paths, current_local_key) {
+        rev.needs_safe_storage_key_sync = st.needs_safe_storage_key_sync;
+        rev.key_binding_state = st.key_binding_state;
+        rev.short_id_collision_detected =
+            rev.short_id_collision_detected || st.short_id_collision_detected;
+    }
+    Ok(rev)
 }
 
 /// Isolated state root helper when legacy `*_at` functions are called without an explicit coordinator.
@@ -323,6 +390,9 @@ pub fn connect_antigravity_at_with_state(
         path: config_path.to_string_lossy().into_owned(),
         backup_path: details.backup_ref,
         models_written: details.models_written,
+        needs_safe_storage_key_sync: details.needs_safe_storage_key_sync,
+        key_binding_state: details.key_binding_state,
+        short_id_collision_detected: details.short_id_collision_detected,
     })
 }
 
@@ -478,17 +548,25 @@ mod tests {
         assert!(!manifest_path_for(&cfg_path).exists());
 
         let updated: Vec<Value> = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        let expected_neon_id = derive_managed_connection_id(ClientTargetId::Lab, "gemini-4-neon");
+        let expected_hydro_id =
+            derive_managed_connection_id(ClientTargetId::Lab, "gemini-4-hydrogen");
         assert_eq!(updated.len(), 3);
         assert_eq!(updated[0]["id"], "existing-custom-1");
         assert_eq!(updated[0]["apiKey"], "sk-existing");
-        assert_eq!(updated[1]["id"], "axon-webquota-gemini-4-neon");
+        assert_eq!(updated[1]["id"], expected_neon_id);
+        assert_eq!(updated[2]["id"], expected_hydro_id);
         assert_eq!(updated[1]["baseUrl"], "http://127.0.0.1:18084/v1");
-        assert_eq!(updated[1]["apiKey"], "local-key-xyz");
-        assert_eq!(updated[1]["contextTokens"], 1_000_000);
+        // AGY Lab never writes plaintext apiKey and defaults new rows to 512K!
+        assert!(updated[1].get("apiKey").is_none());
+        assert_eq!(updated[1]["contextTokens"], 512_000);
         assert_eq!(updated[1]["providerContextTokens"], 1_000_000);
         assert_eq!(updated[1]["supportsImages"], true);
+        assert!(res.needs_safe_storage_key_sync);
+        assert_eq!(res.key_binding_state, "pending_bind");
+        assert!(!res.short_id_collision_detected);
 
-        // Idempotent re-connect replaces previous axon-webquota-* without duplicating
+        // Idempotent re-connect replaces previous managed rows without duplicating
         let res2 = connect_antigravity_at_with_state(
             &state_dir,
             &cfg_path,
@@ -501,7 +579,29 @@ mod tests {
         let updated2: Vec<Value> = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
         assert_eq!(updated2.len(), 2);
         assert_eq!(updated2[0]["id"], "existing-custom-1");
-        assert_eq!(updated2[1]["apiKey"], "local-key-new");
+        assert_eq!(updated2[1]["id"], expected_neon_id);
+        assert!(updated2[1].get("apiKey").is_none());
+
+        // Original Antigravity preserves its direct apiKey & 1M contract with strict physical isolation
+        let orig_dir = tmp.path().join("Antigravity");
+        fs::create_dir_all(&orig_dir).unwrap();
+        let orig_cfg = orig_dir.join("model-connections.json");
+        fs::write(&orig_cfg, b"[]").unwrap();
+        let lab_bytes_before = fs::read(&cfg_path).unwrap();
+        let orig_res = connect_antigravity_at_with_state(
+            &state_dir,
+            &orig_cfg,
+            "http://127.0.0.1:18084/v1",
+            "local-key-orig",
+            &["gemini-4-neon".to_string()],
+        )
+        .unwrap();
+        assert!(!orig_res.needs_safe_storage_key_sync);
+        assert_eq!(orig_res.key_binding_state, "verified");
+        let orig_arr: Vec<Value> = serde_json::from_slice(&fs::read(&orig_cfg).unwrap()).unwrap();
+        assert_eq!(orig_arr[0]["apiKey"], "local-key-orig");
+        assert_eq!(orig_arr[0]["contextTokens"], 1_000_000);
+        assert_eq!(fs::read(&cfg_path).unwrap(), lab_bytes_before);
     }
 
     #[test]
@@ -564,12 +664,12 @@ mod tests {
         assert!(plan.can_revert);
         assert!(!plan.legacy_backup_only);
         assert!(plan.unknown_fields_preserved);
+        let expected_neon_id = derive_managed_connection_id(ClientTargetId::Lab, "gemini-4-neon");
+        let expected_hydro_id =
+            derive_managed_connection_id(ClientTargetId::Lab, "gemini-4-hydrogen");
         assert_eq!(
             plan.to_remove,
-            vec![
-                "axon-webquota-gemini-4-neon".to_string(),
-                "axon-webquota-gemini-4-hydrogen".to_string()
-            ]
+            vec![expected_neon_id, expected_hydro_id]
         );
         assert_eq!(plan.to_keep_user_count, 2);
         assert!(plan.conflicts.is_empty());
@@ -643,15 +743,15 @@ mod tests {
         current[1]["contextTokens"] = json!(512000);
         fs::write(&cfg_path, serde_json::to_vec_pretty(&current).unwrap()).unwrap();
 
+        let expected_neon_id = derive_managed_connection_id(ClientTargetId::Lab, "gemini-4-neon");
+        let expected_hydro_id =
+            derive_managed_connection_id(ClientTargetId::Lab, "gemini-4-hydrogen");
         let plan = preview_revert_antigravity_at_with_state(&state_dir, &cfg_path).unwrap();
         assert!(plan.can_revert);
-        assert_eq!(
-            plan.to_remove,
-            vec!["axon-webquota-gemini-4-hydrogen".to_string()]
-        );
+        assert_eq!(plan.to_remove, vec![expected_hydro_id.clone()]);
         assert_eq!(plan.to_keep_user_count, 1);
         assert_eq!(plan.conflicts.len(), 1);
-        assert_eq!(plan.conflicts[0].id, "axon-webquota-gemini-4-neon");
+        assert_eq!(plan.conflicts[0].id, expected_neon_id);
         assert!(!plan.conflicts[0].reason.contains("local-key-1"));
 
         // Revert without confirming conflict -> removes only hydrogen, preserves neon
@@ -663,19 +763,13 @@ mod tests {
         )
         .unwrap();
         assert!(res1.applied);
-        assert_eq!(
-            res1.removed,
-            vec!["axon-webquota-gemini-4-hydrogen".to_string()]
-        );
-        assert_eq!(
-            res1.preserved_conflicts,
-            vec!["axon-webquota-gemini-4-neon".to_string()]
-        );
+        assert_eq!(res1.removed, vec![expected_hydro_id]);
+        assert_eq!(res1.preserved_conflicts, vec![expected_neon_id.clone()]);
 
         let after1: Vec<Value> = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
         assert_eq!(after1.len(), 2);
         assert_eq!(after1[0]["id"], "user-a");
-        assert_eq!(after1[1]["id"], "axon-webquota-gemini-4-neon");
+        assert_eq!(after1[1]["id"], expected_neon_id);
         assert_eq!(after1[1]["displayName"], "My Edited Neon");
 
         // Now preview again and explicitly confirm the conflict ID
@@ -684,7 +778,7 @@ mod tests {
         assert!(plan2.to_remove.is_empty());
         assert_eq!(plan2.conflicts.len(), 1);
 
-        let confirm = vec!["axon-webquota-gemini-4-neon".to_string()];
+        let confirm = vec![expected_neon_id.clone()];
         let res2 = revert_antigravity_with_options_at_with_state(
             &state_dir,
             &cfg_path,
@@ -693,10 +787,7 @@ mod tests {
         )
         .unwrap();
         assert!(res2.applied);
-        assert_eq!(
-            res2.removed,
-            vec!["axon-webquota-gemini-4-neon".to_string()]
-        );
+        assert_eq!(res2.removed, vec![expected_neon_id]);
         assert!(res2.preserved_conflicts.is_empty());
 
         let after2: Vec<Value> = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
@@ -812,6 +903,49 @@ mod tests {
         let host_orig = resolve_antigravity_config_path("original").unwrap();
         assert!(host_lab.ends_with(Path::new("AGY Lab").join("model-connections.json")));
         assert!(host_orig.ends_with(Path::new("Antigravity").join("model-connections.json")));
+    }
+
+    #[tokio::test]
+    async fn request_plan_approval_and_commit_aborts_on_concurrent_drift_during_approval_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let lab_dir = tmp.path().join("AGY Lab");
+        fs::create_dir_all(&lab_dir).unwrap();
+        let conn_path = lab_dir.join("model-connections.json");
+        let slots_path = lab_dir.join("native-model-slots.json");
+        fs::write(&conn_path, b"[]\n").unwrap();
+        fs::write(&slots_path, b"{\"officialSlots\":{}}\n").unwrap();
+
+        let coord = Arc::new(ClientTxCoordinator::new(&state_dir, "inst-async-drift"));
+        let gate = ApprovalGate::new_default();
+        let paths = ClientTargetPaths::from_connections_path(ClientTargetId::Lab, &conn_path);
+        let cfg = ClientAttachConfig {
+            relay_base_v1: "http://127.0.0.1:18084/v1".to_string(),
+            api_key: "lk-async".to_string(),
+            models: vec!["gemini-4-neon".to_string()],
+        };
+
+        let plan = coord
+            .preview(&paths, ClientAction::Attach, Some(&cfg), None, None, None)
+            .unwrap();
+        let gate_cb = gate.clone();
+        let slots_for_cb = slots_path.clone();
+        let err = request_plan_approval_and_commit(
+            Arc::clone(&coord),
+            &gate,
+            plan,
+            "测试审批后复读防漂移".to_string(),
+            "审批期间外部并发修改槽位文件".to_string(),
+            &move |req| {
+                // External concurrent edit occurs WHILE waiting for user approval!
+                fs::write(&slots_for_cb, b"{\"officialSlots\":{\"ext\":801}}\n").unwrap();
+                gate_cb.resolve(&req.id, true, false);
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, FusionErrorCode::Drift);
+        assert_eq!(fs::read(&conn_path).unwrap(), b"[]\n");
     }
 
     #[cfg(target_os = "macos")]

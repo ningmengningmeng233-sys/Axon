@@ -5,7 +5,15 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
 
-const EFFORT_SUFFIXES: &[&str] = &["-low", "-medium", "-high", "-minimal", "-xhigh"];
+pub const SLOT_RANGE_FIRST: u32 = 800;
+pub const SLOT_EXEC_FIRST: u32 = 864;
+pub const SLOT_LEGACY_FIRST: u32 = 1200;
+pub const SLOT_RANGE_LAST: u32 = 1650;
+
+const EFFORT_SUFFIXES: &[&str] = &[
+    "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max",
+];
+const SPEED_SUFFIXES: &[&str] = &["-ultrafast", "-fast"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonLineStyle {
@@ -66,8 +74,20 @@ pub enum SlotKeyKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotKeyRef {
     pub short_id: String,
+    pub speed: String,
     pub effort: String,
     pub kind: SlotKeyKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SlotReadonlyDiagnostic {
+    pub total_entries: usize,
+    pub has_official_slots: bool,
+    pub parsed_slot_count: usize,
+    pub primary_slot_count: usize,
+    pub exec_slot_count: usize,
+    pub unparsed_keys: Vec<String>,
+    pub out_of_range_keys: Vec<String>,
 }
 
 /// Derives the client `<shortId12>` from a `model-connections.json` entry `id`:
@@ -110,15 +130,53 @@ pub fn parse_slot_key(key: &str) -> Option<SlotKeyRef> {
         }
     }
 
+    let mut speed = String::new();
+    for sfx in SPEED_SUFFIXES {
+        if let Some(stripped) = rest.strip_suffix(sfx) {
+            speed = (*sfx).to_string();
+            rest = stripped;
+            break;
+        }
+    }
+
     if rest.is_empty() || rest.len() > 12 || !rest.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
 
     Some(SlotKeyRef {
         short_id: rest.to_string(),
+        speed,
         effort,
         kind,
     })
+}
+
+pub fn diagnose_slots_readonly(slots: &OrderedJsonObject) -> SlotReadonlyDiagnostic {
+    let mut diag = SlotReadonlyDiagnostic {
+        total_entries: slots.len(),
+        ..Default::default()
+    };
+    for (key, val) in &slots.0 {
+        if key == "officialSlots" {
+            diag.has_official_slots = true;
+            continue;
+        }
+        let Some(parsed) = parse_slot_key(key) else {
+            diag.unparsed_keys.push(key.clone());
+            continue;
+        };
+        diag.parsed_slot_count += 1;
+        match parsed.kind {
+            SlotKeyKind::Primary => diag.primary_slot_count += 1,
+            SlotKeyKind::Exec | SlotKeyKind::ExecWindow(_) => diag.exec_slot_count += 1,
+        }
+        if let Some(num) = val.as_u64() {
+            if !(SLOT_RANGE_FIRST as u64..=SLOT_RANGE_LAST as u64).contains(&num) {
+                diag.out_of_range_keys.push(key.clone());
+            }
+        }
+    }
+    diag
 }
 
 pub fn all_slot_keys_for_short_id(short_id: &str) -> Vec<String> {
@@ -388,6 +446,9 @@ pub fn analyze_orphan_slots(
     let mut unowned_slot_keys = Vec::new();
 
     for (key, _) in &slots.0 {
+        if key == "officialSlots" {
+            continue;
+        }
         if let Some(parsed) = parse_slot_key(key) {
             let sid_lower = parsed.short_id.to_ascii_lowercase();
             if active_kept_short_ids.contains(&sid_lower) {
@@ -561,5 +622,60 @@ mod tests {
             inspect_json_format(utf16),
             Err(SlotsError::UnsupportedEncoding(_))
         ));
+    }
+
+    #[test]
+    fn slot_key_parsing_covers_7_efforts_speed_tiers_dynamic_windows_and_readonly_diagnostics() {
+        for eff in ["", "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max"] {
+            for spd in ["", "-fast", "-ultrafast"] {
+                let p_key = format!("agy-ext-a1b2c3d4e5f6{}{}", spd, eff);
+                let p_ref = parse_slot_key(&p_key).expect("primary key must parse");
+                assert_eq!(p_ref.short_id, "a1b2c3d4e5f6");
+                assert_eq!(p_ref.speed, spd);
+                assert_eq!(p_ref.effort, eff);
+                assert_eq!(p_ref.kind, SlotKeyKind::Primary);
+
+                let w_key = format!("agy-ext--exec-a1b2c3d4e5f6{}{}{}", spd, eff, "--window17");
+                let w_ref = parse_slot_key(&w_key).expect("window17 exec key must parse");
+                assert_eq!(w_ref.short_id, "a1b2c3d4e5f6");
+                assert_eq!(w_ref.speed, spd);
+                assert_eq!(w_ref.effort, eff);
+                assert_eq!(w_ref.kind, SlotKeyKind::ExecWindow(17));
+            }
+        }
+
+        // Unknown / retired / custom slot keys are left untouched (parse_slot_key -> None)
+        assert!(parse_slot_key("officialSlots").is_none());
+        assert!(parse_slot_key("retiredBindings").is_none());
+        assert!(parse_slot_key("agy-ext-too_long_13_chars_id-high").is_none());
+
+        let slots = OrderedJsonObject(vec![
+            ("officialSlots".to_string(), json!({"m1": 800})),
+            ("retiredBindings".to_string(), json!(["keep-me"])),
+            ("agy-ext-a1b2c3d4e5f6-ultrafast-max".to_string(), json!(SLOT_RANGE_FIRST)),
+            ("agy-ext--exec-a1b2c3d4e5f6-fast-none--window17".to_string(), json!(SLOT_EXEC_FIRST)),
+            ("agy-ext-a1b2c3d4e5f6-xhigh".to_string(), json!(SLOT_RANGE_LAST)),
+            ("agy-ext-999988887777-low".to_string(), json!(1999)),
+        ]);
+
+        let diag = diagnose_slots_readonly(&slots);
+        assert_eq!(diag.total_entries, 6);
+        assert!(diag.has_official_slots);
+        assert_eq!(diag.parsed_slot_count, 4);
+        assert_eq!(diag.primary_slot_count, 3);
+        assert_eq!(diag.exec_slot_count, 1);
+        assert_eq!(diag.unparsed_keys, vec!["retiredBindings".to_string()]);
+        assert_eq!(diag.out_of_range_keys, vec!["agy-ext-999988887777-low".to_string()]);
+
+        // Readonly diagnostics and orphan analysis never touch officialSlots or unknown formats
+        let mut ev = HashSet::new();
+        ev.insert("a1b2c3d4e5f6".to_string());
+        let analysis = analyze_orphan_slots(&[], &slots, &ev);
+        assert_eq!(analysis.confirmed_orphan_keys.len(), 3);
+        let remove_set: HashSet<String> = analysis.confirmed_orphan_keys.into_iter().collect();
+        let cleaned = remove_slot_keys(&slots, &remove_set);
+        assert!(cleaned.get("officialSlots").is_some());
+        assert!(cleaned.get("retiredBindings").is_some());
+        assert!(cleaned.get("agy-ext-999988887777-low").is_some());
     }
 }

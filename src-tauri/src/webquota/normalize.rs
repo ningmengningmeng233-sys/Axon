@@ -2,6 +2,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 
 pub const DEFAULT_CONTEXT_LENGTH: u64 = 1_000_000;
+/// AGY Lab v1.4.6+ 外部模型连接新建默认上下文上限（`min(512_000, provider_max)`）。
+pub const DEFAULT_LAB_CONTEXT_LENGTH: u64 = 512_000;
 /// 最终转发预算：规范化与裁剪后允许发往上游网关的最终 JSON 序列化字节硬上限（3.8 MB）。
 /// 与 `relay.rs` 中的入口读取上限 `MAX_RELAY_BODY_BYTES`（7,600,000 字节）严格区分。
 pub const MAX_INLINE_PROMPT_BYTES: usize = 3_800_000;
@@ -850,7 +852,14 @@ pub fn enrich_models_response_body(
             continue;
         }
         if !item_obj.contains_key("context_length") {
-            item_obj.insert("context_length".to_string(), json!(context_length));
+            let effective_ctx = item_obj
+                .get("context_window")
+                .or_else(|| item_obj.get("max_context_length"))
+                .or_else(|| item_obj.get("max_context_window"))
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v > 0)
+                .unwrap_or(context_length);
+            item_obj.insert("context_length".to_string(), json!(effective_ctx));
             changed = true;
         }
         if !item_obj.contains_key("supports_vision") {

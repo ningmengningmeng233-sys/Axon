@@ -336,23 +336,14 @@ fn make_client_approval_sink(
 }
 
 #[inline(never)]
-fn resolve_verified_client_target(
+fn verify_and_parse_client_target(
     window: &tauri::WebviewWindow,
     target: &str,
-) -> Result<
-    (
-        crate::webquota::client_tx::ClientTargetId,
-        crate::webquota::client_tx::ClientTargetPaths,
-    ),
-    AppError,
-> {
+) -> Result<crate::webquota::client_tx::ClientTargetId, AppError> {
     crate::webquota::client_tx::verify_client_command_window(window)
         .map_err(|e| AppError::Security(e.message))?;
-    let target_id = crate::webquota::client_tx::ClientTargetId::parse(target)
-        .map_err(|e| AppError::Config(e.message))?;
-    let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
-        .map_err(|e| AppError::Config(e.message))?;
-    Ok((target_id, paths))
+    crate::webquota::client_tx::ClientTargetId::parse(target)
+        .map_err(|e| AppError::Config(e.message))
 }
 
 async fn commit_client_plan_with_approval(
@@ -362,7 +353,7 @@ async fn commit_client_plan_with_approval(
     title: String,
     desc: String,
 ) -> Result<crate::webquota::client_tx::ClientCommitDetails, AppError> {
-    let coord = state.webquota.client_tx();
+    let coord = Arc::clone(state.webquota.client_tx());
     let sink = make_client_approval_sink(app, Arc::clone(&state));
     crate::webquota::connect::request_plan_approval_and_commit(
         coord,
@@ -382,32 +373,39 @@ pub async fn webquota_connect_antigravity(
     state: Arc<AppRuntimeState>,
     target: String,
 ) -> Result<crate::webquota::connect::WebQuotaConnectResult, AppError> {
-    let (target_id, paths) = resolve_verified_client_target(&window, &target)?;
-    let wq_secrets = ensure_webquota_secrets_in_state(&state)?;
-    let wq_cfg = state
-        .config
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .webquota
-        .clone();
-    let relay_port = state.webquota.current_relay_port(&wq_cfg);
-    let attach_cfg = crate::webquota::client_tx::ClientAttachConfig {
-        relay_base_v1: format!("http://127.0.0.1:{}/v1", relay_port),
-        api_key: wq_secrets.local_key,
-        models: state.webquota.cached_models(),
-    };
-    let plan = state
-        .webquota
-        .client_tx()
-        .preview(
-            &paths,
-            crate::webquota::client_tx::ClientAction::Attach,
-            Some(&attach_cfg),
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| AppError::Io(e.message))?;
+    let target_id = verify_and_parse_client_target(&window, &target)?;
+    let st_preview = Arc::clone(&state);
+    let (paths, plan) = spawn_blocking_ipc(move || -> Result<_, AppError> {
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
+        let wq_secrets = ensure_webquota_secrets_in_state(&st_preview)?;
+        let wq_cfg = st_preview
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        let relay_port = st_preview.webquota.current_relay_port(&wq_cfg);
+        let attach_cfg = crate::webquota::client_tx::ClientAttachConfig {
+            relay_base_v1: format!("http://127.0.0.1:{}/v1", relay_port),
+            api_key: wq_secrets.local_key,
+            models: st_preview.webquota.cached_models(),
+        };
+        let plan = st_preview
+            .webquota
+            .client_tx()
+            .preview(
+                &paths,
+                crate::webquota::client_tx::ClientAction::Attach,
+                Some(&attach_cfg),
+                None,
+                None,
+                None,
+            )
+            .map_err(|e| AppError::Io(e.message))?;
+        Ok((paths, plan))
+    })
+    .await?;
     let details = commit_client_plan_with_approval(
         app,
         Arc::clone(&state),
@@ -423,6 +421,9 @@ pub async fn webquota_connect_antigravity(
         path: paths.connections_path.to_string_lossy().into_owned(),
         backup_path: details.backup_ref,
         models_written: details.models_written,
+        needs_safe_storage_key_sync: details.needs_safe_storage_key_sync,
+        key_binding_state: details.key_binding_state,
+        short_id_collision_detected: details.short_id_collision_detected,
     })
 }
 
@@ -431,11 +432,17 @@ pub async fn webquota_preview_revert_antigravity(
     state: Arc<AppRuntimeState>,
     target: String,
 ) -> Result<crate::webquota::connect::WebQuotaRevertPlan, AppError> {
-    let (_, paths) = resolve_verified_client_target(&window, &target)?;
+    let target_id = verify_and_parse_client_target(&window, &target)?;
     spawn_blocking_ipc(move || {
-        crate::webquota::connect::preview_revert_antigravity_with_coord(
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
+        let local_key = ensure_webquota_secrets_in_state(&state)
+            .ok()
+            .map(|s| s.local_key);
+        crate::webquota::connect::preview_revert_antigravity_with_coord_and_key(
             state.webquota.client_tx(),
             &paths,
+            local_key.as_deref(),
         )
         .map_err(|e| AppError::Io(e.message))
     })
@@ -450,19 +457,25 @@ pub async fn webquota_revert_antigravity(
     confirm_conflicts: Option<Vec<String>>,
     expected_snapshot_token: Option<String>,
 ) -> Result<crate::webquota::connect::WebQuotaRevertResult, AppError> {
-    let (target_id, paths) = resolve_verified_client_target(&window, &target)?;
-    let plan = state
-        .webquota
-        .client_tx()
-        .preview(
-            &paths,
-            crate::webquota::client_tx::ClientAction::Withdraw,
-            None,
-            None,
-            confirm_conflicts.as_deref(),
-            expected_snapshot_token.as_deref(),
-        )
-        .map_err(|e| AppError::Io(e.message))?;
+    let target_id = verify_and_parse_client_target(&window, &target)?;
+    let st_preview = Arc::clone(&state);
+    let plan = spawn_blocking_ipc(move || -> Result<_, AppError> {
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
+        st_preview
+            .webquota
+            .client_tx()
+            .preview(
+                &paths,
+                crate::webquota::client_tx::ClientAction::Withdraw,
+                None,
+                None,
+                confirm_conflicts.as_deref(),
+                expected_snapshot_token.as_deref(),
+            )
+            .map_err(|e| AppError::Io(e.message))
+    })
+    .await?;
     let details = commit_client_plan_with_approval(
         app,
         Arc::clone(&state),
@@ -496,12 +509,18 @@ pub async fn webquota_restore_legacy_backup(
     state: Arc<AppRuntimeState>,
     target: String,
 ) -> Result<bool, AppError> {
-    let (target_id, paths) = resolve_verified_client_target(&window, &target)?;
-    let plan = state
-        .webquota
-        .client_tx()
-        .preview_restore_legacy_backup(&paths)
-        .map_err(|e| AppError::Io(e.message))?;
+    let target_id = verify_and_parse_client_target(&window, &target)?;
+    let st_preview = Arc::clone(&state);
+    let plan = spawn_blocking_ipc(move || -> Result<_, AppError> {
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
+        st_preview
+            .webquota
+            .client_tx()
+            .preview_restore_legacy_backup(&paths)
+            .map_err(|e| AppError::Io(e.message))
+    })
+    .await?;
     if plan.preview.plan_id.is_none() {
         return Ok(false);
     }
