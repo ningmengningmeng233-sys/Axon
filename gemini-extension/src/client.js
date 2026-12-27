@@ -448,3 +448,51 @@ export async function syncBoundPlanSite(origin) {
   }
   return sendBackgroundSyncOp("plan.bound_sync_one", { origin });
 }
+
+let previewWorkflowState = {
+  progress: null,
+  choices: [],
+};
+
+export async function getWorkflowState() {
+  if (!IS_LIVE) {
+    return structuredClone(previewWorkflowState);
+  }
+  return realApi.getWorkflowState();
+}
+
+export async function answerWorkflowChoice(payload = {}) {
+  const clean = realApi.sanitizeWorkflowAnswerPayload(payload);
+  if (!IS_LIVE) {
+    const idx = previewWorkflowState.choices.findIndex(
+      (c) => (c.choiceId ?? c.id) === clean.choiceId
+    );
+    if (idx >= 0) {
+      previewWorkflowState.choices[idx] = {
+        ...previewWorkflowState.choices[idx],
+        status: "answered",
+        selectedValues: clean.selectedValues,
+        ...(clean.customText ? { customText: clean.customText } : {}),
+      };
+    }
+    return { ok: true, status: "answered", ...clean };
+  }
+  return realApi.answerWorkflowChoice(clean);
+}
+
+export async function cancelWorkflowChoice(choiceId) {
+  const clean = realApi.sanitizeWorkflowCancelPayload(choiceId);
+  if (!IS_LIVE) {
+    const idx = previewWorkflowState.choices.findIndex(
+      (c) => (c.choiceId ?? c.id) === clean.choiceId
+    );
+    if (idx >= 0) {
+      previewWorkflowState.choices[idx] = {
+        ...previewWorkflowState.choices[idx],
+        status: "cancelled",
+      };
+    }
+    return { ok: true, status: "cancelled", ...clean };
+  }
+  return realApi.cancelWorkflowChoice(clean);
+}

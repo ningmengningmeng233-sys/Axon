@@ -31,7 +31,9 @@ import { createIslandBarController } from "./island_bar.js";
 import rawOverlayCss from "./overlay.css";
 import { CONSENT_CARD_SELECTOR, MAX_INSTANT_CONSENT_CHECKS, createOverlayBus, createOverlayState } from "./overlay_bus.js";
 import { createPolicyController } from "./policy.js";
+import { PROJECT_DOCK_CSS, createProjectDockController } from "./project_dock.js";
 import { createSessionSyncBridge } from "./session_sync_bridge.js";
+import { WORKFLOW_CARD_CSS, createWorkflowCardsController } from "./workflow_cards.js";
 
 // 保持注入 <style> 的文本与 HEAD 原文件内联 OVERLAY_CSS 逐字节一致（overlay.css 自身已保留精确前导换行与 LF 行尾）
 const OVERLAY_CSS = rawOverlayCss.replace(/\r\n/g, "\n");
@@ -54,9 +56,21 @@ export {
 
 /**
  * 挂载智枢页内嵌入式控制台。
- * @param {{ transport: OverlayTransport, theme?: string, shadowMode?: "closed" | "open" }} options
+ * @param {{
+ *   transport: OverlayTransport,
+ *   theme?: string,
+ *   shadowMode?: "closed" | "open",
+ *   createWorkflowCards?: (ctx: OverlayContext) => WorkflowCardsController,
+ *   createProjectDock?: (ctx: OverlayContext) => ProjectDockController,
+ * }} options
  */
-export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "closed" }) {
+export function mountAxonOverlay({
+  transport,
+  theme = "dark",
+  shadowMode = "closed",
+  createWorkflowCards = createWorkflowCardsController,
+  createProjectDock = createProjectDockController,
+}) {
   /** @param {Event | null | undefined} event */
   const isTrustedClick = (event) => transport?.mode !== "extension" || event?.isTrusted === true;
   const effectiveShadowMode = transport?.mode === "extension" ? "closed" : shadowMode;
@@ -122,6 +136,9 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
 
   const topStyle = document.createElement("style");
   topStyle.textContent = OVERLAY_CSS;
+  const workflowStyle = document.createElement("style");
+  workflowStyle.setAttribute("data-axon-workflow-style", "1");
+  workflowStyle.textContent = `${WORKFLOW_CARD_CSS}\n${PROJECT_DOCK_CSS}`;
   const bottomStyle = document.createElement("style");
   bottomStyle.textContent = OVERLAY_CSS;
 
@@ -129,7 +146,8 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
   const bottomRoot = el("div", { class: "gb-root", "data-theme": state.theme });
   const particleLayer = el("div", { class: "gb-particle-layer", "aria-hidden": "true" });
 
-  topShadow.append(topStyle, topRoot);
+  // 保持 topStyle 位于首位（overlay.css 黄金哈希冻结契约），workflow 附加样式独立紧随其后
+  topShadow.append(topStyle, workflowStyle, topRoot);
   bottomShadow.append(bottomStyle, bottomRoot);
 
   /** @param {Element} rootNode */
@@ -155,6 +173,7 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
     transport,
     topHost,
     bottomHost,
+    topShadow,
     topRoot,
     bottomRoot,
     particleLayer,
@@ -181,6 +200,9 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
       state.theme = nextTheme;
       topRoot.setAttribute("data-theme", nextTheme);
       bottomRoot.setAttribute("data-theme", nextTheme);
+      try {
+        projectDock?.setTheme(nextTheme);
+      } catch {}
     },
     renderTop: () => renderTop(),
     renderBottom: (/** @type {boolean} */ skipSync = false) => island.renderBottom(skipSync),
@@ -263,6 +285,23 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
     closeDrawerWithSmoothIsland: island.closeDrawerWithSmoothIsland,
   });
 
+  // 故障隔离初始化：工作流卡片与默认关闭的项目栏各自独立 try/catch，单点故障绝不波及审批/便签/主控制台
+  /** @type {WorkflowCardsController | null} */
+  let workflowCards = null;
+  try {
+    workflowCards = createWorkflowCards(ctx);
+  } catch {
+    workflowCards = null;
+  }
+
+  /** @type {ProjectDockController | null} */
+  let projectDock = null;
+  try {
+    projectDock = createProjectDock(ctx);
+  } catch {
+    projectDock = null;
+  }
+
   function renderTop() {
     const rootNode = /** @type {ShadowRoot | Document | null} */ (topRoot.getRootNode?.());
     const activeEl = /** @type {(HTMLElement & { selectionStart?: number | null, selectionEnd?: number | null }) | null} */ (rootNode?.activeElement ?? null);
@@ -290,6 +329,14 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
     } else {
       const webNode = approval.renderWebConsentCard();
       if (webNode) stack.append(webNode);
+    }
+    if (workflowCards) {
+      try {
+        const wfNodes = workflowCards.renderCards();
+        if (Array.isArray(wfNodes) && wfNodes.length > 0) {
+          stack.append(...wfNodes);
+        }
+      } catch {}
     }
 
     if (
@@ -335,6 +382,9 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
     island.syncAnchors();
     renderTop();
     island.renderBottom();
+    try {
+      projectDock?.syncFromDashboard();
+    } catch {}
   }
 
   const unsubLangChange = onLangChange(() => {
@@ -615,6 +665,9 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
     if (!external) return;
     if ((location.pathname || "/") !== island.getLastPathname()) {
       island.scheduleTrack(560, true);
+      try {
+        projectDock?.onRouteChange(location.pathname || "/");
+      } catch {}
     }
     if (instantConsent) {
       domProbe.scanWebConsent();
@@ -655,6 +708,7 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
         if (destroyed) return;
         if (!document.hidden && !state.loading && state.decidingIds.size === 0 && state.policySaveState !== "saving") {
           await sessionSync.refreshAll(false, true);
+          workflowCards?.pollWorkflowState();
         }
         scheduleLivePoll();
       }, delay);
@@ -666,6 +720,7 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
   island.syncAnchors();
   island.scheduleTrack(600);
   sessionSync.refreshAll(true, false);
+  workflowCards?.pollWorkflowState();
   domProbe.scanWebConsent();
   if (typeof transport.checkUpdate === "function" || transport.mode === "extension") {
     const initialDelay = typeof transport.checkUpdate === "function" && transport.mode !== "extension" ? 0 : 2400;
@@ -698,6 +753,12 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
     island.cleanupTimers();
     sessionSync.cleanupTimers();
     interject.cleanupTimers();
+    try {
+      workflowCards?.destroy();
+    } catch {}
+    try {
+      projectDock?.destroy();
+    } catch {}
     island.restorePaddedContainer();
     island.restoreChatClearance();
     for (const elNode of document.querySelectorAll("[data-gb-hijacked]")) {
@@ -720,7 +781,10 @@ export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "clos
   globalThis.__AXON_ACTIVE_DESTROY__ = destroyOverlay;
 
   return {
-    refresh: (reset = false) => sessionSync.refreshAll(reset, false),
+    refresh: async (reset = false) => {
+      await sessionSync.refreshAll(reset, false);
+      await workflowCards?.pollWorkflowState();
+    },
     setTheme: ctx.setTheme,
     /** @param {string} tab */
     openDrawer: (tab) => {

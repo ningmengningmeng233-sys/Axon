@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 跨浏览器 Native Messaging v1 客户端（兼容 Firefox browser.* 与 Chrome / Edge / Brave chrome.*）
-// 安全收敛：仅开放 9 项核心只读/审批/便签/暂停/额度同步安全 op，高危远程策略/目录操作一律返回 unsupported。
+// 安全收敛：仅开放 12 项核心只读/审批/便签/暂停/额度同步/非审批工作流安全 op，高危远程策略/目录操作一律返回 unsupported。
 
 export const HOST = "com.axon.web_bridge";
 
@@ -14,6 +14,9 @@ export const ALLOWED_NATIVE_OPS = new Set([
   "webquota.sync_session",
   "plan_sync.push",
   "plan_sync.ack_revoke",
+  "workflow.get",
+  "workflow.answer",
+  "workflow.cancel",
 ]);
 
 function unsupportedOpError(op) {
@@ -557,6 +560,210 @@ export const pushPlanQuota = async (snapshot = {}) => {
 export const ackPlanRevocation = async (ack = {}) => {
   const cleanAck = sanitizePlanRevocationAck(ack);
   return request("plan_sync.ack_revoke", cleanAck);
+};
+
+export const WORKFLOW_CHOICE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+export const MAX_WORKFLOW_SELECTED_VALUES = 16;
+export const MAX_WORKFLOW_OPTION_LEN = 240;
+export const MAX_WORKFLOW_CUSTOM_TEXT_LEN = 1000;
+
+const FORBIDDEN_WORKFLOW_APPROVAL_KEYS = new Set([
+  "decision",
+  "approvalId",
+  "approval_id",
+  "approve",
+  "allow_once",
+  "allow_similar",
+  "allow_all",
+  "bypassApproval",
+  "bypass_approval",
+  "grantScope",
+  "grant_scope",
+  "workspaceGrant",
+  "workspace_grant",
+  "grantWorkspace",
+  "grant_workspace",
+  "autoApprove",
+  "auto_approve",
+  "approvalReceipt",
+  "approval_receipt",
+  "receipt",
+  "policy",
+  "override",
+]);
+
+function assertNoForbiddenWorkflowFields(obj) {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_WORKFLOW_APPROVAL_KEYS.has(key)) {
+      throw Object.assign(new Error(`工作流偏好应答禁止携带审批绕过字段：${key}`), {
+        code: "forbidden_field",
+      });
+    }
+  }
+}
+
+/**
+ * 严格校验并清洗 `workflow.answer` 载荷（仅允许非审批偏好选择字段）。
+ * @param {Record<string, unknown>} raw
+ * @returns {{ choiceId: string, version: number, selectedValues: string[], customText?: string }}
+ */
+export function sanitizeWorkflowAnswerPayload(raw = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw Object.assign(new Error("无效的工作流应答载荷对象"), { code: "invalid_payload" });
+  }
+  assertNoForbiddenWorkflowFields(raw);
+
+  const rawChoiceId = raw.choiceId ?? raw.choice_id;
+  if (typeof rawChoiceId !== "string") {
+    throw Object.assign(new Error("choiceId 必须为非空字符串"), { code: "invalid_payload" });
+  }
+  const choiceId = rawChoiceId.trim();
+  if (!choiceId || !WORKFLOW_CHOICE_ID_RE.test(choiceId)) {
+    throw Object.assign(new Error("choiceId 格式无效或超过长度上限"), { code: "invalid_payload" });
+  }
+
+  const version = Number(raw.version);
+  if (
+    raw.version === undefined ||
+    raw.version === null ||
+    raw.version === "" ||
+    typeof raw.version === "boolean" ||
+    !Number.isInteger(version) ||
+    version < 0 ||
+    version > Number.MAX_SAFE_INTEGER
+  ) {
+    throw Object.assign(new Error("version 必须为非负整数"), { code: "invalid_payload" });
+  }
+
+  const rawSelected = raw.selectedValues ?? raw.selected_values;
+  /** @type {string[]} */
+  const selectedValues = [];
+  if (rawSelected !== undefined && rawSelected !== null) {
+    if (!Array.isArray(rawSelected)) {
+      throw Object.assign(new Error("selectedValues 必须为字符串数组"), { code: "invalid_payload" });
+    }
+    if (rawSelected.length > MAX_WORKFLOW_SELECTED_VALUES) {
+      throw Object.assign(
+        new Error(`selectedValues 最多允许 ${MAX_WORKFLOW_SELECTED_VALUES} 项`),
+        { code: "invalid_payload" }
+      );
+    }
+    const seen = new Set();
+    for (const item of rawSelected) {
+      if (typeof item !== "string") {
+        throw Object.assign(new Error("selectedValues 每项必须为非空字符串"), { code: "invalid_payload" });
+      }
+      const trimmed = item.trim();
+      if (!trimmed) {
+        throw Object.assign(new Error("selectedValues 不允许包含空字符串"), { code: "invalid_payload" });
+      }
+      if (trimmed.length > MAX_WORKFLOW_OPTION_LEN) {
+        throw Object.assign(
+          new Error(`单个选项长度不得超过 ${MAX_WORKFLOW_OPTION_LEN} 字符`),
+          { code: "invalid_payload" }
+        );
+      }
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        selectedValues.push(trimmed);
+      }
+    }
+  }
+
+  const rawCustom = raw.customText ?? raw.custom_text;
+  let customText = "";
+  if (rawCustom !== undefined && rawCustom !== null) {
+    if (typeof rawCustom !== "string") {
+      throw Object.assign(new Error("customText 必须为字符串"), { code: "invalid_payload" });
+    }
+    customText = rawCustom.trim();
+    if (customText.length > MAX_WORKFLOW_CUSTOM_TEXT_LEN) {
+      throw Object.assign(
+        new Error(`customText 长度不得超过 ${MAX_WORKFLOW_CUSTOM_TEXT_LEN} 字符`),
+        { code: "invalid_payload" }
+      );
+    }
+  }
+
+  if (selectedValues.length === 0 && !customText) {
+    throw Object.assign(new Error("请至少选择一项偏好或填写自定义说明"), { code: "invalid_payload" });
+  }
+
+  return {
+    choiceId,
+    version,
+    selectedValues,
+    ...(customText ? { customText } : {}),
+  };
+}
+
+/**
+ * 严格校验并清洗 `workflow.cancel` 载荷。
+ * @param {string | Record<string, unknown>} raw
+ * @returns {{ choiceId: string, version?: number }}
+ */
+export function sanitizeWorkflowCancelPayload(raw) {
+  if (typeof raw === "string") {
+    const choiceId = raw.trim();
+    if (!choiceId || !WORKFLOW_CHOICE_ID_RE.test(choiceId)) {
+      throw Object.assign(new Error("choiceId 格式无效或超过长度上限"), { code: "invalid_payload" });
+    }
+    return { choiceId };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw Object.assign(new Error("无效的工作流取消参数"), { code: "invalid_payload" });
+  }
+  assertNoForbiddenWorkflowFields(raw);
+
+  const rawChoiceId = raw.choiceId ?? raw.choice_id;
+  if (typeof rawChoiceId !== "string") {
+    throw Object.assign(new Error("choiceId 必须为非空字符串"), { code: "invalid_payload" });
+  }
+  const choiceId = rawChoiceId.trim();
+  if (!choiceId || !WORKFLOW_CHOICE_ID_RE.test(choiceId)) {
+    throw Object.assign(new Error("choiceId 格式无效或超过长度上限"), { code: "invalid_payload" });
+  }
+
+  if (raw.version !== undefined && raw.version !== null && raw.version !== "") {
+    const version = Number(raw.version);
+    if (
+      typeof raw.version === "boolean" ||
+      !Number.isInteger(version) ||
+      version < 0 ||
+      version > Number.MAX_SAFE_INTEGER
+    ) {
+      throw Object.assign(new Error("version 必须为非负整数"), { code: "invalid_payload" });
+    }
+    return { choiceId, version };
+  }
+
+  return { choiceId };
+}
+
+/**
+ * 读取当前工作流进度与非审批偏好选择状态（workflow.get）。
+ * @returns {Promise<Record<string, unknown>>}
+ */
+export const getWorkflowState = () => request("workflow.get");
+
+/**
+ * 提交非审批偏好决策应答（workflow.answer）。
+ * @param {{ choiceId: string, version: number, selectedValues?: string[], customText?: string }} payload
+ * @returns {Promise<Record<string, unknown>>}
+ */
+export const answerWorkflowChoice = async (payload = {}) => {
+  const clean = sanitizeWorkflowAnswerPayload(payload);
+  return request("workflow.answer", clean);
+};
+
+/**
+ * 取消待应答偏好决策卡（workflow.cancel）。
+ * @param {string | { choiceId: string, version?: number }} choiceIdOrPayload
+ * @returns {Promise<Record<string, unknown>>}
+ */
+export const cancelWorkflowChoice = async (choiceIdOrPayload) => {
+  const clean = sanitizeWorkflowCancelPayload(choiceIdOrPayload);
+  return request("workflow.cancel", clean);
 };
 
 // 以下远程写策略/增删目录/路径定位/会话与语言修改接口在智枢首版强制收口为 unsupported
