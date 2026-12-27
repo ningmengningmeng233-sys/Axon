@@ -6,6 +6,7 @@ use crate::webquota::client_tx::{build_local_http_client, fmt_err};
 use crate::webquota::route::{ReadyRole, ReadyV1};
 pub use crate::webquota::GatewayStatus;
 use crate::webquota::WebQuotaSecrets;
+use futures_util::StreamExt;
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,142 @@ const STOP_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_WINDOW: Duration = Duration::from_secs(300);
 const MAX_RECOVERIES_PER_WINDOW: usize = 3;
 const HEALTH_FAILURE_THRESHOLD: u32 = 3;
+pub const MAX_MODELS_PROBE_BODY_BYTES: usize = 1024 * 1024;
+
+fn supervisor_warnings_ring() -> &'static StdMutex<VecDeque<String>> {
+    static RING: OnceLock<StdMutex<VecDeque<String>>> = OnceLock::new();
+    RING.get_or_init(|| StdMutex::new(VecDeque::with_capacity(64)))
+}
+
+fn record_supervisor_warning(msg: &str) {
+    let clean = crate::log_vault::LogVault::redact(msg);
+    let mut guard = supervisor_warnings_ring()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= 64 {
+        guard.pop_front();
+    }
+    guard.push_back(clean);
+}
+
+pub fn recent_supervisor_warnings() -> Vec<String> {
+    supervisor_warnings_ring()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayModelsProbeOutcome {
+    Healthy,
+    AuthRejected(u16),
+    Failed(String),
+}
+
+fn build_strict_loopback_probe_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| fmt_err("初始化网关探活 HTTP 客户端失败", &e))
+}
+
+/// 带网关凭据的限时、限体（<= 1 MiB）、校验 JSON `data` 结构的 `GET /v1/models` 探活。
+/// 严禁探测 `gemini-web2api-go v4.37.0` 不存在的 `/health`。
+pub async fn probe_gateway_models_authenticated(
+    gateway_port: u16,
+    gateway_api_key: &str,
+    timeout: Duration,
+) -> GatewayModelsProbeOutcome {
+    let client = match build_strict_loopback_probe_client(timeout) {
+        Ok(c) => c,
+        Err(e) => return GatewayModelsProbeOutcome::Failed(e),
+    };
+    let url = format!("http://127.0.0.1:{}/v1/models", gateway_port);
+    let mut req = client.get(&url);
+    let trimmed_key = gateway_api_key.trim();
+    if !trimmed_key.is_empty() {
+        req = req.header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", trimmed_key),
+        );
+    }
+
+    let started = tokio::time::Instant::now();
+    let resp = match tokio::time::timeout(timeout, req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return GatewayModelsProbeOutcome::Failed(crate::log_vault::LogVault::redact(
+                &fmt_err("请求网关 /v1/models 失败", &e),
+            ));
+        }
+        Err(_) => {
+            return GatewayModelsProbeOutcome::Failed("请求网关 /v1/models 超时".to_string());
+        }
+    };
+
+    let code = resp.status().as_u16();
+    if matches!(code, 401 | 403) {
+        return GatewayModelsProbeOutcome::AuthRejected(code);
+    }
+    if !resp.status().is_success() {
+        return GatewayModelsProbeOutcome::Failed(format!("网关 /v1/models 返回 HTTP {}", code));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_MODELS_PROBE_BODY_BYTES as u64)
+    {
+        return GatewayModelsProbeOutcome::Failed(
+            "网关 /v1/models 响应体超过 1 MiB 安全上限".to_string(),
+        );
+    }
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut stream = resp.bytes_stream();
+    loop {
+        let rem = timeout.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return GatewayModelsProbeOutcome::Failed("读取网关 /v1/models 响应体超时".to_string());
+        }
+        match tokio::time::timeout(rem, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_MODELS_PROBE_BODY_BYTES {
+                    return GatewayModelsProbeOutcome::Failed(
+                        "网关 /v1/models 响应体超过 1 MiB 安全上限".to_string(),
+                    );
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Some(Err(e))) => {
+                return GatewayModelsProbeOutcome::Failed(crate::log_vault::LogVault::redact(
+                    &fmt_err("读取网关 /v1/models 响应流失败", &e),
+                ));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return GatewayModelsProbeOutcome::Failed(
+                    "读取网关 /v1/models 响应体超时".to_string(),
+                );
+            }
+        }
+    }
+
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        return GatewayModelsProbeOutcome::Failed(
+            "网关 /v1/models 响应不是合法 JSON".to_string(),
+        );
+    };
+    if !val.get("data").is_some_and(|v| v.is_array()) {
+        return GatewayModelsProbeOutcome::Failed(
+            "网关 /v1/models 响应缺少 data 数组结构".to_string(),
+        );
+    }
+    GatewayModelsProbeOutcome::Healthy
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NonRetryableReason {
@@ -59,6 +196,7 @@ impl NonRetryableReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthCheckOutcome {
     Healthy,
+    Degraded(String),
     ProbeFailed(String),
     ProcessExited(String),
     NonRetryable(NonRetryableReason, String),
@@ -97,7 +235,8 @@ struct LaunchSpec {
 #[async_trait]
 trait ManagedProcess: Send + Sync {
     fn pid(&self) -> u32;
-    async fn check_healthy(&mut self, gateway_port: u16) -> HealthCheckOutcome;
+    async fn check_healthy(&mut self, gateway_port: u16, gateway_api_key: &str)
+        -> HealthCheckOutcome;
     async fn kill_and_wait(&mut self);
 }
 
@@ -108,8 +247,6 @@ trait GatewayDriver: Send + Sync {
         spec: &LaunchSpec,
         cancel: &CancellationToken,
     ) -> Result<Box<dyn ManagedProcess>, LaunchFailure>;
-
-    async fn on_restarted(&self, spec: &LaunchSpec);
 }
 
 #[derive(Debug, Clone)]
@@ -134,17 +271,36 @@ impl ManagedProcess for RealManagedProcess {
         self.child.as_ref().and_then(|c| c.id()).unwrap_or(0)
     }
 
-    async fn check_healthy(&mut self, gateway_port: u16) -> HealthCheckOutcome {
+    async fn check_healthy(
+        &mut self,
+        gateway_port: u16,
+        gateway_api_key: &str,
+    ) -> HealthCheckOutcome {
         let Some(child) = self.child.as_mut() else {
             return HealthCheckOutcome::ProcessExited("网关进程未运行".to_string());
         };
         match child.try_wait() {
             Ok(None) => {
-                let addr = format!("127.0.0.1:{}", gateway_port);
-                if tcp_probe_addr(&addr) {
-                    HealthCheckOutcome::Healthy
-                } else {
-                    HealthCheckOutcome::ProbeFailed("网关端口无响应".to_string())
+                match probe_gateway_models_authenticated(
+                    gateway_port,
+                    gateway_api_key,
+                    Duration::from_millis(1500),
+                )
+                .await
+                {
+                    GatewayModelsProbeOutcome::Healthy => HealthCheckOutcome::Healthy,
+                    GatewayModelsProbeOutcome::AuthRejected(code) => {
+                        HealthCheckOutcome::NonRetryable(
+                            NonRetryableReason::UnverifiedIdentity,
+                            format!(
+                                "网关 /v1/models 凭据错误 (HTTP {})，已停止自动重启",
+                                code
+                            ),
+                        )
+                    }
+                    GatewayModelsProbeOutcome::Failed(reason) => {
+                        HealthCheckOutcome::ProbeFailed(reason)
+                    }
                 }
             }
             Ok(Some(exit_status)) => {
@@ -159,10 +315,16 @@ impl ManagedProcess for RealManagedProcess {
     }
 
     async fn kill_and_wait(&mut self) {
+        let pid = self.pid();
         #[cfg(windows)]
         {
             if let Some(ref job) = self.job {
-                let _ = crate::platform::win::terminate_job(job);
+                if let Err(err) = crate::platform::win::terminate_job(job) {
+                    record_supervisor_warning(&format!(
+                        "[webquota_supervisor] terminate_job failed (pid={}): {}",
+                        pid, err
+                    ));
+                }
             }
         }
         #[cfg(unix)]
@@ -178,8 +340,29 @@ impl ManagedProcess for RealManagedProcess {
             }
         }
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            if let Err(err) = child.kill().await {
+                record_supervisor_warning(&format!(
+                    "[webquota_supervisor] child.kill error (pid={}, kind={:?})",
+                    pid,
+                    err.kind()
+                ));
+            }
+            match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    record_supervisor_warning(&format!(
+                        "[webquota_supervisor] child.wait error (pid={}, kind={:?})",
+                        pid,
+                        err.kind()
+                    ));
+                }
+                Err(_) => {
+                    record_supervisor_warning(&format!(
+                        "[webquota_supervisor] child.wait timed out after 3s (pid={})",
+                        pid
+                    ));
+                }
+            }
         }
         #[cfg(unix)]
         {
@@ -208,11 +391,6 @@ impl GatewayDriver for RealGatewayDriver {
         cancel: &CancellationToken,
     ) -> Result<Box<dyn ManagedProcess>, LaunchFailure> {
         spawn_and_wait_ready(spec, cancel).await
-    }
-
-    async fn on_restarted(&self, spec: &LaunchSpec) {
-        let base = format!("http://127.0.0.1:{}", spec.gateway_port);
-        let _ = apply_runtime_config(&base, &spec.secrets.admin_token).await;
     }
 }
 
@@ -527,10 +705,7 @@ async fn run_lifecycle_loop(
             role: ReadyRole::Gateway,
             seq: *seq,
             port,
-            capabilities: vec![
-                "web_channel".to_string(),
-                "auto_delete_conversation".to_string(),
-            ],
+            capabilities: vec!["models_v1".to_string()],
         };
         if let Ok(mut rg) = ready_arc.write() {
             *rg = Some(ready.clone());
@@ -558,7 +733,13 @@ async fn run_lifecycle_loop(
                 };
             }
             drop(guard);
-            publish_ready(spec.gateway_port, &mut ready_seq);
+            let ready = publish_ready(spec.gateway_port, &mut ready_seq);
+            if !is_stale() {
+                let hook_opt = on_recovered_arc.read().ok().and_then(|g| g.clone());
+                if let Some(hook) = hook_opt {
+                    hook(ready);
+                }
+            }
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(Ok(()));
             }
@@ -677,10 +858,6 @@ async fn run_lifecycle_loop(
                                 hook(ready);
                             }
                         }
-                        tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            _ = driver.on_restarted(&spec) => {}
-                        }
                         break;
                     }
                     Err(LaunchFailure::NonRetryable(reason, msg)) => {
@@ -712,6 +889,7 @@ async fn run_lifecycle_loop(
 
         enum PollDecision {
             Healthy,
+            Degraded,
             PendingFailure,
             Recover(String),
             StopNonRetryable(String),
@@ -723,10 +901,22 @@ async fn run_lifecycle_loop(
                 return;
             }
             match guard.as_mut() {
-                Some(proc) => match proc.check_healthy(spec.gateway_port).await {
+                Some(proc) => match proc
+                    .check_healthy(spec.gateway_port, &spec.secrets.gateway_api_key)
+                    .await
+                {
                     HealthCheckOutcome::Healthy => {
                         consecutive_health_failures = 0;
                         PollDecision::Healthy
+                    }
+                    HealthCheckOutcome::Degraded(reason) => {
+                        // 配置不符标降级：保持进程受控降级，绝不累加失败阈值或触发无限重启
+                        consecutive_health_failures = 0;
+                        record_supervisor_warning(&format!(
+                            "[webquota_supervisor] gateway marked degraded without restart: {}",
+                            reason
+                        ));
+                        PollDecision::Degraded
                     }
                     HealthCheckOutcome::ProbeFailed(reason) => {
                         consecutive_health_failures = consecutive_health_failures.saturating_add(1);
@@ -767,7 +957,7 @@ async fn run_lifecycle_loop(
                     backoff_attempt = 0;
                 }
             }
-            PollDecision::PendingFailure => {}
+            PollDecision::Degraded | PollDecision::PendingFailure => {}
             PollDecision::Recover(reason) => {
                 consecutive_health_failures = 0;
                 pending_backoff_error = Some(reason);
@@ -793,7 +983,7 @@ async fn spawn_and_wait_ready(
     if !spec.bin.is_file() {
         return Err(LaunchFailure::NonRetryable(
             NonRetryableReason::UnverifiedIdentity,
-            format!("网关可执行文件不存在: {}", spec.bin.display()),
+            "网关可执行文件不存在".to_string(),
         ));
     }
 
@@ -894,10 +1084,6 @@ async fn spawn_and_wait_ready(
         }
     }
 
-    let client = build_local_http_client(2, 2).map_err(LaunchFailure::Retryable)?;
-
-    let models_url = format!("http://127.0.0.1:{}/v1/models", spec.gateway_port);
-    let auth_header = format!("Bearer {}", spec.secrets.gateway_api_key);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
 
     loop {
@@ -928,13 +1114,14 @@ async fn spawn_and_wait_ready(
                     "网关启动已取消".to_string(),
                 ));
             }
-            res = client
-                .get(&models_url)
-                .header(reqwest::header::AUTHORIZATION, &auth_header)
-                .send() => res,
+            res = probe_gateway_models_authenticated(
+                spec.gateway_port,
+                &spec.secrets.gateway_api_key,
+                Duration::from_secs(2),
+            ) => res,
         };
-        if let Ok(resp) = probe_res {
-            if resp.status().is_success() {
+        match probe_res {
+            GatewayModelsProbeOutcome::Healthy => {
                 if spec.db_path.is_file() {
                     restrict_file_perms(&spec.db_path);
                 }
@@ -948,6 +1135,22 @@ async fn spawn_and_wait_ready(
                     _liveness_write_fd: liveness_write_fd,
                 }));
             }
+            GatewayModelsProbeOutcome::AuthRejected(code) => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    #[cfg(windows)]
+                    let _ = crate::platform::win::terminate_job(&win_job);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(LaunchFailure::NonRetryable(
+                        NonRetryableReason::UnverifiedIdentity,
+                        format!(
+                            "网关 /v1/models 凭据错误 (HTTP {})，已停止无限重启",
+                            code
+                        ),
+                    ));
+                }
+            }
+            GatewayModelsProbeOutcome::Failed(_) => {}
         }
         if tokio::time::Instant::now() >= deadline {
             #[cfg(windows)]
@@ -1001,76 +1204,48 @@ fn unwrap_gateway_config_object(doc: serde_json::Value) -> Result<serde_json::Va
     Ok(inner)
 }
 
-pub async fn apply_runtime_config_verified(
-    base: &str,
-    admin_token: &str,
-) -> Result<RuntimeConfigVerifyReport, String> {
-    const BOOL_TUNING: &[(&str, bool)] = &[
-        ("web_channel", true),
-        ("multi_turn", false),
-        ("auto_delete_conversation", true),
-        ("strict_model", true),
-    ];
-    const INT_TUNING: &[(&str, i64)] = &[
-        ("max_prompt_bytes", 128000),
-        ("stream_idle_timeout_sec", 180),
-        ("request_timeout_sec", 360),
-        ("proxy_cooldown_min", 1),
-        ("per_ip_concurrent", 16),
-        ("per_ip_rpm", 60),
-        ("per_ip_rph", 1200),
-    ];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfigVerifyError {
+    pub message: String,
+    pub observed_web_channel: Option<bool>,
+    pub observed_auto_delete: Option<bool>,
+}
 
-    let clean_base = base.trim_end_matches('/');
-    let url = format!("{}/admin/api/config", clean_base);
-    let auth_header = format!("Bearer {}", admin_token);
-    let client = build_local_http_client(5, 5)?;
+const RUNTIME_BOOL_TUNING: &[(&str, bool)] = &[
+    ("web_channel", true),
+    ("multi_turn", false),
+    ("auto_delete_conversation", true),
+    ("strict_model", true),
+];
 
-    let doc = fetch_admin_json(&client, &url, &auth_header, "读取网关运行配置").await?;
-    let mut cfg_doc = unwrap_gateway_config_object(doc)?;
-    let obj = cfg_doc
-        .as_object_mut()
-        .ok_or_else(|| "网关运行配置不是 JSON 对象".to_string())?;
+const RUNTIME_INT_TUNING: &[(&str, i64)] = &[
+    ("max_prompt_bytes", 128000),
+    ("stream_idle_timeout_sec", 180),
+    ("request_timeout_sec", 360),
+    ("proxy_cooldown_min", 1),
+    ("per_ip_concurrent", 16),
+    ("per_ip_rpm", 60),
+    ("per_ip_rph", 1200),
+];
 
-    // Q1–Q5 verified gateway tuning keys (strictly keeping max_prompt_bytes=128000 for message.txt threshold).
-    for &(k, v) in BOOL_TUNING {
-        obj.insert(k.to_string(), serde_json::Value::Bool(v));
-    }
-    for &(k, v) in INT_TUNING {
-        obj.insert(k.to_string(), serde_json::Value::from(v));
-    }
-
-    let put_resp = crate::crypto_util::send_json_value(
-        client
-            .put(&url)
-            .header(reqwest::header::AUTHORIZATION, &auth_header),
-        &cfg_doc,
-    )
-    .await
-    .map_err(|e| fmt_err("写入网关运行配置失败", &e))?;
-    if !put_resp.status().is_success() {
-        return Err(fmt_err("写入网关运行配置返回 HTTP", &put_resp.status().as_u16()));
-    }
-
-    // Read-back verification (GET /admin/api/config after PUT).
-    let verify_doc = fetch_admin_json(&client, &url, &auth_header, "回读核验网关运行配置").await?;
-    let verified = unwrap_gateway_config_object(verify_doc)?;
-    let vobj = verified
-        .as_object()
-        .ok_or_else(|| "回读核验配置不是 JSON 对象".to_string())?;
-
-    for &(k, expected) in BOOL_TUNING {
+fn check_tuning_matches(
+    vobj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    for &(k, expected) in RUNTIME_BOOL_TUNING {
         if vobj.get(k).and_then(|v| v.as_bool()) != Some(expected) {
             return Err(format!("回读核验失败: {} 期望 {}", k, expected));
         }
     }
-    for &(k, expected) in INT_TUNING {
+    for &(k, expected) in RUNTIME_INT_TUNING {
         if vobj.get(k).and_then(|v| v.as_i64()) != Some(expected) {
             return Err(format!("回读核验失败: {} 期望 {}", k, expected));
         }
     }
+    Ok(())
+}
 
-    Ok(RuntimeConfigVerifyReport {
+fn verified_tuning_report() -> RuntimeConfigVerifyReport {
+    RuntimeConfigVerifyReport {
         web_channel: true,
         multi_turn: false,
         strict_model: true,
@@ -1082,7 +1257,132 @@ pub async fn apply_runtime_config_verified(
         per_ip_concurrent: 16,
         per_ip_rpm: 60,
         per_ip_rph: 1200,
-    })
+    }
+}
+
+/// 单一配置协调入口：先回读校验，若已满足则零写入直接通过；若不符则执行有界补写至多 1 次并回读复核。
+pub async fn reconcile_runtime_config_verified(
+    base: &str,
+    admin_token: &str,
+) -> Result<RuntimeConfigVerifyReport, RuntimeConfigVerifyError> {
+    let trimmed_tok = admin_token.trim();
+    if trimmed_tok.is_empty() {
+        return Err(RuntimeConfigVerifyError {
+            message: "缺少网关管理凭证，无法校验运行配置".to_string(),
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        });
+    }
+    let clean_base = base.trim_end_matches('/');
+    let url = format!("{}/admin/api/config", clean_base);
+    let auth_header = format!("Bearer {}", trimmed_tok);
+    let client = build_strict_loopback_probe_client(Duration::from_secs(5)).map_err(|e| {
+        RuntimeConfigVerifyError {
+            message: e,
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        }
+    })?;
+
+    let doc = fetch_admin_json(&client, &url, &auth_header, "读取网关运行配置")
+        .await
+        .map_err(|e| RuntimeConfigVerifyError {
+            message: crate::log_vault::LogVault::redact(&e),
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        })?;
+    let mut cfg_doc = unwrap_gateway_config_object(doc).map_err(|e| RuntimeConfigVerifyError {
+        message: e,
+        observed_web_channel: None,
+        observed_auto_delete: None,
+    })?;
+
+    if let Some(existing_obj) = cfg_doc.as_object() {
+        if check_tuning_matches(existing_obj).is_ok() {
+            return Ok(verified_tuning_report());
+        }
+    }
+
+    let obj = cfg_doc
+        .as_object_mut()
+        .ok_or_else(|| RuntimeConfigVerifyError {
+            message: "网关运行配置不是 JSON 对象".to_string(),
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        })?;
+
+    // Q1–Q5 verified gateway tuning keys (strictly keeping max_prompt_bytes=128000 for message.txt threshold).
+    for &(k, v) in RUNTIME_BOOL_TUNING {
+        obj.insert(k.to_string(), serde_json::Value::Bool(v));
+    }
+    for &(k, v) in RUNTIME_INT_TUNING {
+        obj.insert(k.to_string(), serde_json::Value::from(v));
+    }
+
+    let put_resp = crate::crypto_util::send_json_value(
+        client
+            .put(&url)
+            .header(reqwest::header::AUTHORIZATION, &auth_header),
+        &cfg_doc,
+    )
+    .await
+    .map_err(|e| RuntimeConfigVerifyError {
+        message: crate::log_vault::LogVault::redact(&fmt_err("写入网关运行配置失败", &e)),
+        observed_web_channel: None,
+        observed_auto_delete: None,
+    })?;
+    if !put_resp.status().is_success() {
+        return Err(RuntimeConfigVerifyError {
+            message: fmt_err("写入网关运行配置返回 HTTP", &put_resp.status().as_u16()),
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        });
+    }
+
+    // Read-back verification (GET /admin/api/config after bounded single PUT).
+    let verify_doc = fetch_admin_json(&client, &url, &auth_header, "回读核验网关运行配置")
+        .await
+        .map_err(|e| RuntimeConfigVerifyError {
+            message: crate::log_vault::LogVault::redact(&e),
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        })?;
+    let verified =
+        unwrap_gateway_config_object(verify_doc).map_err(|e| RuntimeConfigVerifyError {
+            message: e,
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        })?;
+    let vobj = verified
+        .as_object()
+        .ok_or_else(|| RuntimeConfigVerifyError {
+            message: "回读核验配置不是 JSON 对象".to_string(),
+            observed_web_channel: None,
+            observed_auto_delete: None,
+        })?;
+
+    let observed_wc = vobj.get("web_channel").and_then(|v| v.as_bool());
+    let observed_ad = vobj
+        .get("auto_delete_conversation")
+        .and_then(|v| v.as_bool());
+    if let Err(mismatch) = check_tuning_matches(vobj) {
+        return Err(RuntimeConfigVerifyError {
+            message: mismatch,
+            observed_web_channel: Some(observed_wc.unwrap_or(false)),
+            observed_auto_delete: Some(observed_ad.unwrap_or(false)),
+        });
+    }
+
+    Ok(verified_tuning_report())
+}
+
+pub async fn apply_runtime_config_verified(
+    base: &str,
+    admin_token: &str,
+) -> Result<RuntimeConfigVerifyReport, String> {
+    reconcile_runtime_config_verified(base, admin_token)
+        .await
+        .map_err(|e| e.message)
 }
 
 async fn fetch_admin_json(
@@ -1111,7 +1411,7 @@ pub async fn apply_runtime_config(base: &str, admin_token: &str) -> Result<(), S
         .map(|_| ())
 }
 
-fn extract_enabled_proxy_ids(payload: &serde_json::Value) -> Vec<String> {
+fn extract_enabled_proxy_ids_raw(payload: &serde_json::Value) -> Vec<String> {
     let items: &[serde_json::Value] = if let Some(arr) = payload.as_array() {
         arr
     } else if let Some(arr) = payload.get("items").and_then(|v| v.as_array()) {
@@ -1150,11 +1450,16 @@ fn extract_enabled_proxy_ids(payload: &serde_json::Value) -> Vec<String> {
             ids.push(u.to_string());
         }
     }
-
-    if ids.is_empty() {
-        ids.push("1".to_string());
-    }
     ids
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyCooldownResetOutcome {
+    Unconfigured,
+    Skipped,
+    Coalesced,
+    Reset(Vec<String>),
+    Failed(String),
 }
 
 fn reset_debounce_map() -> &'static StdMutex<HashMap<String, std::time::Instant>> {
@@ -1162,7 +1467,14 @@ fn reset_debounce_map() -> &'static StdMutex<HashMap<String, std::time::Instant>
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-pub async fn reset_cooled_proxies(base: &str, admin_token: &str) -> Result<Vec<String>, String> {
+pub async fn reset_cooled_proxies_detailed(
+    base: &str,
+    admin_token: &str,
+) -> ProxyCooldownResetOutcome {
+    let trimmed_tok = admin_token.trim();
+    if trimmed_tok.is_empty() {
+        return ProxyCooldownResetOutcome::Unconfigured;
+    }
     let clean_base = base.trim_end_matches('/').to_string();
     {
         let mut guard = reset_debounce_map()
@@ -1171,30 +1483,68 @@ pub async fn reset_cooled_proxies(base: &str, admin_token: &str) -> Result<Vec<S
         let now = std::time::Instant::now();
         if let Some(last) = guard.get(&clean_base) {
             if now.duration_since(*last) < RESET_DEBOUNCE {
-                return Ok(Vec::new());
+                return ProxyCooldownResetOutcome::Coalesced;
             }
         }
         guard.insert(clean_base.clone(), now);
     }
 
-    let auth_header = format!("Bearer {}", admin_token);
-    let client = build_local_http_client(5, 5)?;
+    let auth_header = format!("Bearer {}", trimmed_tok);
+    let client = match build_local_http_client(5, 5) {
+        Ok(c) => c,
+        Err(e) => {
+            return ProxyCooldownResetOutcome::Failed(crate::log_vault::LogVault::redact(&e));
+        }
+    };
 
     let list_url = format!("{}/admin/api/proxies", clean_base);
-    let payload = fetch_admin_json(&client, &list_url, &auth_header, "查询网关代理列表").await?;
-    let ids = extract_enabled_proxy_ids(&payload);
+    let payload = match fetch_admin_json(&client, &list_url, &auth_header, "查询网关代理列表").await {
+        Ok(p) => p,
+        Err(e) => {
+            return ProxyCooldownResetOutcome::Failed(crate::log_vault::LogVault::redact(&e));
+        }
+    };
+    let explicit_empty = payload.as_array().is_some_and(|a| a.is_empty())
+        || payload
+            .get("items")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.is_empty())
+        || payload
+            .get("proxies")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.is_empty());
+    let mut ids = extract_enabled_proxy_ids_raw(&payload);
+    if ids.is_empty() {
+        if explicit_empty {
+            return ProxyCooldownResetOutcome::Skipped;
+        }
+        ids.push("1".to_string());
+    }
 
     let mut reset_ids = Vec::new();
     for id in ids {
         let reset_url = format!("{}/admin/api/proxies/{}/reset", clean_base, id);
-        let resp = client
+        let resp = match client
             .post(&reset_url)
             .header(reqwest::header::AUTHORIZATION, &auth_header)
             .send()
             .await
-            .map_err(|e| format!("重置代理 {} 失败: {}", id, e))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return ProxyCooldownResetOutcome::Failed(crate::log_vault::LogVault::redact(
+                    &format!("重置代理 {} 失败: {}", id, e),
+                ));
+            }
+        };
         if resp.status().is_success() {
             reset_ids.push(id);
+        } else {
+            return ProxyCooldownResetOutcome::Failed(format!(
+                "重置代理 {} 返回 HTTP {}",
+                id,
+                resp.status().as_u16()
+            ));
         }
     }
 
@@ -1202,7 +1552,21 @@ pub async fn reset_cooled_proxies(base: &str, admin_token: &str) -> Result<Vec<S
         guard.insert(clean_base, std::time::Instant::now());
     }
 
-    Ok(reset_ids)
+    if reset_ids.is_empty() {
+        ProxyCooldownResetOutcome::Skipped
+    } else {
+        ProxyCooldownResetOutcome::Reset(reset_ids)
+    }
+}
+
+pub async fn reset_cooled_proxies(base: &str, admin_token: &str) -> Result<Vec<String>, String> {
+    match reset_cooled_proxies_detailed(base, admin_token).await {
+        ProxyCooldownResetOutcome::Reset(ids) => Ok(ids),
+        ProxyCooldownResetOutcome::Coalesced
+        | ProxyCooldownResetOutcome::Skipped
+        | ProxyCooldownResetOutcome::Unconfigured => Ok(Vec::new()),
+        ProxyCooldownResetOutcome::Failed(err) => Err(err),
+    }
 }
 
 /// B02 managed recovery backoff schedule: `1s / 2s / 4s`.
@@ -1534,7 +1898,11 @@ mod tests {
             self.pid
         }
 
-        async fn check_healthy(&mut self, _gateway_port: u16) -> HealthCheckOutcome {
+        async fn check_healthy(
+            &mut self,
+            _gateway_port: u16,
+            _gateway_api_key: &str,
+        ) -> HealthCheckOutcome {
             if let Some(next) = self.outcomes.lock().unwrap().pop_front() {
                 return next;
             }
@@ -1642,8 +2010,6 @@ mod tests {
                 }
             }
         }
-
-        async fn on_restarted(&self, _spec: &LaunchSpec) {}
     }
 
     async fn pump_virtual_clock(secs: u64) {
@@ -1920,5 +2286,209 @@ mod tests {
         assert_eq!(sup.status(), GatewayStatus::Stopped);
         assert_eq!(driver.spawn_calls.load(Ordering::SeqCst), 2);
         assert_eq!(driver.live_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn b4_authenticated_models_probe_validates_schema_size_401_and_never_hits_health() {
+        let health_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hh = Arc::clone(&health_hits);
+        let md = Arc::clone(&mode);
+
+        let app = Router::new()
+            .route(
+                "/health",
+                get(move || {
+                    let hh = Arc::clone(&hh);
+                    async move {
+                        hh.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| {
+                    let md = Arc::clone(&md);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer expected-gw-key" {
+                            return axum::response::IntoResponse::into_response(
+                                StatusCode::UNAUTHORIZED,
+                            );
+                        }
+                        match md.load(Ordering::SeqCst) {
+                            0 => axum::response::IntoResponse::into_response(Json(
+                                serde_json::json!({"object": "list", "data": [{"id": "gemini-4-neon"}]}),
+                            )),
+                            1 => axum::response::IntoResponse::into_response(Json(
+                                serde_json::json!({"object": "not_a_list"}),
+                            )),
+                            _ => {
+                                let oversized = "x".repeat(MAX_MODELS_PROBE_BODY_BYTES + 128);
+                                axum::response::IntoResponse::into_response((
+                                    StatusCode::OK,
+                                    oversized,
+                                ))
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Valid credential + valid JSON `data` array -> Healthy
+        assert_eq!(
+            probe_gateway_models_authenticated(port, "expected-gw-key", Duration::from_secs(2)).await,
+            GatewayModelsProbeOutcome::Healthy
+        );
+        // 2. Wrong credential -> AuthRejected(401)
+        assert_eq!(
+            probe_gateway_models_authenticated(port, "wrong-key", Duration::from_secs(2)).await,
+            GatewayModelsProbeOutcome::AuthRejected(401)
+        );
+        // 3. Missing `data` array -> Failed
+        mode.store(1, Ordering::SeqCst);
+        assert!(matches!(
+            probe_gateway_models_authenticated(port, "expected-gw-key", Duration::from_secs(2)).await,
+            GatewayModelsProbeOutcome::Failed(_)
+        ));
+        // 4. Oversized > 1 MiB body -> Failed
+        mode.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            probe_gateway_models_authenticated(port, "expected-gw-key", Duration::from_secs(2)).await,
+            GatewayModelsProbeOutcome::Failed(ref msg) if msg.contains("1 MiB")
+        ));
+        assert_eq!(
+            health_hits.load(Ordering::SeqCst),
+            0,
+            "must NEVER probe nonexistent /health on Go gateway"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn b4_periodic_401_stops_without_restart_and_degraded_does_not_restart() {
+        tokio::time::pause();
+        // Part A: Degraded outcome during health poll must NOT restart process even after 5 polls
+        let healthy_a = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let driver_a = Arc::new(MockGatewayDriver::new(vec![MockLaunchStep::Succeed {
+            delay: Duration::ZERO,
+            healthy: Arc::clone(&healthy_a),
+            outcomes: vec![
+                HealthCheckOutcome::Degraded("config mismatch".into()),
+                HealthCheckOutcome::Degraded("config mismatch".into()),
+                HealthCheckOutcome::Degraded("config mismatch".into()),
+                HealthCheckOutcome::Degraded("config mismatch".into()),
+            ],
+            ignore_cancel: false,
+        }]));
+        let sup_a = GatewaySupervisor::with_driver(driver_a.clone());
+        sup_a
+            .start(
+                Path::new("fake-gw"),
+                18083,
+                Path::new("."),
+                &WebQuotaSecrets::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            pump_virtual_clock(10).await;
+        }
+        assert_eq!(driver_a.spawn_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(sup_a.status(), GatewayStatus::Running { .. }));
+        sup_a.stop().await;
+
+        // Part B: 401 NonRetryable during health poll stops immediately with 0 restarts
+        let healthy_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let driver_b = Arc::new(MockGatewayDriver::new(vec![MockLaunchStep::Succeed {
+            delay: Duration::ZERO,
+            healthy: Arc::clone(&healthy_b),
+            outcomes: vec![HealthCheckOutcome::NonRetryable(
+                NonRetryableReason::UnverifiedIdentity,
+                "网关 /v1/models 凭据错误 (HTTP 401)".into(),
+            )],
+            ignore_cancel: false,
+        }]));
+        let sup_b = GatewaySupervisor::with_driver(driver_b.clone());
+        sup_b
+            .start(
+                Path::new("fake-gw"),
+                18083,
+                Path::new("."),
+                &WebQuotaSecrets::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        pump_virtual_clock(10).await;
+        assert_eq!(sup_b.status(), GatewayStatus::Stopped);
+        pump_virtual_clock(60).await;
+        assert_eq!(driver_b.spawn_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn b4_reconcile_runtime_config_reads_first_and_writes_at_most_once() {
+        let put_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ph = Arc::clone(&put_hits);
+        let stored = Arc::new(StdMutex::new(serde_json::json!({
+            "config": {
+                "web_channel": false,
+                "multi_turn": true,
+                "auto_delete_conversation": false,
+                "strict_model": false,
+                "max_prompt_bytes": 64000,
+                "stream_idle_timeout_sec": 30,
+                "request_timeout_sec": 60,
+                "proxy_cooldown_min": 5,
+                "per_ip_concurrent": 4,
+                "per_ip_rpm": 10,
+                "per_ip_rph": 100
+            }
+        })));
+        let st_get = Arc::clone(&stored);
+        let st_put = Arc::clone(&stored);
+        let app = Router::new().route(
+            "/admin/api/config",
+            get(move || {
+                let s = Arc::clone(&st_get);
+                async move { Json(s.lock().unwrap().clone()) }
+            })
+            .put(move |body: Bytes| {
+                let s = Arc::clone(&st_put);
+                let ph = Arc::clone(&ph);
+                async move {
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    *s.lock().unwrap() = serde_json::json!({ "config": val });
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{}", addr);
+        // 1st reconcile: readback detects mismatch -> writes once -> verifies readback
+        reconcile_runtime_config_verified(&base, "adm-tok").await.unwrap();
+        assert_eq!(put_hits.load(Ordering::SeqCst), 1);
+
+        // 2nd reconcile: readback sees already compliant config -> 0 writes!
+        reconcile_runtime_config_verified(&base, "adm-tok").await.unwrap();
+        assert_eq!(put_hits.load(Ordering::SeqCst), 1);
+        srv.abort();
     }
 }
