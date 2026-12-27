@@ -1,6 +1,6 @@
 # 项目高频踩坑与错题本（Pitfalls & Guardrails）
 
-> 本文件记录历次 `strict-review` 打回暴露出的真实项目易错点（原位去重合并，严控在 20 条以内、硬上限 30 条，不记日期流水账）。所有 Author 动工前必读：
+> 本文件记录历次 `strict-review` 打回暴露出的真实项目易错点（原位去重合并，严控在 25 条以内、硬上限 30 条，不记日期流水账）。所有 Author 动工前必读：
 
 1. **[Tauri/Windows] 局部透明置顶窗禁刷全窗亚克力 & 必须物理缩窗**：
    - 禁止：类似 `ball` / `edge-dock` 这类局部置顶挂件对整个 HWND 调用 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`（会产生全屏/大矩形幽灵透明底板吞噬鼠标事件）。
@@ -81,3 +81,19 @@
 20. **[Updater/Rollback] 仅 `Ready` 态可重启退出，禁吞回滚错误且绝不触碰 `data/`**：
     - Why: `apply_app_update` 在 `UpToDate` 等非 `Ready` 态触发重启会导致无意义退出与体验断裂；吞掉 `restore_old_backup` 错误或被 `interactive === false` 隐藏会让最严重的自动回滚失败静默失声；误碰 `data/` 会损毁用户配置与本地凭据。
     - Rule: `apply_app_update` 必须仅在 `state == UpdateStateKind::Ready` 时才执行重启/退出；严禁 `let _ = restore_old_backup(...)` 吞错，失败必须置显式 `rollback_failed` 状态且前端无论 `interactive` 标志均强制展示恢复横幅与手动还原 `Axon.exe.old` 指引；下载、解压与原子替换全程严禁读写或列举 `data/`。
+
+21. **[WebQuota/AGY-Lab-ShortId] AGY Lab `customModels` 仅取前 12 位作短 ID，新增模型必须互异短 ID**：
+    - Why: AGY Lab 客户端剥离非字母数字字符后仅取 `model-connections.json` `id` 的前 12 位（`derive_short_id12`）作为槽位短 ID；复用旧固定前缀（如 `axonwebquota` / `lingohubwebq`）会导致多模型撞车相互覆写槽位，覆盖写入明文 `apiKey` 还会降级客户端 `safeStorage` 密文态。
+    - Rule: 禁止为不同模型复用固定 12 位前缀或向 Lab 写入新明文 `apiKey`；新增模型必须经 `derive_non_colliding_managed_id` 加盐生成互异短 ID，三方合并以现行对象为基座无损保留 `safeStorage` 密文与未知字段，持锁后复核两文件 SHA-256 拦截漂移零写入。
+
+22. **[WebQuota/8084-Probe-Post] 8084 无 `/health`，探活统一走鉴权 `GET /v1/models`，业务 POST 禁 502/超时后重发**：
+    - Why: 8084 网关没有 `/health` 端点（盲探会误判离线），鉴权错（401/403）若当作可重试故障会陷入无限重启；非幂等业务 `POST` 在 `502`、超时或网络异常后重发会引发重复扣费与上游副作用，响应头刷出后重试还会破坏流式响应。
+    - Rule: 探活统一走限时、限体（`<= 1 MiB`）且校验 JSON `data` 数组的鉴权 `GET /v1/models`（401/403 标 `NonRetryable` 停止重启）；业务 `POST` 严禁在 `502`/超时/网络错/重定向后重发（严格 `POST <= 1`）；单一配置协调器持锁按 `(instance_id, epoch, role, seq)` 拒旧代/重复事件。
+
+23. **[Rust/Build-WinTestManifest] `tauri_build` 的 `resource.lib` 仅绑 `bins`，Windows `cargo test --lib` 需 `+whole-archive` 附带清单**：
+    - Why: `tauri_build::build()` 生成的 `resource.lib`（含 Win32 Common Controls v6 清单）默认仅链接进 `[[bin]]`，Windows 下 `cargo test --lib` 缺失该清单会触发 `0xc0000139`（`STATUS_ENTRYPOINT_NOT_FOUND`）崩溃。
+    - Rule: 必须在 `src-tauri/build.rs` 对 Windows 目标输出 `cargo:rustc-link-arg-tests=<OUT_DIR>/resource.lib`，并在 `src-tauri/src/lib.rs` 挂载 `#[cfg(all(windows, test))] #[link(name = "resource", kind = "static", modifiers = "+whole-archive")] extern "C" {}`（严禁通过跳过 Windows 库单测规避）。
+
+24. **[Rust/Build-SharedTarget] 共享 `CARGO_TARGET_DIR` 时严禁在多 worktree 并发跑 `cargo`**：
+    - Why: 多 worktree 共享同一 `CARGO_TARGET_DIR` 并发运行 `cargo` 会争抢 build-script 锁、覆写指纹缓存与 `resource.lib`，并放大 Windows 页面文件压力引发假失败或 `os error 1455`。
+    - Rule: 严禁在并行工兵 worktree 中各自跑 `cargo`（工兵阶段仅做只读静态/语法校验）；合并回主仓后统一在主仓按 `-j 1`/`-j 2` 跑一次增量编译与测试。

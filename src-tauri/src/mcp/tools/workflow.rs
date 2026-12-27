@@ -1104,7 +1104,7 @@ impl WorkflowStore {
             }
             ChoiceStatus::Answered => {
                 if rec.answer_digest.as_deref() == Some(answer_digest.as_str())
-                    && (req.version == 1 || req.version == rec.version)
+                    && (req.version == rec.version.saturating_sub(1) || req.version == rec.version)
                 {
                     let view = rec.to_json_view();
                     let cur_ver = rec.version;
@@ -1448,7 +1448,7 @@ pub fn validate_single_verify_command(cmd: &str) -> Result<String, AppError> {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' && (in_single || in_double) {
+        if b == b'\\' && in_double {
             i += 2;
             continue;
         }

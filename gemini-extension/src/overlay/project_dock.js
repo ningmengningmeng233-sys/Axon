@@ -267,7 +267,12 @@ export function createProjectDockController(ctx) {
       }
 
       const en = getLang() === "en";
-      const projects = Array.isArray(ctx.state.dashboard?.projects) ? ctx.state.dashboard.projects : [];
+      const rawWs = ctx.state.dashboard?.workspace;
+      const projects = Array.isArray(ctx.state.dashboard?.projects) && ctx.state.dashboard.projects.length > 0
+        ? ctx.state.dashboard.projects
+        : rawWs && (rawWs.id || rawWs.name)
+          ? [{ id: String(rawWs.id || rawWs.name), name: String(rawWs.name || rawWs.id), readOnly: Boolean(rawWs.readOnly) }]
+          : [];
       const historyLinks = scanGeminiHistoryLinks(document);
       const curPath = globalThis.location?.pathname || "/";
 

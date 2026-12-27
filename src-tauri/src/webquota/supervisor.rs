@@ -1000,6 +1000,7 @@ async fn spawn_and_wait_ready(
     }
 
     let mut cmd = tokio::process::Command::new(&spec.bin);
+    crate::infra::exec::sanitize_billing_env_vars_for_managed_tokio_child(&mut cmd);
     cmd.arg("--port")
         .arg(spec.gateway_port.to_string())
         .arg("--admin-token")

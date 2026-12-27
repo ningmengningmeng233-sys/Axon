@@ -179,6 +179,7 @@ pub fn diagnose_slots_readonly(slots: &OrderedJsonObject) -> SlotReadonlyDiagnos
     diag
 }
 
+#[cfg(test)]
 pub fn all_slot_keys_for_short_id(short_id: &str) -> Vec<String> {
     let mut keys = Vec::with_capacity(24);
     let efforts = ["", "-low", "-medium", "-high", "-minimal", "-xhigh"];

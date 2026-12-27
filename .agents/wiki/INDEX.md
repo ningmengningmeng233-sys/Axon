@@ -7,16 +7,16 @@
 - [模块依赖图谱与爆炸半径](./_generated/MODULE_GRAPH.md) — **跨模块改动与定位实现必查**
 - [交互式可视化架构看板](./_generated/graph-viewer.html) — **面向人类：浏览器直接打开查看 L1 模块拓扑 / L2 爆炸半径 / L3 组件变体库**
 - [系统技术约定与设计模式](./SYSTEM_PATTERNS.md) — 状态管理、接口请求、样式与多窗口架构规范
-- [高频踩坑与错题本](./PITFALLS.md) — **编码与 Review 前必读，防止重犯历史扣分项（当前已沉淀 20 条铁律）**
+- [高频踩坑与错题本](./PITFALLS.md) — **编码与 Review 前必读，防止重犯历史扣分项（当前已沉淀 24 条铁律）**
 
 ## 2. 核心架构与业务域速览
 - **6 窗口与双轨前端架构 (Multi-Window & Dual-Channel)**：
-  - `main` (`src/panel/`)：一屏整合流主面板，包含快捷桥接条、模块化用量流（拖拽排序/显隐，`ctx.ts` 0 `export let` 域状态存储；`home_cards*.ts` 拆分且均 `<= 504` 行，含 R7 凭据表单 `home_creds_form.ts` 与自定义计划 `home_custom_plans.ts`）、独立首页 45 天轻趋势叶子模块（`home_trend_lite.ts`）、首次引导（`onboarding.ts` 3 选 1 + 老用户零弹窗 + 定位 B）、便携自更新横幅（`updater_ctrl.ts`）、代理模式保留（`bridge_ctrl.ts`）与声明式设置页（`settings_schema.ts`，含 `labs` 折叠分组）。
+  - `main` (`src/panel/`)：一屏整合流主面板，包含快捷桥接条、模块化用量流（拖拽排序/显隐，`ctx.ts` 0 `export let` 域状态存储；`home_cards*.ts` 拆分且均 `<= 504` 行，含 R7 凭据表单 `home_creds_form.ts` 与自定义计划 `home_custom_plans.ts`）、独立首页 45 天轻趋势叶子模块（`home_trend_lite.ts`）、首次引导（`onboarding.ts` 3 选 1 + 老用户零弹窗 + 定位 B）、便携自更新横幅（`updater_ctrl.ts`）、代理模式保留与 Cloudflare 协议切换（`bridge_ctrl.ts`，`auto`/`http2`）、WebQuota 短 ID/密钥同步引导（`webquota_view.ts`）与声明式设置页（`settings_schema.ts`，含 `labs` 折叠分组）。
   - `ball` (`src/ball/`) & `ball-menu` (`src/ball-menu/`)：WebGL 灵动悬浮球与快捷菜单，支持 6 款灵珠着色器与边缘磁吸。
   - `approve` (`src/approve/`)：安全控制审批窗口，支持 Diff 查看与一键审批/拒绝。
   - `dashboard` (`src/dashboard/`)：独立宽屏统计大盘，包含 370 天发光热力图、趋势堆叠柱状图/K 线图、下钻明细与多格式账单导出。
   - `edgeDock` (`src/edge-dock/`)：桌面边缘隐形/悬停半透明停靠条（默认关闭）。
-  - **双轨构建隔离与懒加载**：个人版 `dist/` core **828.18 KiB**（`848,052 B`）vs 公开版 `dist-public/` core **826.92 KiB**（`846,770 B`，硬门禁 `<= 840 KiB`），另独立懒加载英文包 `a/i18n-en.js` **117.08 KiB**（`119,886 B <= 120 KiB`）；`channel.json` 启动互校 + 分渠道报告 `ASSET_REPORT.<channel>.json`。
+  - **双轨构建隔离与懒加载**：个人版 `dist/` core **829.13 KiB**（`849,034 B`）vs 公开版 `dist-public/` core **827.88 KiB**（`847,752 B`，硬门禁 `<= 840 KiB`），另独立懒加载英文包 `a/i18n-en.js` **117.58 KiB**（`120,399 B <= 120 KiB`），公开轻量精简包 **5.850 MiB**（`6,134,056 B <= 6 MiB`）；`channel.json` 启动互校 + 分渠道报告 `ASSET_REPORT.<channel>.json`。
 - **共享底座 (`src/shared/`)**：
   - `ipc.ts` / `ipc/{client,types}.ts`：唯一合法 IPC 请求门面、事件监听与完整类型定义（含 `deleteCustomApiPlan`、`check_app_update` / `apply_app_update` / `get_update_status` 与 `rollback_failed`）。
   - `i18n/{index,en}.ts`：全 6 窗口中英双语底座（`hydrateDom`、有界 `trCache`、游离节点与用户数据保护、动态加载失败回退 `zh-CN`；`i18n_parity.test.ts` 守门）。
@@ -28,12 +28,12 @@
   - `bootstrap/`：应用装配、窗口事件、`loops/` 与统一 `watch` 停机总闸（`shutdown.rs`）。
   - `config/`、`state/` & `config_writer.rs`：分层配置模型、运行时状态与两档写盘（含 `update_config_deferred` 防抖落盘）。
   - `ext/{mod,real,stub}`：收口至 9 处 `private-ext` 门控边界，`env_shield` 归入 `ext/real/env_shield/`。
-  - `infra/{time,download,http,net,exec}`：统一时间、校验下载底座与 `http.rs` 四模式代理策略工厂（`Direct`/`Custom`/`System`/`Auto` + `POST` 禁自动重发）。
+  - `infra/{time,download,http,net,exec}`：统一时间、校验下载底座、`http.rs` 四模式代理策略工厂（`Direct`/`Custom`/`System`/`Auto` + `POST` 禁自动重发）与 `exec.rs` 托管子进程计费环境变量清洗辅助函数。
   - `platform/win/`：Windows 亚克力磨砂、事件驱动低唤醒（`power.rs`）与合并通知队列（`notify.rs`）。
-  - `mcp/server/`：6 域 21 路由 MCP HTTP 服务与权限中间件。
-  - `i18n.rs` & `updater/{mod,manifest,swap,tests}.rs`：`i18n.rs` 以无锁 `AtomicU8` 同步托盘 tooltip（`tray_tooltip_for_tunnel`）、通知文案与 6 窗口标题；`updater/` 实现 `Axon-releases` Ed25519 清单验签、SHA-256 与 Zip-Slip 守卫、`.old` 原子替换与启动自检回滚（含显式 `rollback_failed`，绝不触碰 `data/`，全量 **149/149** IPC ACL 覆盖）。
-  - `monitor/` & `security/` & `tunnel/`：`monitor/{state,persist,refresh,aggregate,mod_tests}.rs`（`source = 'axon'` / `axon_saved_tokens` / `axon_calls`，兼容老 `'lingoball'` 与 `lingoball_*`）、`monitor/pushed_store.rs`（`pushed_plans.json` v2 权威存储、先写盘再推版本与独立 `revocations` 墓碑）、`monitor/limits/custom_plans/{mod,ssrf_guard,protocols,creds_tx,tests}.rs`、`security/approval_tests.rs`、双向撤销 `native_host.rs` / `native_backend.rs`（`com.axon.web_bridge` / `web-bridge@axon.local` / `X-Axon-Native`）及反向隧道自动重连。
+  - `mcp/server/` & `mcp/tools/`：6 域 21 路由 MCP HTTP 服务与权限中间件；**26 个 MCP 工具**（原 20 + 新增增效 6 件套：`code_outline`、`batch_search`、`project_bootstrap`、`edit_and_verify`、`update_progress`、`ask_user_choice`，分置 `outline.rs` / `batch_search.rs` / `workflow.rs`），`window_capture.rs` 补充并发限流/5s 超时/`IsIconic` 诊断，`fs_ops/search.rs` 补非 Git `.gitignore` 有界搜索。
+  - `engines.rs` & `i18n.rs` & `updater/{mod,manifest,swap,tests}.rs`：只读引擎中心新增 `dsh-agy-bridge`（`0.4.1`）与 `agy-lab`（`1.4.6`）版本检测（`can_upgrade: false`）；`i18n.rs` 以无锁 `AtomicU8` 同步托盘 tooltip（`tray_tooltip_for_tunnel`）、通知文案与 6 窗口标题；`updater/` 实现 `Axon-releases` Ed25519 清单验签、SHA-256 与 Zip-Slip 守卫、`.old` 原子替换与启动自检回滚（含显式 `rollback_failed`，绝不触碰 `data/`，全量 **149/149** IPC ACL 覆盖）。
+  - `monitor/`、`webquota/`、`security/` & `tunnel/`：`monitor/{state,persist,refresh,aggregate,quota_alerts,mod_tests}.rs`（含 5h/7d 迟滞去重水位预警 `quota_alerts.rs`、`source = 'axon'` 兼容老 `'lingoball'`）；`monitor/pushed_store.rs`（`pushed_plans.json` v2 权威存储与独立 `revocations` 墓碑）；`monitor/limits/custom_plans/{mod,ssrf_guard,protocols,creds_tx,tests}.rs`；`webquota/{client_tx,slots,relay,supervisor,mod}.rs`（AGY Lab 12 位短 ID 防碰撞、三方无损合并、`ClientApplyReport` 密钥状态机、动态 7 档解析、8084 单一配置协调器 + `/v1/models` 鉴权探活 + POST `<= 1`）；`security/approval_tests.rs`、双向撤销与非审批工作流原语 `workflow.{get,answer,cancel}` 的 `native_host.rs`（含严格 chunked 解析）/ `native_backend.rs`（`com.axon.web_bridge` / `web-bridge@axon.local` / `X-Axon-Native`），以及支持 `cloudflare_protocol`（`auto`/`http2`）、Named stderr 排空与 429 退避代次控制的 `tunnel/{cloudflare,mod}.rs`。
 - **网页桥扩展（「智枢 · 网页桥」）与构建门禁 (`gemini-extension/src/`, `scripts/`)**：
-  - `gemini-extension/src/overlay/`：12 个 ESM 模块 + `overlay.css`（`@ts-check` 零 `any`，导出 `mountAxonOverlay` 与 `data-axon-*` 属性），构建产物 `axon-web-bridge-{chromium,firefox}.zip`；由 `.gitattributes` 锁定 `overlay.css` 与 `bridge_overlay.js` 为 LF 并经 `build_overlay.mjs --check` 校验产物与黄金哈希零漂移。
-  - `gemini-extension/src/plan_{sync,binding_store,collector,parsers,radar,transport}.js`：按职责拆分为 `<= 537` 行模块（`plan_radar.js` 537 行），保留 `bound_plan_sites` 单串行写队列、坏记录 `previewRepair()`/`applyRepair()` 版本校验修复、只读预览→落盘→推送与双向撤销回执。
-  - `scripts/` & CI：包名 `"name": "axon"`、版本号 SSOT `2.3.0`（`check_version_ssot.mjs`）、`build_update_manifest.mjs`（Ed25519 更新清单构建与校验）、单一二进制隐私深扫真源（`scan_binary_privacy.mjs`）、公开版发布流（`release_public.mjs`）、**6 MiB** 硬门禁（`lite_size_policy.mjs`）、同卷暂存原子提升打包（`package_release.mjs`，`APP_FOLDER_NAME = '智枢'`）、分渠道包体报告（`check_release_bundle.mjs` → `ASSET_REPORT.<channel>.json`，含 `coreBytes` 与 `lazyLocaleBytes` 双预算门禁）与跨平台 CI `pnpm install --frozen-lockfile` 规范。
+  - `gemini-extension/src/overlay/`：12 个核心 ESM 模块 + `overlay.css`（黄金哈希冻结）+ `workflow_cards.js`（非审批工作流卡）+ `project_dock.js`（默认关闭/故障隔离增强栏），全量 `@ts-check` 零 `any`，导出 `mountAxonOverlay` 与 `data-axon-*` 属性，以独立 `<style data-axon-workflow-style="1">` 注入同 closed ShadowRoot；构建产物 `axon-web-bridge-{chromium,firefox}.zip`；由 `.gitattributes` 锁定 `overlay.css` 与 `bridge_overlay.js` 为 LF 并经 `build_overlay.mjs --check` 校验零漂移。
+  - `gemini-extension/src/panel.js` & `src/panel/`：`panel.js` 拆解为 6 个原生 ESM 子模块（`panel_{helpers,desktop,handlers,webquota,plan_radar,enhancements}.js`），连同 `plan_{sync,binding_store,collector,parsers,radar,transport}.js`（均 `<= 537` 行）保留 `bound_plan_sites` 单串行写队列、坏记录 `previewRepair()`/`applyRepair()` 版本校验修复、只读预览→落盘→推送与双向撤销回执。
+  - `scripts/` & CI：包名 `"name": "axon"`、版本号 SSOT `2.3.0`（`check_version_ssot.mjs`）、`scripts/cf-worker/worker.js`（MIT 加固固定域名隧道中转模板）、`build_update_manifest.mjs`（Ed25519 更新清单构建与校验）、单一二进制隐私深扫并集真源（`scan_binary_privacy.mjs`）、公开版发布流（`release_public.mjs`）、**6 MiB** 硬门禁（`lite_size_policy.mjs`）、同卷暂存原子提升打包（`package_release.mjs`，`APP_FOLDER_NAME = '智枢'`）、分渠道包体报告（`check_release_bundle.mjs` → `ASSET_REPORT.<channel>.json`，含 `coreBytes` 与 `lazyLocaleBytes` 双预算门禁）与跨平台 CI `pnpm install --frozen-lockfile` 规范。

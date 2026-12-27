@@ -98,7 +98,41 @@ function timingSafeEqual(a, b) {
 
 function extractBearerToken(request) {
   const auth = request.headers.get("authorization") || "";
-  return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const m = /^\s*Bearer\s+(.+)$/i.exec(auth);
+  return m ? m[1].trim() : "";
+}
+
+async function readRequestBodyBounded(request, maxBytes) {
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {}
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
 }
 
 function hasRawPathConfusion(rawUrl) {
@@ -321,8 +355,8 @@ export class TunnelHub extends DurableObject {
           return jsonNoStore({ ok: false, error: "payload_too_large" }, 413);
         }
       }
-      const buf = new Uint8Array(await request.arrayBuffer());
-      if (buf.byteLength > MAX_REQUEST_BODY_BYTES) {
+      const buf = await readRequestBodyBounded(request, MAX_REQUEST_BODY_BYTES);
+      if (buf === null) {
         return jsonNoStore({ ok: false, error: "payload_too_large" }, 413);
       }
       if (buf.byteLength > 0) {
