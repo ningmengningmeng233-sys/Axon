@@ -35,6 +35,7 @@ const RUNTIME_FILES = [
   "index.html",
   "panel.js",
   "panel/panel_desktop.js",
+  "panel/panel_enhancements.js",
   "panel/panel_handlers.js",
   "panel/panel_helpers.js",
   "panel/panel_plan_radar.js",

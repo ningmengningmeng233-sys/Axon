@@ -461,13 +461,8 @@ export async function getWorkflowState() {
   return realApi.getWorkflowState();
 }
 
-export async function answerWorkflowChoice({ choiceId, version, selectedValues = [], customText = "" } = {}) {
-  const clean = realApi.sanitizeWorkflowAnswerPayload({
-    choiceId,
-    version,
-    selectedValues,
-    ...(customText ? { customText } : {}),
-  });
+export async function answerWorkflowChoice(payload = {}) {
+  const clean = realApi.sanitizeWorkflowAnswerPayload(payload);
   if (!IS_LIVE) {
     const idx = previewWorkflowState.choices.findIndex(
       (c) => (c.choiceId ?? c.id) === clean.choiceId

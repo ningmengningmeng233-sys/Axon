@@ -262,6 +262,73 @@ interface OverlayMentionCandidate {
   isFooterNav?: boolean;
 }
 
+interface WorkflowProgressStep {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+}
+
+interface WorkflowProgressState {
+  id?: string;
+  seq: number;
+  title?: string;
+  focus?: string;
+  steps: WorkflowProgressStep[];
+  active?: boolean;
+  cleared?: boolean;
+  updatedAt?: string;
+}
+
+interface WorkflowChoiceOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+interface WorkflowChoicePrompt {
+  choiceId: string;
+  id?: string;
+  version: number;
+  title?: string;
+  question: string;
+  options: WorkflowChoiceOption[];
+  multiSelect?: boolean;
+  allowCustom?: boolean;
+  status: string;
+  createdAt?: string;
+  selectedValues?: string[];
+  customText?: string;
+}
+
+interface WorkflowSnapshot {
+  progress?: WorkflowProgressState | null;
+  choices?: WorkflowChoicePrompt[];
+}
+
+interface ExtensionEnhancementsConfig {
+  projectDockEnabled: boolean;
+  autoTaskModeEnabled: boolean;
+}
+
+interface WorkflowCardsController {
+  pollWorkflowState: () => Promise<void>;
+  applyWorkflowSnapshot: (snapshot: unknown) => void;
+  renderCards: () => HTMLElement[];
+  destroy: () => void;
+}
+
+interface ProjectDockController {
+  syncFromDashboard: () => void;
+  setTheme: (nextTheme: string) => void;
+  onRouteChange: (pathname: string) => void;
+  getStatus: () => {
+    config: ExtensionEnhancementsConfig;
+    faulted: boolean;
+    autoDisabledReason: string | null;
+    observerActive: boolean;
+  };
+  destroy: () => void;
+}
+
 interface OverlayTransport {
   mode?: string;
   browserKind?: string;
@@ -300,6 +367,17 @@ interface OverlayTransport {
   getConnectorName?(): Promise<string> | string;
   setConnectorName?(name: string): Promise<void> | void;
   onConnectorNameChange?(cb: (nextVal: unknown) => void): () => void;
+  getWorkflowState?(): Promise<WorkflowSnapshot | null | undefined>;
+  answerWorkflowChoice?(payload: {
+    choiceId: string;
+    version: number;
+    selectedValues: string[];
+    customText?: string;
+  }): Promise<unknown>;
+  cancelWorkflowChoice?(choiceIdOrPayload: string | { choiceId: string; version?: number }): Promise<unknown>;
+  getEnhancements?(): Promise<ExtensionEnhancementsConfig | null | undefined> | ExtensionEnhancementsConfig;
+  setEnhancements?(next: ExtensionEnhancementsConfig): Promise<void> | void;
+  onEnhancementsChange?(cb: (next: ExtensionEnhancementsConfig) => void): () => void;
 }
 
 interface OverlayBus {
@@ -445,6 +523,7 @@ interface OverlayContext {
   transport: OverlayTransport;
   topHost: HTMLDivElement;
   bottomHost: HTMLDivElement;
+  topShadow: ShadowRoot;
   topRoot: HTMLElement;
   bottomRoot: HTMLElement;
   particleLayer: HTMLElement;

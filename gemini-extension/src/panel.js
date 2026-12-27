@@ -25,6 +25,7 @@ import {
   t,
 } from "./i18n.js";
 import { createDesktopBarController } from "./panel/panel_desktop.js";
+import { createEnhancementsController } from "./panel/panel_enhancements.js";
 import { createPanelHandlers } from "./panel/panel_handlers.js";
 import { $, normalizePolicy, supportsCommandPolicy } from "./panel/panel_helpers.js";
 import { createPlanRadarController } from "./panel/panel_plan_radar.js";
@@ -147,6 +148,10 @@ const state = {
     hasPermission: null,
     updatedAt: 0,
   },
+  enhancementsConfig: {
+    projectDockEnabled: false,
+    autoTaskModeEnabled: false,
+  },
 };
 
 let pollTimer = null;
@@ -173,6 +178,7 @@ const desktopBar = createDesktopBarController({
 });
 const webQuota = createWebQuotaController({ state, showToast });
 const planRadar = createPlanRadarController({ state, showToast });
+const enhancements = createEnhancementsController({ state, showToast });
 
 function applyTheme(theme) {
   state.theme = theme;
@@ -416,6 +422,7 @@ function renderAll() {
   desktopBar.renderDesktopBar();
   webQuota.renderWebQuotaSyncCard();
   planRadar.renderPlanSyncCard();
+  enhancements.renderEnhancementsCard();
   renderApprovalsPanel($("panel-approvals"), state, handlers);
   renderPermissionsPanel($("panel-permissions"), state, handlers);
   renderOverviewPanel($("panel-overview"), state, handlers);
@@ -619,6 +626,7 @@ function setupControls() {
 
   webQuota.setupWebQuotaControls();
   planRadar.setupPlanSyncControls();
+  enhancements.setupEnhancementsControls();
   desktopBar.setupDesktopControls();
 
   for (const name of TABS) {
