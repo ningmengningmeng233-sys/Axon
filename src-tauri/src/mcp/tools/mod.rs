@@ -1,8 +1,11 @@
+pub mod batch_search;
 mod exec;
 mod fs_mutate;
 mod fs_write;
+pub mod outline;
 mod phone;
 mod test_support;
+pub mod workflow;
 #[cfg(test)]
 mod validation_tests;
 
@@ -68,7 +71,7 @@ fn io_err<E: std::fmt::Display>(e: E) -> AppError {
     io_err_dyn(&e)
 }
 
-pub const TOOL_NAMES: [&str; 20] = [
+pub const TOOL_NAMES: [&str; 26] = [
     "workspace_info",
     "list_directory",
     "find_files",
@@ -89,6 +92,12 @@ pub const TOOL_NAMES: [&str; 20] = [
     "phone_screen",
     "phone_control",
     "window_screenshot",
+    "code_outline",
+    "batch_search",
+    "project_bootstrap",
+    "edit_and_verify",
+    "update_progress",
+    "ask_user_choice",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +175,8 @@ pub struct McpToolsInner {
     pub jobs: JobManager,
     pub log_vault: LogVault,
     pub shell_info: ShellInfo,
+    pub workspace_gen: std::sync::atomic::AtomicU64,
+    pub workflow: Arc<workflow::WorkflowStore>,
     rules_cache: Mutex<Option<RulesCacheEntry>>,
 }
 
@@ -216,6 +227,39 @@ pub struct SearchTextArgs {
     pub context_lines: Option<usize>,
 }
 
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct SearchTextToolArgs {
+    /// Absolute root listed by workspace_info. Omit for primary.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    pub query: String,
+    #[serde(default)]
+    pub is_regex: Option<bool>,
+    #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    #[serde(default)]
+    pub context_lines: Option<usize>,
+    /// Return matching relative file paths only (one per file) to save context tokens. Defaults to false.
+    #[serde(default)]
+    pub files_only: Option<bool>,
+}
+
+impl From<SearchTextArgs> for SearchTextToolArgs {
+    fn from(a: SearchTextArgs) -> Self {
+        Self {
+            workspace_root: a.workspace_root,
+            query: a.query,
+            is_regex: a.is_regex,
+            glob: a.glob,
+            max_results: a.max_results,
+            context_lines: a.context_lines,
+            files_only: None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReadFileArgs {
     pub path: String,
@@ -254,7 +298,7 @@ pub struct WriteFileArgs {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct EditHunkArg {
     pub old_string: String,
     pub new_string: String,
@@ -475,6 +519,8 @@ impl AxonMcpService {
             jobs,
             log_vault,
             shell_info: detect_preferred_shell(),
+            workspace_gen: std::sync::atomic::AtomicU64::new(1),
+            workflow: Arc::new(workflow::WorkflowStore::new()),
             rules_cache: Mutex::new(None),
         });
         let tool_router = Self::build_tool_router();
@@ -525,7 +571,7 @@ impl AxonMcpService {
                 panic!("registered tool router name invalid: {}", err);
             }
         }
-        const REASON_TOOLS: [&str; 8] = [
+        const REASON_TOOLS: [&str; 9] = [
             "write_file",
             "edit_file",
             "write_binary_file",
@@ -534,6 +580,7 @@ impl AxonMcpService {
             "run_command",
             "phone_control",
             "window_screenshot",
+            "edit_and_verify",
         ];
         const REASON_DESC: &str = "用一句中文说明你要做什么、为什么（会展示给桌面用户确认）";
         for name in REASON_TOOLS {
@@ -709,14 +756,23 @@ impl AxonMcpService {
     }
 
     pub fn hot_swap_path_guard(&self, new_guard: Arc<PathGuard>) {
-        {
+        let ws_id = {
             let mut ws = self
                 .inner
                 .workspace
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             ws.path_guard = new_guard;
-        }
+            ws.workspace_id.clone()
+        };
+        let next_gen = self
+            .inner
+            .workspace_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        self.inner
+            .workflow
+            .invalidate_on_generation_change(&ws_id, next_gen);
         self.invalidate_rules_cache();
     }
 
@@ -735,10 +791,18 @@ impl AxonMcpService {
                 .workspace
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            ws.workspace_id = new_ws_id;
+            ws.workspace_id = new_ws_id.clone();
             ws.path_guard = new_guard;
             ws.read_only = read_only;
         }
+        let next_gen = self
+            .inner
+            .workspace_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        self.inner
+            .workflow
+            .invalidate_on_generation_change(&new_ws_id, next_gen);
         *self
             .inner
             .rules_cache
@@ -747,12 +811,78 @@ impl AxonMcpService {
     }
 
     pub fn set_read_only(&self, read_only: bool) {
-        let mut ws = self
+        let (ws_id, escalated_ro) = {
+            let mut ws = self
+                .inner
+                .workspace
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let escalated = !ws.read_only && read_only;
+            ws.read_only = read_only;
+            (ws.workspace_id.clone(), escalated)
+        };
+        if escalated_ro {
+            let next_gen = self
+                .inner
+                .workspace_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1);
+            self.inner
+                .workflow
+                .invalidate_on_generation_change(&ws_id, next_gen);
+        }
+    }
+
+    pub fn workspace_generation(&self) -> u64 {
+        self.inner
+            .workspace_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn active_workflow_context(&self) -> workflow::WorkflowActiveContext {
+        let ws = self.current_workspace();
+        let ws_gen = self.workspace_generation();
+        let is_trusted = self
             .inner
-            .workspace
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        ws.read_only = read_only;
+            .approval_gate
+            .is_workspace_trusted(&ws.workspace_id);
+        let is_full_auto = self
+            .inner
+            .approval_gate
+            .is_workspace_full_auto(&ws.workspace_id);
+        let kill_switched = self.inner.approval_gate.is_kill_switched();
+        workflow::WorkflowActiveContext {
+            workspace_id: ws.workspace_id,
+            workspace_gen: ws_gen,
+            path_guard: ws.path_guard,
+            is_trusted,
+            is_full_auto,
+            read_only: ws.read_only,
+            kill_switched,
+        }
+    }
+
+    pub fn workflow_get(&self) -> serde_json::Value {
+        let ctx = self.active_workflow_context();
+        self.inner.workflow.snapshot_for_control_plane(&ctx)
+    }
+
+    pub fn workflow_answer(
+        &self,
+        req: workflow::WorkflowAnswerRequest,
+    ) -> Result<serde_json::Value, workflow::WorkflowControlError> {
+        let ctx = self.active_workflow_context();
+        self.inner.workflow.answer_from_control_plane(req, &ctx)
+    }
+
+    pub fn workflow_cancel(
+        &self,
+        choice_id: &str,
+    ) -> Result<serde_json::Value, workflow::WorkflowControlError> {
+        let ctx = self.active_workflow_context();
+        self.inner
+            .workflow
+            .cancel_from_control_plane(choice_id, &ctx)
     }
 
     pub fn update_policy(&self, policy: McpToolsPolicy) {
@@ -1351,7 +1481,17 @@ impl AxonMcpService {
         )
     }
 
-    async fn handle_search_text(&self, args: SearchTextArgs) -> Result<CallToolResult, ErrorData> {
+    pub(crate) async fn search_text(
+        &self,
+        Parameters(args): Parameters<SearchTextArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_search_text(SearchTextToolArgs::from(args)).await
+    }
+
+    async fn handle_search_text(
+        &self,
+        args: SearchTextToolArgs,
+    ) -> Result<CallToolResult, ErrorData> {
         if let Some(root) = args.workspace_root.as_deref() {
             let cur_ws = self.current_workspace();
             if let Err(e) = validate_path_input(root) {
@@ -1376,6 +1516,7 @@ impl AxonMcpService {
         let args_tokens = estimate_tokens(&args.query)
             + args.glob.as_deref().map(estimate_tokens).unwrap_or(0);
         let is_regex = args.is_regex.unwrap_or(false);
+        let files_only = args.files_only.unwrap_or(false);
         let max_results = args.max_results.unwrap_or(100).clamp(1, 500);
         let context_lines = args.context_lines.unwrap_or(0).min(5);
         static SEARCH_TEXT_CONCURRENCY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
@@ -1414,7 +1555,7 @@ impl AxonMcpService {
                 glob_owned.as_deref(),
                 is_regex,
                 context_lines,
-                false,
+                files_only,
                 max_results,
                 &budget,
             )
@@ -1425,7 +1566,10 @@ impl AxonMcpService {
                 self.record_activity(
                     &ws,
                     "search_text",
-                    format!("searched '{}' ({} matches)", args.query, outcome.match_count),
+                    format!(
+                        "searched '{}' ({} matches, files_only={})",
+                        args.query, outcome.match_count, files_only
+                    ),
                     ActivityStatus::Success,
                     None,
                     None,
@@ -1439,6 +1583,7 @@ impl AxonMcpService {
                         "truncated_reason": outcome.truncated_reason,
                         "scanned_files": outcome.scanned_files,
                         "complete": outcome.complete,
+                        "files_only": files_only,
                         "count": outcome.match_count,
                         "matches_text": outcome.matches_text,
                     }),
@@ -1854,11 +1999,11 @@ impl AxonMcpService {
 
     #[tool(
         name = "search_text",
-        description = "Search text or regex across workspace files using ripgrep engine, respecting .gitignore and .axon/ignore."
+        description = "Search text or regex across workspace files using ripgrep engine, respecting .gitignore and .axon/ignore. Set files_only=true to return matching file paths only."
     )]
-    async fn search_text(
+    async fn search_text_mcp(
         &self,
-        Parameters(args): Parameters<SearchTextArgs>,
+        Parameters(args): Parameters<SearchTextToolArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.handle_search_text(args).await
     }
@@ -2037,6 +2182,72 @@ impl AxonMcpService {
         Parameters(args): Parameters<WindowScreenshotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.handle_window_screenshot(args).await
+    }
+
+    #[tool(
+        name = "code_outline",
+        description = "Extract zero-dependency symbol and heading line intervals ([start_line, end_line]) for up to 20 workspace files (Rust, TypeScript, JavaScript, Python, Go, CSS, HTML, Markdown, JSON, YAML) within an 8,800-byte Head-Tail budget. Read-only."
+    )]
+    async fn code_outline(
+        &self,
+        Parameters(args): Parameters<outline::CodeOutlineArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_code_outline(args).await
+    }
+
+    #[tool(
+        name = "batch_search",
+        description = "Execute up to 8 read-only workspace queries in a single round-trip (kind: 'text', 'regex', 'glob', or fixed read-only 'git' subcommands 'status'|'branch'|'log_stat'|'diff_stat') sharing a single SearchBudget and capped at 16 KiB with sparse pruning and Head-Tail folding."
+    )]
+    async fn batch_search(
+        &self,
+        Parameters(args): Parameters<batch_search::BatchSearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_batch_search(args).await
+    }
+
+    #[tool(
+        name = "project_bootstrap",
+        description = "Return a compact 1-shot workspace summary: 2-level top directory tree (max 50 items, excluding heavy build/cache dirs), current Git branch & dirty count, and detected manifest names/versions (package.json, Cargo.toml, pyproject.toml, go.mod). Never dumps full trees or file contents."
+    )]
+    async fn project_bootstrap(
+        &self,
+        Parameters(args): Parameters<outline::ProjectBootstrapArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_project_bootstrap(args).await
+    }
+
+    #[tool(
+        name = "edit_and_verify",
+        description = "Atomically apply edit hunks via EditEngine and run a single inspected verification command (with CI=1 scoped to the child process), subject to mandatory PathGuard and ApprovalGate checks for both file writes and the command. On verification failure, automatically restores only files whose disk SHA-256 still matches the post-write digest (preserving external user edits and reporting rollback_conflicts; command side effects are not auto-rolled back)."
+    )]
+    async fn edit_and_verify(
+        &self,
+        Parameters(args): Parameters<workflow::EditAndVerifyArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_edit_and_verify(args).await
+    }
+
+    #[tool(
+        name = "update_progress",
+        description = "Display or update a monotonic seq-ordered live checklist (up to 12 steps) in the user's web bridge companion card. Stale updates with lower seq never overwrite newer state. Read-only UI progress only."
+    )]
+    async fn update_progress(
+        &self,
+        Parameters(args): Parameters<workflow::UpdateProgressArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_update_progress(args).await
+    }
+
+    #[tool(
+        name = "ask_user_choice",
+        description = "Present a clickable non-sensitive preference choice card to the user (returns status='pending' immediately by default with wait_secs=0, or optional short wait 0..=55s; idempotent via operation_id). NON-APPROVAL BOUNDARY: Strictly forbidden for approving commands/writes, expanding workspace scope, modifying security policy, or collecting API keys/passwords/cookies/secrets; never issues any approval grant."
+    )]
+    async fn ask_user_choice(
+        &self,
+        Parameters(args): Parameters<workflow::AskUserChoiceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_ask_user_choice(args).await
     }
 }
 
@@ -2301,4 +2512,93 @@ async fn probe_workspace_git_summary(root: &Path) -> Option<serde_json::Value> {
         .ok()
         .and_then(|r| r.ok())
         .flatten()
+}
+
+#[cfg(test)]
+mod w2_compat_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn original_20_tools_preserved_and_search_text_files_only_works_backward_compatibly() {
+        const ORIGINAL_20: [&str; 20] = [
+            "workspace_info",
+            "list_directory",
+            "find_files",
+            "search_text",
+            "read_file",
+            "read_files",
+            "write_file",
+            "edit_file",
+            "write_binary_file",
+            "delete_path",
+            "move_path",
+            "run_command",
+            "manage_job",
+            "submit_bridge_fingerprint_quiz",
+            "get_dropped_files",
+            "phone_adb_status",
+            "read_dropped_file",
+            "phone_screen",
+            "phone_control",
+            "window_screenshot",
+        ];
+        let router = AxonMcpService::build_tool_router();
+        assert_eq!(TOOL_NAMES.len(), 26);
+        assert_eq!(router.map.len(), TOOL_NAMES.len());
+        for orig in ORIGINAL_20 {
+            assert!(TOOL_NAMES.contains(&orig), "missing original tool {}", orig);
+            assert!(router.map.contains_key(orig), "router missing {}", orig);
+        }
+
+        // search_text schema exposes optional files_only while keeping query as the only required field
+        let st_schema = &router.map.get("search_text").unwrap().attr.input_schema;
+        assert!(st_schema["properties"].get("files_only").is_some());
+        let st_req = st_schema["required"].as_array().unwrap();
+        assert_eq!(st_req, &vec![serde_json::Value::String("query".into())]);
+
+        // Verify files_only=true vs default false behavior
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("one.rs"), "MATCH_KEY line 1\nMATCH_KEY line 2\n").unwrap();
+        std::fs::write(ws.path().join("two.rs"), "no hit here\n").unwrap();
+        let svc = AxonMcpService::new_for_test(ws.path());
+
+        let default_res = svc
+            .search_text_mcp(Parameters(SearchTextToolArgs {
+                workspace_root: None,
+                query: "MATCH_KEY".into(),
+                is_regex: None,
+                glob: None,
+                max_results: None,
+                context_lines: None,
+                files_only: None,
+            }))
+            .await
+            .unwrap();
+        let default_json: serde_json::Value =
+            serde_json::from_str(&default_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(default_json["files_only"], false);
+        assert_eq!(default_json["count"], 2);
+        assert!(default_json["matches_text"]
+            .as_str()
+            .unwrap()
+            .contains("one.rs:1:"));
+
+        let files_only_res = svc
+            .search_text_mcp(Parameters(SearchTextToolArgs {
+                workspace_root: None,
+                query: "MATCH_KEY".into(),
+                is_regex: None,
+                glob: None,
+                max_results: None,
+                context_lines: None,
+                files_only: Some(true),
+            }))
+            .await
+            .unwrap();
+        let files_only_json: serde_json::Value =
+            serde_json::from_str(&files_only_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(files_only_json["files_only"], true);
+        assert_eq!(files_only_json["count"], 1);
+        assert_eq!(files_only_json["matches_text"], "one.rs");
+    }
 }
