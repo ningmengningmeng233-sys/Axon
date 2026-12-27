@@ -65,9 +65,10 @@ test("shouldResyncOn ignores removals and unrelated names", async () => {
 });
 
 test("manifest declares cookies alarms and google host", () => {
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "..", "package.json"), "utf8")).version;
   for (const name of ["manifest.chromium.json", "manifest.firefox.json"]) {
     const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, name), "utf8"));
-    assert.equal(manifest.version, "2.2.0", `${name} version must be 2.2.0`);
+    assert.equal(manifest.version, pkgVersion, `${name} version must match package.json (${pkgVersion})`);
     assert.ok(manifest.permissions.includes("cookies"), `${name} missing cookies permission`);
     assert.ok(manifest.permissions.includes("alarms"), `${name} missing alarms permission`);
     assert.ok(manifest.permissions.includes("storage"), `${name} missing storage permission`);
