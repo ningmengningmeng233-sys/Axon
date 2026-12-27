@@ -9,6 +9,7 @@ pub mod export;
 pub mod limits;
 pub mod ports;
 pub mod pushed_store;
+pub mod quota_alerts;
 pub mod task_watchdog;
 pub mod tokscale;
 pub use axon_core::zcode_discovery;
@@ -28,6 +29,10 @@ pub use crate::monitor::pushed_store::{
     PlanRevocationNotice, PlanRevocationRecord, PlanRevokeAckOutcome, PlanRevokeAckRequest,
     PlanRevokeOutcome, PushedPlanBinding, PushedPlanStore, PushedStoreIo, PushedStoreLoadState,
     PushPlanError, RawStoreRead, MAX_PUSHED_PLANS,
+};
+pub use crate::monitor::quota_alerts::{
+    QuotaWatermarkConfig, QuotaWatermarkTracker, QuotaWindowAlert, QuotaWindowKind,
+    QuotaWindowSample,
 };
 pub use aggregate::{
     aggregate_monitor_data, aggregate_projects_for_entries, epoch_days_to_iso,

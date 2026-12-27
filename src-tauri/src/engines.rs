@@ -17,6 +17,15 @@ use std::time::Duration;
 
 pub const TOKSCALE_PINNED_SEMVER: (u32, u32, u32) = (4, 27, 1);
 pub const TOKSCALE_PINNED_DISPLAY: &str = "4.27.1";
+pub const DSH_AGY_BRIDGE_PINNED_SEMVER: (u32, u32, u32) = (0, 4, 1);
+pub const DSH_AGY_BRIDGE_PINNED_DISPLAY: &str = "0.4.1";
+pub const DSH_AGY_BRIDGE_PINNED_TAG: &str = "v0.4.1";
+pub const DSH_AGY_BRIDGE_REPO_URL: &str = "https://github.com/HaGemi-11233/dsh-agy-bridge";
+pub const AGY_LAB_PINNED_SEMVER: (u32, u32, u32) = (1, 4, 6);
+pub const AGY_LAB_PINNED_DISPLAY: &str = "1.4.6";
+pub const AGY_LAB_PINNED_TAG: &str = "v1.4.6";
+
+const MAX_ENGINE_METADATA_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatusItem {
@@ -240,21 +249,319 @@ async fn inspect_cloudflared(exe_dir: Option<&Path>, data_dir: Option<&Path>) ->
     }
 }
 
+fn read_json_file_capped(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    if (raw.len() as u64) > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
+fn read_dsh_bridge_version(pkg_path: &Path, require_name_match: bool) -> Option<String> {
+    let val = read_json_file_capped(pkg_path, MAX_ENGINE_METADATA_BYTES)?;
+    if require_name_match {
+        let name = val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())?;
+        if name != "dsh-agy-bridge" && !name.ends_with("/dsh-agy-bridge") {
+            return None;
+        }
+    }
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn format_node_status_note(node_version: Option<&str>) -> String {
+    match node_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => match parse_semver_tuple(v) {
+            Some((maj, _, _)) if maj >= 20 => format!("Node {} 已就绪", v),
+            Some(_) => format!("当前 Node {} 低于 20", v),
+            None => format!("已检测到 Node（{}）", v),
+        },
+        None => "未检测到 Node 20+".to_string(),
+    }
+}
+
+fn dsh_agy_bridge_candidate_dirs() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let home = dirs::home_dir().or_else(|| {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    });
+    if let Some(h) = home {
+        candidates.push(h.join(".dsh").join("dsh-agy-bridge"));
+        candidates.push(h.join(".dsh").join("plugins").join("dsh-agy-bridge"));
+        candidates.push(h.join(".dsh").join("agy-bridge"));
+    }
+    candidates
+}
+
+/// 纯函数只读检测 `dsh-agy-bridge`（供生产调用与单测隔离使用，绝不触发下载或覆盖安装）。
+pub fn inspect_dsh_agy_bridge_with(
+    candidates: &[PathBuf],
+    path_bin: Option<&Path>,
+    node_version: Option<&str>,
+) -> EngineStatusItem {
+    let node_note = format_node_status_note(node_version);
+    let mut located_source: Option<&'static str> = None;
+    let mut version_opt: Option<String> = None;
+
+    for dir in candidates {
+        if dir.is_dir() {
+            located_source = Some("managed");
+            version_opt = read_dsh_bridge_version(&dir.join("package.json"), false);
+            break;
+        }
+    }
+
+    if located_source.is_none() {
+        if let Some(bin) = path_bin {
+            located_source = Some("path");
+            if let Some(parent) = bin.parent() {
+                version_opt =
+                    read_dsh_bridge_version(&parent.join("node_modules/dsh-agy-bridge/package.json"), false)
+                        .or_else(|| {
+                            parent.parent().and_then(|gp| {
+                                read_dsh_bridge_version(
+                                    &gp.join("lib/node_modules/dsh-agy-bridge/package.json"),
+                                    false,
+                                )
+                            })
+                        })
+                        .or_else(|| read_dsh_bridge_version(&parent.join("package.json"), true));
+            }
+        }
+    }
+
+    let Some(source) = located_source else {
+        return EngineStatusItem {
+            id: "dsh-agy-bridge".into(),
+            name: "dsh-agy-bridge 生态桥".into(),
+            role: "第三方可选 AGY 桥接组件（只读检测）".into(),
+            installed: false,
+            source: "missing".into(),
+            installed_version: None,
+            pinned_version: DSH_AGY_BRIDGE_PINNED_DISPLAY.to_string(),
+            pinned_tag: DSH_AGY_BRIDGE_PINNED_TAG.to_string(),
+            status: "not_installed".into(),
+            sha256_verified: false,
+            can_upgrade: false,
+            note: format!(
+                "未检测到 dsh-agy-bridge（{}）。无独立发布者验签前不自动下载安装，如需使用请参考：{}",
+                node_note, DSH_AGY_BRIDGE_REPO_URL
+            ),
+        };
+    };
+
+    let status = match version_opt.as_deref().and_then(parse_semver_tuple) {
+        Some(cur) if cur >= DSH_AGY_BRIDGE_PINNED_SEMVER => "up_to_date",
+        Some(_) => "outdated",
+        None => "unknown",
+    };
+    let note = match status {
+        "up_to_date" => format!(
+            "只读检测到 {}（{}）。无独立发布者验签前不自动覆盖升级；来源：{}",
+            version_opt.as_deref().unwrap_or(DSH_AGY_BRIDGE_PINNED_DISPLAY),
+            node_note,
+            DSH_AGY_BRIDGE_REPO_URL
+        ),
+        "outdated" => format!(
+            "当前为 {}，推荐参考版本 {}（{}）。无独立发布者验签前不自动升级，请前往官方仓库手动更新：{}",
+            version_opt.as_deref().unwrap_or("旧版"),
+            DSH_AGY_BRIDGE_PINNED_DISPLAY,
+            node_note,
+            DSH_AGY_BRIDGE_REPO_URL
+        ),
+        _ => format!(
+            "已检测到 dsh-agy-bridge，未能读取 package.json 版本号（{}）。仅只读检测，请参考：{}",
+            node_note, DSH_AGY_BRIDGE_REPO_URL
+        ),
+    };
+
+    EngineStatusItem {
+        id: "dsh-agy-bridge".into(),
+        name: "dsh-agy-bridge 生态桥".into(),
+        role: "第三方可选 AGY 桥接组件（只读检测）".into(),
+        installed: true,
+        source: source.to_string(),
+        installed_version: version_opt,
+        pinned_version: DSH_AGY_BRIDGE_PINNED_DISPLAY.to_string(),
+        pinned_tag: DSH_AGY_BRIDGE_PINNED_TAG.to_string(),
+        status: status.into(),
+        sha256_verified: false,
+        can_upgrade: false,
+        note,
+    }
+}
+
+/// 只读检测本机 `dsh-agy-bridge`（探测 `~/.dsh/dsh-agy-bridge`、PATH 与 Node 20+ 可用性）。
+///
+/// 按 B6 裁决：在缺少可信独立发布者验签前，绝不执行自动下载或覆盖安装（`can_upgrade: false`）。
+pub async fn inspect_dsh_agy_bridge() -> EngineStatusItem {
+    let candidates = dsh_agy_bridge_candidate_dirs();
+    let path_bin = crate::infra::exec::find_in_path(&[
+        "dsh-agy-bridge.cmd",
+        "dsh-agy-bridge.exe",
+        "dsh-agy-bridge.ps1",
+        "dsh-agy-bridge",
+    ]);
+    let node_version = match crate::infra::exec::find_in_path(&["node.exe", "node"]) {
+        Some(node_bin) => probe_cli_version_line(&node_bin, &["--version"]).await,
+        None => None,
+    };
+    inspect_dsh_agy_bridge_with(&candidates, path_bin.as_deref(), node_version.as_deref())
+}
+
+fn read_agy_lab_version(meta_path: &Path) -> Option<String> {
+    let val = read_json_file_capped(meta_path, MAX_ENGINE_METADATA_BYTES)?;
+    val.get("labVersion")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn agy_lab_metadata_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local.join("Programs").join("AGY Lab").join("resources").join("build-info.json"));
+            candidates.push(local.join("Programs").join("AGY Lab").join("build-info.json"));
+            candidates.push(local.join("AGY Lab").join("build-info.json"));
+            candidates.push(local.join("agy-lab").join("build-info.json"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            candidates.push(roaming.join("AGY Lab").join("build-info.json"));
+            candidates.push(roaming.join("AGY Lab").join("gemini").join("agy-lab").join("build-info.json"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+            candidates.push(pf.join("AGY Lab").join("resources").join("build-info.json"));
+            candidates.push(pf.join("AGY Lab").join("build-info.json"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/Applications/AGY Lab.app/Contents/Resources/build-info.json"));
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join("Applications/AGY Lab.app/Contents/Resources/build-info.json"));
+            candidates.push(home.join("Library/Application Support/AGY Lab/build-info.json"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local/share/AGY Lab/build-info.json"));
+            candidates.push(home.join(".config/AGY Lab/build-info.json"));
+        }
+        candidates.push(PathBuf::from("/opt/AGY Lab/resources/build-info.json"));
+        candidates.push(PathBuf::from("/opt/agy-lab/resources/build-info.json"));
+    }
+    candidates
+}
+
+/// 纯函数只读读取 AGY Lab 安装元数据 `build-info.json` 的 `labVersion`。
+///
+/// 绝不读取凭据、不接触运行中进程、不触发静默更新。
+pub fn inspect_agy_lab_with(metadata_candidates: &[PathBuf]) -> EngineStatusItem {
+    let mut found_file = false;
+    let mut version_opt: Option<String> = None;
+    for meta_path in metadata_candidates {
+        if !meta_path.is_file() {
+            continue;
+        }
+        found_file = true;
+        if let Some(ver) = read_agy_lab_version(meta_path) {
+            version_opt = Some(ver);
+            break;
+        }
+    }
+
+    if !found_file {
+        return EngineStatusItem {
+            id: "agy-lab".into(),
+            name: "AGY Lab 客户端".into(),
+            role: "本机 AGY Lab 版本只读参考检查".into(),
+            installed: false,
+            source: "missing".into(),
+            installed_version: None,
+            pinned_version: AGY_LAB_PINNED_DISPLAY.to_string(),
+            pinned_tag: AGY_LAB_PINNED_TAG.to_string(),
+            status: "not_installed".into(),
+            sha256_verified: false,
+            can_upgrade: false,
+            note: "未检测到本机 AGY Lab 安装元数据（仅只读检测，不接触凭据或运行中进程）；可在官方仓库按需组件化安装或升级".into(),
+        };
+    }
+
+    let status = match version_opt.as_deref().and_then(parse_semver_tuple) {
+        Some(cur) if cur >= AGY_LAB_PINNED_SEMVER => "up_to_date",
+        Some(_) => "outdated",
+        None => "unknown",
+    };
+    let note = match status {
+        "up_to_date" => format!(
+            "只读检测到 AGY Lab {}（不接触凭据或运行中进程），已达到参考版本 {}",
+            version_opt.as_deref().unwrap_or(AGY_LAB_PINNED_DISPLAY),
+            AGY_LAB_PINNED_DISPLAY
+        ),
+        "outdated" => format!(
+            "只读检测到 AGY Lab {}，低于参考版本 {}；可在官方仓库按需组件化升级（不触发静默更新）",
+            version_opt.as_deref().unwrap_or("旧版"),
+            AGY_LAB_PINNED_DISPLAY
+        ),
+        _ => "已检测到 AGY Lab 安装元数据，但未能解析 labVersion；可在官方仓库按需组件化升级".into(),
+    };
+
+    EngineStatusItem {
+        id: "agy-lab".into(),
+        name: "AGY Lab 客户端".into(),
+        role: "本机 AGY Lab 版本只读参考检查".into(),
+        installed: true,
+        source: "path".into(),
+        installed_version: version_opt,
+        pinned_version: AGY_LAB_PINNED_DISPLAY.to_string(),
+        pinned_tag: AGY_LAB_PINNED_TAG.to_string(),
+        status: status.into(),
+        sha256_verified: false,
+        can_upgrade: false,
+        note,
+    }
+}
+
+/// 只读检查本机标准安装位置的 AGY Lab `build-info.json` 版本号（`labVersion` 对比 `1.4.6`）。
+pub async fn inspect_agy_lab() -> EngineStatusItem {
+    inspect_agy_lab_with(&agy_lab_metadata_candidates())
+}
+
 pub async fn inspect_engine_center(
     exe_dir: Option<&Path>,
     data_dir: Option<&Path>,
     logs_dir: Option<&Path>,
     is_portable: bool,
 ) -> EngineCenterSnapshot {
-    let (tok, private_engines, cf) = tokio::join!(
+    let (tok, private_engines, cf, dsh_bridge, agy_lab) = tokio::join!(
         inspect_tokscale(exe_dir, data_dir),
         crate::ext::collect_private_engines(exe_dir, data_dir),
         inspect_cloudflared(exe_dir, data_dir),
+        inspect_dsh_agy_bridge(),
+        inspect_agy_lab(),
     );
-    let mut engines = Vec::with_capacity(2 + private_engines.len());
+    let mut engines = Vec::with_capacity(4 + private_engines.len());
     engines.push(tok);
     engines.extend(private_engines);
     engines.push(cf);
+    engines.push(dsh_bridge);
+    engines.push(agy_lab);
     let outdated_count = engines.iter().filter(|e| e.status == "outdated").count();
     let last_crash = logs_dir.and_then(read_last_crash);
     EngineCenterSnapshot {
@@ -372,6 +679,13 @@ pub async fn upgrade_engine_binary(
             }
             Ok(inspect_cloudflared(exe_dir, data_dir).await)
         }
+        "dsh-agy-bridge" => Err(AppError::Config(format!(
+            "dsh-agy-bridge 仅支持只读版本检测，无独立发布者验签前不自动下载安装，请参考：{}",
+            DSH_AGY_BRIDGE_REPO_URL
+        ))),
+        "agy-lab" => Err(AppError::Config(
+            "AGY Lab 仅支持只读版本检测，不触发静默更新，请在官方仓库按需组件化升级".into(),
+        )),
         other => {
             if let Some(res) =
                 crate::ext::upgrade_private_engine(other, exe_dir, data_dir, proxy_url).await
@@ -418,14 +732,115 @@ mod tests {
         assert!(snap.last_crash.is_none());
         let ids: Vec<&str> = snap.engines.iter().map(|e| e.id.as_str()).collect();
         if crate::ext::IS_PRIVATE_EXT {
-            assert_eq!(ids, vec!["tokscale", "gemini-web2api-go", "mihomo", "cloudflared"]);
+            assert_eq!(
+                ids,
+                vec![
+                    "tokscale",
+                    "gemini-web2api-go",
+                    "mihomo",
+                    "cloudflared",
+                    "dsh-agy-bridge",
+                    "agy-lab",
+                ]
+            );
         } else {
-            assert_eq!(ids, vec!["tokscale", "cloudflared"]);
+            assert_eq!(ids, vec!["tokscale", "cloudflared", "dsh-agy-bridge", "agy-lab"]);
         }
 
         let err = upgrade_engine_binary("evil-engine", Some(tmp.path()), Some(tmp.path()), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("未知引擎标识"));
+
+        let dsh_err = upgrade_engine_binary("dsh-agy-bridge", Some(tmp.path()), Some(tmp.path()), None)
+            .await
+            .unwrap_err();
+        assert!(dsh_err.to_string().contains("只读版本检测"));
+
+        let lab_err = upgrade_engine_binary("agy-lab", Some(tmp.path()), Some(tmp.path()), None)
+            .await
+            .unwrap_err();
+        assert!(lab_err.to_string().contains("只读版本检测"));
+    }
+
+    #[test]
+    fn dsh_agy_bridge_detection_handles_missing_outdated_current_and_node_note() {
+        let missing = inspect_dsh_agy_bridge_with(&[], None, None);
+        assert!(!missing.installed);
+        assert_eq!(missing.status, "not_installed");
+        assert!(!missing.can_upgrade);
+        assert!(!missing.sha256_verified);
+        assert!(missing.note.contains(DSH_AGY_BRIDGE_REPO_URL));
+        assert!(missing.note.contains("未检测到 Node 20+"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_dir = tmp.path().join("dsh-agy-bridge");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("package.json"), r#"{"name":"dsh-agy-bridge","version":"0.4.0"}"#).unwrap();
+
+        let outdated = inspect_dsh_agy_bridge_with(&[pkg_dir.clone()], None, Some("v18.20.4"));
+        assert!(outdated.installed);
+        assert_eq!(outdated.source, "managed");
+        assert_eq!(outdated.installed_version.as_deref(), Some("0.4.0"));
+        assert_eq!(outdated.status, "outdated");
+        assert!(!outdated.can_upgrade);
+        assert!(outdated.note.contains("低于 20"));
+
+        fs::write(pkg_dir.join("package.json"), r#"{"name":"dsh-agy-bridge","version":"0.4.1"}"#).unwrap();
+        let current = inspect_dsh_agy_bridge_with(&[pkg_dir], None, Some("v22.12.0"));
+        assert!(current.installed);
+        assert_eq!(current.installed_version.as_deref(), Some("0.4.1"));
+        assert_eq!(current.status, "up_to_date");
+        assert!(!current.can_upgrade);
+        assert!(current.note.contains("已就绪"));
+    }
+
+    #[test]
+    fn dsh_agy_bridge_path_detection_ignores_unrelated_package_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("dsh-agy-bridge.cmd");
+        fs::write(&bin, "@echo off\n").unwrap();
+        fs::write(tmp.path().join("package.json"), r#"{"name":"other-tool","version":"9.9.9"}"#).unwrap();
+
+        let item = inspect_dsh_agy_bridge_with(&[], Some(&bin), Some("v20.11.0"));
+        assert!(item.installed);
+        assert_eq!(item.source, "path");
+        assert_eq!(item.installed_version, None);
+        assert_eq!(item.status, "unknown");
+        assert!(!item.can_upgrade);
+    }
+
+    #[test]
+    fn agy_lab_detection_handles_missing_outdated_current_and_fallback() {
+        let missing = inspect_agy_lab_with(&[]);
+        assert!(!missing.installed);
+        assert_eq!(missing.status, "not_installed");
+        assert!(!missing.can_upgrade);
+        assert!(!missing.sha256_verified);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_meta = tmp.path().join("empty-build-info.json");
+        let valid_meta = tmp.path().join("build-info.json");
+        fs::write(&empty_meta, r#"{"other":true}"#).unwrap();
+        fs::write(&valid_meta, r#"{"labVersion":"1.3.6"}"#).unwrap();
+
+        let outdated = inspect_agy_lab_with(&[empty_meta.clone(), valid_meta.clone()]);
+        assert!(outdated.installed);
+        assert_eq!(outdated.installed_version.as_deref(), Some("1.3.6"));
+        assert_eq!(outdated.status, "outdated");
+        assert!(!outdated.can_upgrade);
+
+        fs::write(&valid_meta, r#"{"labVersion":"1.4.6"}"#).unwrap();
+        let current = inspect_agy_lab_with(&[valid_meta]);
+        assert!(current.installed);
+        assert_eq!(current.installed_version.as_deref(), Some("1.4.6"));
+        assert_eq!(current.status, "up_to_date");
+        assert!(!current.can_upgrade);
+
+        let malformed = inspect_agy_lab_with(&[empty_meta]);
+        assert!(malformed.installed);
+        assert_eq!(malformed.installed_version, None);
+        assert_eq!(malformed.status, "unknown");
+        assert!(!malformed.can_upgrade);
     }
 }
