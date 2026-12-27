@@ -57,7 +57,7 @@ schemars = "1"
 ngrok = { version = "0.19", default-features = false, features = ["hyper", "ring"] }
 futures-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
 tokio-socks = "0.5"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "socks", "http2"] }
 
 grep-searcher = "0.1"
 grep-regex = "0.1"

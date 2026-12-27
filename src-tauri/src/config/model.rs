@@ -158,6 +158,13 @@ pub fn normalize_ball_size(raw: &str) -> String {
     }
 }
 
+pub fn normalize_cloudflare_protocol(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("http2") => "http2",
+        _ => "auto",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -184,6 +191,8 @@ pub struct AppConfig {
     pub custom_tunnel_server: Option<String>,
     pub custom_tunnel_config: Option<PathBuf>,
     pub cf_named_tunnel: bool,
+    #[serde(default)]
+    pub cloudflare_protocol: Option<String>,
     pub auto_connect: bool,
     pub show_ball: bool,
     pub ball_position: Option<(i32, i32)>,
@@ -387,6 +396,7 @@ impl Default for AppConfig {
             custom_tunnel_server: None,
             custom_tunnel_config: None,
             cf_named_tunnel: false,
+            cloudflare_protocol: None,
             auto_connect: false,
             show_ball: true,
             ball_position: None,
@@ -509,5 +519,21 @@ mod v24_model_tests {
         assert_eq!(normalize_ui_locale("en-US"), "en");
         assert_eq!(normalize_ui_locale("zh-CN"), "zh-CN");
         assert_eq!(normalize_ui_locale("fr"), "zh-CN");
+        assert_eq!(legacy.cloudflare_protocol, None);
+    }
+
+    #[test]
+    fn cloudflare_protocol_defaults_and_normalizes_safely() {
+        assert_eq!(normalize_cloudflare_protocol(None), "auto");
+        assert_eq!(normalize_cloudflare_protocol(Some("")), "auto");
+        assert_eq!(normalize_cloudflare_protocol(Some("auto")), "auto");
+        assert_eq!(normalize_cloudflare_protocol(Some("http2")), "http2");
+        assert_eq!(normalize_cloudflare_protocol(Some(" HTTP2 ")), "http2");
+        assert_eq!(normalize_cloudflare_protocol(Some("quic")), "auto");
+        assert_eq!(normalize_cloudflare_protocol(Some("h3;rm -rf")), "auto");
+
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"port":3927,"cloudflare_protocol":"http2"}"#).unwrap();
+        assert_eq!(cfg.cloudflare_protocol.as_deref(), Some("http2"));
     }
 }

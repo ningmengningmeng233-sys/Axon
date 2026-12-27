@@ -1,3 +1,4 @@
+use crate::config::model::normalize_cloudflare_protocol;
 use crate::config::ProxyMode;
 use crate::log_vault::LogVault;
 use crate::platform::{ManagedChild, PlatformDriver};
@@ -5,26 +6,36 @@ use crate::tunnel::TunnelProvider;
 use crate::AppError;
 use async_trait::async_trait;
 use regex::Regex;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
 const CLOUDFLARED_BIN_NAME: &str = "cloudflared.exe";
 #[cfg(not(windows))]
 const CLOUDFLARED_BIN_NAME: &str = "cloudflared";
 
+const NAMED_STDERR_RING_CAP: usize = 32;
+const NAMED_STDERR_MAX_LINE_BYTES: usize = 512;
+const NAMED_STDERR_RATE_WINDOW: Duration = Duration::from_secs(1);
+const NAMED_STDERR_MAX_LOGS_PER_WINDOW: usize = 8;
+
 pub struct CloudflareProvider {
     bin_dir: PathBuf,
     named_token: Option<String>,
     named_public_url: Option<String>,
     proxy_mode: ProxyMode,
+    protocol: Option<String>,
     driver: Arc<dyn PlatformDriver>,
     child: Option<ManagedChild>,
     log_vault: Option<Arc<LogVault>>,
+    named_stderr_cancel: Option<CancellationToken>,
+    named_stderr_ring: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 impl CloudflareProvider {
@@ -40,9 +51,14 @@ impl CloudflareProvider {
             named_token: named_token.filter(|s| !s.trim().is_empty()),
             named_public_url: named_public_url.filter(|s| !s.trim().is_empty()),
             proxy_mode,
+            protocol: None,
             driver,
             child: None,
             log_vault: None,
+            named_stderr_cancel: None,
+            named_stderr_ring: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
+                NAMED_STDERR_RING_CAP,
+            ))),
         }
     }
 
@@ -51,14 +67,43 @@ impl CloudflareProvider {
         self
     }
 
-    /// Uses `--protocol auto` so cloudflared negotiates QUIC when available and seamlessly falls back
-    /// to HTTP/2 inside the same tunnel process when UDP is blocked, avoiding wasted reconnects & 429s.
+    pub fn with_protocol(mut self, protocol: Option<String>) -> Self {
+        self.protocol =
+            protocol.map(|p| normalize_cloudflare_protocol(Some(&p)).to_string());
+        self
+    }
+
+    pub fn effective_protocol(&self) -> &'static str {
+        normalize_cloudflare_protocol(self.protocol.as_deref())
+    }
+
+    pub fn recent_named_stderr(&self) -> Vec<String> {
+        self.named_stderr_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Uses `--protocol auto` by default (cloudflared negotiates QUIC and seamlessly falls back
+    /// to HTTP/2 inside the same process when UDP is blocked), or `--protocol http2` when explicitly
+    /// selected by the user. Invalid protocol values safely fall back to `"auto"`.
     pub fn build_args(port: u16, named_token: Option<&str>) -> Vec<String> {
+        Self::build_args_with_protocol(port, named_token, None)
+    }
+
+    pub fn build_args_with_protocol(
+        port: u16,
+        named_token: Option<&str>,
+        protocol: Option<&str>,
+    ) -> Vec<String> {
+        let proto = normalize_cloudflare_protocol(protocol);
         if let Some(tok) = named_token.map(str::trim).filter(|s| !s.is_empty()) {
             vec![
                 "tunnel".into(),
                 "--protocol".into(),
-                "auto".into(),
+                proto.into(),
                 "run".into(),
                 "--token".into(),
                 tok.into(),
@@ -67,7 +112,7 @@ impl CloudflareProvider {
             vec![
                 "tunnel".into(),
                 "--protocol".into(),
-                "auto".into(),
+                proto.into(),
                 "--url".into(),
                 format!("http://127.0.0.1:{}", port),
             ]
@@ -431,6 +476,110 @@ impl CloudflareProvider {
     }
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn redact_named_stderr_line(line: &str) -> String {
+    static URL_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let bounded = truncate_utf8_bytes(trimmed, NAMED_STDERR_MAX_LINE_BYTES);
+    let base = LogVault::redact(&bounded);
+    let url_re = URL_SECRET_RE.get_or_init(|| {
+        Regex::new(r"(?i)([?&](?:token|secret|key|auth|sig|signature|password)=)[^&\s#]+")
+            .unwrap_or_else(|_| unreachable!("static URL secret regex must compile"))
+    });
+    url_re.replace_all(&base, "${1}[REDACTED]").into_owned()
+}
+
+fn spawn_named_stderr_drain(
+    stderr: ChildStderr,
+    cancel: CancellationToken,
+    ring: Arc<std::sync::Mutex<VecDeque<String>>>,
+    vault: Option<Arc<LogVault>>,
+) -> tokio::task::JoinHandle<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(&'static str, String)>(64);
+    let ring_reader = Arc::clone(&ring);
+
+    // Blocking pipe reader continuously drains stderr until EOF so Windows 4KB pipe buffers never deadlock,
+    // even if LogVault is slow or rate-limited.
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(512);
+        loop {
+            raw_buf.clear();
+            match reader.read_until(b'\n', &mut raw_buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    // Bound in-memory decoding for pathological single lines without newlines.
+                    let slice = if raw_buf.len() > NAMED_STDERR_MAX_LINE_BYTES * 2 {
+                        &raw_buf[..NAMED_STDERR_MAX_LINE_BYTES * 2]
+                    } else {
+                        &raw_buf[..]
+                    };
+                    let decoded = String::from_utf8_lossy(slice);
+                    let clean = redact_named_stderr_line(&decoded);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    {
+                        let mut g = ring_reader.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.len() >= NAMED_STDERR_RING_CAP {
+                            g.pop_front();
+                        }
+                        g.push_back(clean.clone());
+                    }
+                    if is_cloudflared_error_line(&clean) {
+                        let level = if clean.to_ascii_lowercase().contains("err")
+                            || clean.to_ascii_lowercase().contains("fail")
+                        {
+                            "ERROR"
+                        } else {
+                            "WARN"
+                        };
+                        let _ = tx.try_send((level, clean));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut window_start = Instant::now();
+        let mut emitted_in_window: usize = 0;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                maybe_item = rx.recv() => {
+                    let Some((level, line)) = maybe_item else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    if now.duration_since(window_start) >= NAMED_STDERR_RATE_WINDOW {
+                        window_start = now;
+                        emitted_in_window = 0;
+                    }
+                    if emitted_in_window < NAMED_STDERR_MAX_LOGS_PER_WINDOW {
+                        emitted_in_window += 1;
+                        if let Some(ref v) = vault {
+                            v.emit_log(level, "cloudflared-named", &line);
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn is_cloudflared_error_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("err")
@@ -474,27 +623,62 @@ impl TunnelProvider for CloudflareProvider {
         };
 
         let bin = self.ensure_binary().await?;
-        let args = Self::build_args(local_port, self.named_token.as_deref());
+        let args = Self::build_args_with_protocol(
+            local_port,
+            self.named_token.as_deref(),
+            self.protocol.as_deref(),
+        );
         let resolved_proxy =
             crate::tunnel::net_diag::resolve_proxy_url_async(&self.proxy_mode).await;
 
         if let Some(public_url) = named_url_opt {
+            self.named_stderr_ring
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             let mut cmd = Command::new(&bin);
-            // Never pipe stdout/stderr in Named mode to avoid Windows 4KB pipe buffer deadlock.
             cmd.args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped());
             Self::apply_proxy_env(&mut cmd, resolved_proxy.as_deref());
-            let managed = self.driver.spawn_managed_command(&mut cmd)?;
+            let mut managed = self.driver.spawn_managed_command(&mut cmd)?;
+            let drain_cancel = CancellationToken::new();
+            if let Some(stderr) = managed.take_stderr() {
+                let _ = spawn_named_stderr_drain(
+                    stderr,
+                    drain_cancel.clone(),
+                    Arc::clone(&self.named_stderr_ring),
+                    self.log_vault.clone(),
+                );
+            }
+            self.named_stderr_cancel = Some(drain_cancel);
             self.child = Some(managed);
             tokio::time::sleep(Duration::from_secs(2)).await;
             if let Some(ref mut ch) = self.child {
                 if let Ok(Some(status)) = ch.try_wait() {
+                    let tail = self
+                        .recent_named_stderr()
+                        .into_iter()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
                     let _ = self.disconnect().await;
+                    let detail = if tail.is_empty() {
+                        format!("cloudflared Named Tunnel exited immediately ({})", status)
+                    } else {
+                        format!(
+                            "cloudflared Named Tunnel exited immediately ({}): {}",
+                            status, tail
+                        )
+                    };
                     return Err(AppError::Tunnel(format!(
-                        "固定域名模式启动失败，请检查备用线路连接密码是否正确\n[技术详情] cloudflared Named Tunnel exited immediately ({})",
-                        status
+                        "固定域名模式启动失败，请检查备用线路连接密码是否正确\n[技术详情] {}",
+                        detail
                     )));
                 }
             }
@@ -532,6 +716,9 @@ impl TunnelProvider for CloudflareProvider {
     }
 
     async fn disconnect(&mut self) -> Result<(), AppError> {
+        if let Some(cancel) = self.named_stderr_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill_tree();
         }
@@ -982,5 +1169,108 @@ mod tests {
             parse_sha256_for_asset(manifest, "https://example.com/cloudflared-linux-amd64"),
             None
         );
+    }
+
+    #[test]
+    fn build_args_with_protocol_supports_auto_http2_and_falls_back_on_invalid() {
+        let quick_default = CloudflareProvider::build_args(3927, None);
+        assert_eq!(
+            quick_default,
+            vec!["tunnel", "--protocol", "auto", "--url", "http://127.0.0.1:3927"]
+        );
+
+        let quick_h2 = CloudflareProvider::build_args_with_protocol(3927, None, Some("http2"));
+        assert_eq!(
+            quick_h2,
+            vec!["tunnel", "--protocol", "http2", "--url", "http://127.0.0.1:3927"]
+        );
+
+        let named_h2 =
+            CloudflareProvider::build_args_with_protocol(3927, Some("tok_demo"), Some(" HTTP2 "));
+        assert_eq!(
+            named_h2,
+            vec!["tunnel", "--protocol", "http2", "run", "--token", "tok_demo"]
+        );
+
+        let invalid_fallback =
+            CloudflareProvider::build_args_with_protocol(3927, None, Some("quic"));
+        assert_eq!(invalid_fallback[2], "auto");
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_stderr_drain_non_blocking_bounds_ring_redacts_and_exits_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(LogVault::new(&dir.path().join("logs"), 100).unwrap());
+        let ring = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
+            NAMED_STDERR_RING_CAP,
+        )));
+        let cancel = CancellationToken::new();
+
+        // Emit 50 lines with secret tokens, URL query tokens, and an oversized line to verify
+        // non-blocking pipe draining, 32-line ring cap, line truncation, redaction, and rate limiting.
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .args([
+                "/C",
+                "for /L %i in (1,1,50) do @echo ERR line-%i --token cf_named_secret_abc https://edge.example.com/cb?token=url_secret_xyz 1>&2",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "i=1; while [ $i -le 50 ]; do echo \"ERR line-$i --token cf_named_secret_abc https://edge.example.com/cb?token=url_secret_xyz\" >&2; i=$((i+1)); done",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let stderr = child.stderr.take().unwrap();
+        let handle = spawn_named_stderr_drain(
+            stderr,
+            cancel.clone(),
+            Arc::clone(&ring),
+            Some(Arc::clone(&vault)),
+        );
+
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "child process must not block on stderr pipe");
+
+        // Drain task must exit cleanly once child closes stderr.
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("named stderr drain task must finish on EOF")
+            .unwrap();
+
+        let captured: Vec<String> = ring.lock().unwrap().iter().cloned().collect();
+        assert_eq!(captured.len(), NAMED_STDERR_RING_CAP);
+        assert!(captured.iter().all(|l| !l.contains("cf_named_secret_abc")));
+        assert!(captured.iter().all(|l| !l.contains("url_secret_xyz")));
+        assert!(captured.iter().all(|l| l.len() <= NAMED_STDERR_MAX_LINE_BYTES + 16));
+
+        let logs = vault.recent_logs();
+        assert!(!logs.is_empty());
+        assert!(
+            logs.len() <= NAMED_STDERR_MAX_LOGS_PER_WINDOW + 1,
+            "rate limit must cap LogVault writes per window, got {}",
+            logs.len()
+        );
+        assert!(logs.iter().all(|l| !l.contains("cf_named_secret_abc")));
+        assert!(logs.iter().all(|l| !l.contains("url_secret_xyz")));
+
+        // Verify truncation helper handles multi-byte UTF-8 safely.
+        let long_cn = "中".repeat(300);
+        let truncated = redact_named_stderr_line(&long_cn);
+        assert!(truncated.len() <= NAMED_STDERR_MAX_LINE_BYTES + 4);
+        assert!(truncated.ends_with('…'));
     }
 }
