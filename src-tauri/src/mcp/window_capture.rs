@@ -1,8 +1,113 @@
 use crate::AppError;
 use base64::Engine as _;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const MAX_WINDOW_SCREENSHOT_EDGE: u32 = 1568;
 pub const MAX_WINDOW_SCREENSHOT_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_WINDOW_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static SCREENSHOT_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static SCREENSHOT_COND: OnceLock<Arc<(Mutex<()>, Condvar)>> = OnceLock::new();
+
+pub fn screenshot_concurrency_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    SCREENSHOT_SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+fn screenshot_release_cond() -> &'static Arc<(Mutex<()>, Condvar)> {
+    SCREENSHOT_COND.get_or_init(|| Arc::new((Mutex::new(()), Condvar::new())))
+}
+
+struct ScreenshotPermitGuard(Option<tokio::sync::OwnedSemaphorePermit>);
+
+impl Drop for ScreenshotPermitGuard {
+    fn drop(&mut self) {
+        let _ = self.0.take();
+        let (lock, cvar) = &**screenshot_release_cond();
+        let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        cvar.notify_all();
+    }
+}
+
+fn acquire_screenshot_permit_blocking(timeout: Duration) -> Result<ScreenshotPermitGuard, AppError> {
+    let sem = screenshot_concurrency_semaphore();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
+            return Ok(ScreenshotPermitGuard(Some(permit)));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(AppError::Mcp(
+                "窗口截屏繁忙或超时（5s）：已有截屏任务正在执行，为避免 GDI/PrintWindow 堆积已放弃等待（未自动还原窗口或抢夺焦点）"
+                    .into(),
+            ));
+        }
+        let (lock, cvar) = &**screenshot_release_cond();
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
+            drop(guard);
+            return Ok(ScreenshotPermitGuard(Some(permit)));
+        }
+        let wait_slice = deadline.saturating_duration_since(Instant::now());
+        let _ = cvar
+            .wait_timeout(guard, wait_slice)
+            .unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+pub fn format_minimized_window_error(actual_title: &str) -> AppError {
+    AppError::Mcp(format!(
+        "目标窗口「{}」当前处于最小化状态（is_minimized: true），Windows 最小化窗口无可用渲染画面；请先手动展开该窗口后再试（智枢不会自动还原窗口或抢夺焦点）",
+        actual_title.trim()
+    ))
+}
+
+pub async fn run_screenshot_job_bounded<F>(
+    timeout: Duration,
+    job: F,
+) -> Result<CapturedWindowImage, AppError>
+where
+    F: FnOnce() -> Result<CapturedWindowImage, AppError> + Send + 'static,
+{
+    let started = Instant::now();
+    let sem = Arc::clone(screenshot_concurrency_semaphore());
+    let permit = tokio::time::timeout(timeout, sem.acquire_owned())
+        .await
+        .map_err(|_| {
+            AppError::Mcp(
+                "窗口截屏繁忙或超时（5s）：已有截屏任务正在执行，为避免 GDI/PrintWindow 堆积已放弃等待（未自动还原窗口或抢夺焦点）"
+                    .into(),
+            )
+        })?
+        .map_err(|_| AppError::Mcp("窗口截屏并发限流信号量不可用".into()))?;
+    let permit_guard = ScreenshotPermitGuard(Some(permit));
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(AppError::Mcp(
+            "窗口截屏超时（5s）：等待截屏配额已耗尽，未自动还原窗口或抢夺焦点".into(),
+        ));
+    }
+    let handle = tokio::task::spawn_blocking(move || {
+        let _hold = permit_guard;
+        job()
+    });
+    match tokio::time::timeout(remaining, handle).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(AppError::Mcp(format!("窗口截屏后台线程异常终止: {}", e))),
+        Err(_) => Err(AppError::Mcp(
+            "窗口截屏超时（5s）：目标窗口未及时响应 PrintWindow 渲染，已安全放弃等待（未自动还原窗口或抢夺焦点）"
+                .into(),
+        )),
+    }
+}
+
+pub async fn capture_window_locked_async(
+    identity: LockedWindowIdentity,
+    timeout: Duration,
+) -> Result<CapturedWindowImage, AppError> {
+    run_screenshot_job_bounded(timeout, move || capture_window_locked_raw(&identity)).await
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedWindowIdentity {
@@ -161,10 +266,20 @@ pub fn find_and_lock_window(title_query: &str) -> Result<LockedWindowIdentity, A
 }
 
 #[cfg(not(windows))]
-pub fn capture_window_locked(_identity: &LockedWindowIdentity) -> Result<CapturedWindowImage, AppError> {
+fn capture_window_locked_raw(
+    _identity: &LockedWindowIdentity,
+) -> Result<CapturedWindowImage, AppError> {
     Err(AppError::Mcp(
         "window_screenshot 当前仅支持 Windows 桌面窗口截图（当前平台暂不支持）".into(),
     ))
+}
+
+#[cfg(not(windows))]
+pub fn capture_window_locked(
+    identity: &LockedWindowIdentity,
+) -> Result<CapturedWindowImage, AppError> {
+    let _permit = acquire_screenshot_permit_blocking(DEFAULT_WINDOW_CAPTURE_TIMEOUT)?;
+    capture_window_locked_raw(identity)
 }
 
 #[cfg(windows)]
@@ -292,9 +407,44 @@ mod win_impl {
         })
     }
 
+    fn inspect_minimized_window(hwnd: HWND) -> Option<(String, String)> {
+        unsafe {
+            if hwnd.0.is_null() || hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+                return None;
+            }
+            if !IsWindowVisible(hwnd).as_bool() || !IsIconic(hwnd).as_bool() {
+                return None;
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return None;
+            }
+        }
+        let actual_title = read_window_text(hwnd);
+        if actual_title.trim().is_empty() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if thread_id == 0 || pid == 0 {
+            return None;
+        }
+        let process_name = read_process_name(pid);
+        Some((actual_title, process_name))
+    }
+
     struct EnumSearchState<'a> {
         query: &'a str,
         matches: Vec<LockedWindowIdentity>,
+        minimized_matches: Vec<(String, String)>,
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -302,6 +452,10 @@ mod win_impl {
         if let Some(id) = inspect_identity(hwnd) {
             if id.actual_title == state.query || id.actual_title.trim() == state.query {
                 state.matches.push(id);
+            }
+        } else if let Some((min_title, min_proc)) = inspect_minimized_window(hwnd) {
+            if min_title == state.query || min_title.trim() == state.query {
+                state.minimized_matches.push((min_title, min_proc));
             }
         }
         BOOL(1)
@@ -312,6 +466,7 @@ mod win_impl {
         let mut state = EnumSearchState {
             query,
             matches: Vec::new(),
+            minimized_matches: Vec::new(),
         };
         unsafe {
             let lparam = LPARAM((&mut state as *mut EnumSearchState<'_>) as isize);
@@ -319,6 +474,14 @@ mod win_impl {
                 .map_err(|e| AppError::Mcp(format!("枚举桌面窗口失败: {}", e)))?;
         }
         if state.matches.is_empty() {
+            if let Some((min_title, min_proc)) = state.minimized_matches.first() {
+                if is_sensitive_window(min_title, min_proc) {
+                    return Err(AppError::Security(
+                        "目标窗口属于密码管理器、网银支付或智枢受保护隐私窗口，已禁止截屏".into(),
+                    ));
+                }
+                return Err(format_minimized_window_error(min_title));
+            }
             return Err(AppError::Mcp(
                 "未找到匹配的可见未最小化窗口，请提供完整的窗口标题".into(),
             ));
@@ -339,6 +502,10 @@ mod win_impl {
 
     fn verify_locked_identity(expected: &LockedWindowIdentity) -> Result<(), AppError> {
         let hwnd = HWND(expected.hwnd as *mut c_void);
+        if unsafe { !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool() }
+        {
+            return Err(format_minimized_window_error(&expected.actual_title));
+        }
         let current = inspect_identity(hwnd).ok_or_else(|| {
             AppError::Security("目标窗口已关闭、最小化或被隐藏，已取消截屏".into())
         })?;
@@ -469,10 +636,45 @@ pub fn find_and_lock_window(title_query: &str) -> Result<LockedWindowIdentity, A
 }
 
 #[cfg(windows)]
-pub fn capture_window_locked(
+fn capture_window_locked_raw(
     identity: &LockedWindowIdentity,
 ) -> Result<CapturedWindowImage, AppError> {
     win_impl::capture_window_locked(identity)
+}
+
+#[cfg(windows)]
+pub fn capture_window_locked(
+    identity: &LockedWindowIdentity,
+) -> Result<CapturedWindowImage, AppError> {
+    let started = Instant::now();
+    let permit_guard = acquire_screenshot_permit_blocking(DEFAULT_WINDOW_CAPTURE_TIMEOUT)?;
+    let remaining = DEFAULT_WINDOW_CAPTURE_TIMEOUT.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(AppError::Mcp(
+            "窗口截屏超时（5s）：等待截屏配额已耗尽，未自动还原窗口或抢夺焦点".into(),
+        ));
+    }
+    let id_cloned = identity.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("axon-win-capture".to_string())
+        .spawn(move || {
+            let _hold = permit_guard;
+            let res = capture_window_locked_raw(&id_cloned);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| AppError::Io(format!("启动窗口截屏工作线程失败: {}", e)))?;
+
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AppError::Mcp(
+            "窗口截屏超时（5s）：目标窗口未及时响应 PrintWindow 渲染，已安全放弃等待（未自动还原窗口或抢夺焦点）"
+                .into(),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(AppError::Mcp("窗口截屏工作线程异常中断".into()))
+        }
+    }
 }
 
 pub fn compute_scaled_dimensions(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u32) {
@@ -975,5 +1177,74 @@ mod tests {
         assert_eq!(raw.len(), img.bytes_len);
         assert_eq!(&raw[0..4], &[0xFF, 0xD8, 0xFF, 0xE0]);
         assert_eq!(&raw[raw.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn minimized_window_error_exposes_is_minimized_diagnostic_without_auto_restore() {
+        let err = format_minimized_window_error("Visual Studio Code").to_string();
+        assert!(err.contains("is_minimized: true"), "err={}", err);
+        assert!(err.contains("Visual Studio Code"), "err={}", err);
+        assert!(err.contains("不会自动还原窗口或抢夺焦点"), "err={}", err);
+    }
+
+    #[tokio::test]
+    async fn screenshot_semaphore_and_timeout_prevent_concurrent_gdi_pileup() {
+        let gate_entered = Arc::new(std::sync::Barrier::new(2));
+        let release_worker = Arc::new(std::sync::Barrier::new(2));
+
+        let g1 = Arc::clone(&gate_entered);
+        let r1 = Arc::clone(&release_worker);
+        let slow_task = tokio::spawn(async move {
+            run_screenshot_job_bounded(Duration::from_millis(80), move || {
+                g1.wait();
+                r1.wait();
+                Err(AppError::Mcp("done".into()))
+            })
+            .await
+        });
+
+        // Wait until first capture job holds the single global Semaphore(1) permit
+        tokio::task::spawn_blocking(move || {
+            gate_entered.wait();
+        })
+        .await
+        .unwrap();
+
+        // Second concurrent capture MUST fail fast on semaphore timeout without starting a 2nd GDI worker
+        let second_started = Arc::new( std::sync::atomic::AtomicBool::new(false));
+        let second_flag = Arc::clone(&second_started);
+        let second_err = run_screenshot_job_bounded(Duration::from_millis(40), move || {
+            second_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(AppError::Mcp("should not run while permit held".into()))
+        })
+        .await
+        .expect_err("concurrent capture must time out waiting on single permit");
+        assert!(!second_started.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(second_err.to_string().contains("超时"));
+
+        // First slow capture also times out cleanly at 80ms while worker is still blocked
+        let first_err = slow_task.await.unwrap().expect_err("slow capture must time out");
+        assert!(first_err.to_string().contains("超时"));
+
+        // Release blocked worker so global permit returns cleanly for subsequent captures
+        tokio::task::spawn_blocking(move || {
+            release_worker.wait();
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let ok_after = run_screenshot_job_bounded(Duration::from_secs(1), || {
+            Ok(CapturedWindowImage {
+                base64_data: "AA==".into(),
+                mime_type: "image/jpeg".into(),
+                width: 8,
+                height: 8,
+                bytes_len: 1,
+            })
+        })
+        .await
+        .expect("permit must be reusable once prior worker exits");
+        assert_eq!(ok_after.width, 8);
     }
 }
