@@ -193,6 +193,40 @@ impl RouteTable {
         *self.disconnected.read().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub fn active_route(&self) -> Option<ActiveRoute> {
+        self.active.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn has_verified_capability(&self, cap: &str) -> bool {
+        if self.is_disconnected() {
+            return false;
+        }
+        self.active
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|r| {
+                r.mode != WebQuotaMode::Unavailable && r.capabilities.iter().any(|c| c == cap)
+            })
+    }
+
+    pub fn has_verified_managed_route(&self) -> bool {
+        if self.is_disconnected() {
+            return false;
+        }
+        self.active
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|r| {
+                r.mode == WebQuotaMode::Managed
+                    && r.capabilities.iter().any(|c| c == "web_channel")
+                    && r.capabilities
+                        .iter()
+                        .any(|c| c == "auto_delete_conversation")
+            })
+    }
+
     /// Publishes a newly ready instance route at a new epoch.
     /// Existing in-flight requests pinned to previous epochs continue against their
     /// original `Arc<RelayRuntime>` until completion or cancellation.
