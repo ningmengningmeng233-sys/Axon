@@ -52,6 +52,11 @@ pub trait TunnelProvider: Send + Sync {
     async fn disconnect(&mut self) -> Result<(), AppError>;
 }
 
+pub const RETRY_AFTER_MIN_SECS: u64 = 5;
+pub const RETRY_AFTER_MAX_SECS: u64 = 300;
+pub const MAX_RECONNECT_ATTEMPTS: u32 = 8;
+pub const MAX_RECONNECT_ELAPSED_SECS: u64 = 600;
+
 pub fn backoff_delay_secs(attempt: u32) -> u64 {
     match attempt {
         0 => 2,
@@ -59,6 +64,82 @@ pub fn backoff_delay_secs(attempt: u32) -> u64 {
         2 => 10,
         _ => 30,
     }
+}
+
+/// Returns true for transient HTTP 429 / Quick Tunnel rate-limit errors that should back off
+/// with jitter and bounded retries rather than immediately aborting as a fatal error.
+pub fn is_rate_limited_tunnel_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("status 429")
+        || lower.contains("http 429")
+        || lower.contains("429 too many requests")
+        || lower.contains("too many requests")
+        || lower.contains("quick tunnel rate limit")
+        || lower.contains("tunnelstore rate limited")
+        || lower.contains("retry-after")
+}
+
+/// Parses an integer `Retry-After` seconds hint from an error message and clamps it to
+/// `RETRY_AFTER_MIN_SECS..=RETRY_AFTER_MAX_SECS` (5..=300s).
+pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    let lower = raw.to_ascii_lowercase();
+    for needle in ["retry-after", "retry_after"] {
+        if let Some(pos) = lower.find(needle) {
+            let rest = &lower[pos + needle.len()..];
+            let trimmed = rest.trim_start_matches([':', '=', ' ', '\t']);
+            let digits: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                if let Ok(secs) = digits.parse::<u64>() {
+                    return Some(secs.clamp(RETRY_AFTER_MIN_SECS, RETRY_AFTER_MAX_SECS));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn rate_limit_backoff_base_secs(attempt: u32, raw_err: &str) -> u64 {
+    if let Some(secs) = parse_retry_after_secs(raw_err) {
+        return secs;
+    }
+    match attempt {
+        0 => 10,
+        1 => 20,
+        2 => 40,
+        3 => 80,
+        _ => 120,
+    }
+}
+
+/// Applies deterministic ±20% jitter to a base delay in seconds (floored at 1000ms).
+pub fn apply_jitter_ms(base_secs: u64, seed: u64) -> Duration {
+    let base_ms = base_secs.saturating_mul(1000);
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let mixed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let span_pct: i64 = ((mixed >> 33) % 41) as i64 - 20; // -20..=+20
+    let delta_ms = (base_ms as i128 * span_pct as i128) / 100;
+    let final_ms = (base_ms as i128 + delta_ms).max(1000) as u64;
+    Duration::from_millis(final_ms)
+}
+
+pub fn reconnect_jitter_seed(gen: u64, attempt: u32) -> u64 {
+    gen.wrapping_mul(31).wrapping_add(attempt as u64)
+}
+
+pub fn reconnect_wait_duration(attempt: u32, raw_err: &str, seed: u64) -> Duration {
+    let base_secs = if is_rate_limited_tunnel_error(raw_err) {
+        rate_limit_backoff_base_secs(attempt, raw_err)
+    } else {
+        backoff_delay_secs(attempt)
+    };
+    apply_jitter_ms(base_secs, seed)
 }
 
 /// Maps raw provider errors into accurate plain-Chinese diagnosis + actionable next step
@@ -214,15 +295,17 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
 }
 
 /// Returns true for permanent/configuration/conflict errors where automatic reconnect would only spin.
+/// Transient HTTP 429 / Quick Tunnel rate limits are intentionally excluded so they use bounded
+/// Retry-After + jitter backoff instead of failing immediately.
 pub fn is_fatal_tunnel_error(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("err_ngrok_334")
         || lower.contains("already online")
         || lower.contains("err_ngrok_108")
         || lower.contains("simultaneous ngrok agent sessions")
-        || lower.contains("status 429")
-        || lower.contains("429 too many requests")
         || lower.contains("named tunnel exited immediately")
+        || lower.contains("invalid tunnel token")
+        || lower.contains("provided tunnel token is not valid")
         || lower.contains("err_ngrok_105")
         || lower.contains("err_ngrok_107")
         || lower.contains("authentication fail")
@@ -375,10 +458,12 @@ async fn probe_with_retries(
 
 type StateCallback = Arc<dyn Fn(&TunnelState) + Send + Sync>;
 
-struct ActiveLoop {
+struct GenerationHandle {
+    gen: u64,
     ct: CancellationToken,
     resume_notify: Arc<Notify>,
-    task: JoinHandle<()>,
+    provider: Arc<AsyncMutex<Option<Box<dyn TunnelProvider>>>>,
+    task: Option<JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -391,9 +476,7 @@ pub struct TunnelManager {
     auto_reconnect: Arc<AtomicBool>,
     op_lock: Arc<AsyncMutex<()>>,
     cb_lock: Arc<std::sync::Mutex<()>>,
-    in_flight_ct: Arc<AsyncMutex<Option<CancellationToken>>>,
-    active_loop: Arc<AsyncMutex<Option<ActiveLoop>>>,
-    provider: Arc<AsyncMutex<Option<Box<dyn TunnelProvider>>>>,
+    active_gen: Arc<AsyncMutex<Option<GenerationHandle>>>,
 }
 
 impl Default for TunnelManager {
@@ -413,9 +496,7 @@ impl TunnelManager {
             auto_reconnect: Arc::new(AtomicBool::new(true)),
             op_lock: Arc::new(AsyncMutex::new(())),
             cb_lock: Arc::new(std::sync::Mutex::new(())),
-            in_flight_ct: Arc::new(AsyncMutex::new(None)),
-            active_loop: Arc::new(AsyncMutex::new(None)),
-            provider: Arc::new(AsyncMutex::new(None)),
+            active_gen: Arc::new(AsyncMutex::new(None)),
         }
     }
 
@@ -453,6 +534,18 @@ impl TunnelManager {
         self.generation.load(Ordering::SeqCst) == gen
     }
 
+    #[cfg(test)]
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn set_active_kind_if_gen(&self, gen: u64, kind: Option<TunnelKind>) {
+        let mut kind_guard = self.active_kind.write().unwrap_or_else(|p| p.into_inner());
+        if self.is_current_gen(gen) {
+            *kind_guard = kind;
+        }
+    }
+
     fn set_state(&self, next: TunnelState, cb: &Option<StateCallback>) {
         let _cb_guard = self.cb_lock.lock().unwrap_or_else(|p| p.into_inner());
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = next.clone();
@@ -484,9 +577,10 @@ impl TunnelManager {
         }
     }
 
-    async fn cleanup_cancelled_provider(&self) {
+    /// Cleans up a single generation's owned provider without blocking on any shared manager lock.
+    async fn cleanup_gen_provider(provider: &Arc<AsyncMutex<Option<Box<dyn TunnelProvider>>>>) {
         if let Ok(mut guard) =
-            tokio::time::timeout(Duration::from_millis(150), self.provider.lock()).await
+            tokio::time::timeout(Duration::from_millis(150), provider.lock()).await
         {
             if let Some(mut prov) = guard.take() {
                 drop(guard);
@@ -518,42 +612,45 @@ impl TunnelManager {
 
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let ct = CancellationToken::new();
+        let resume_notify = Arc::new(Notify::new());
+        let gen_provider: Arc<AsyncMutex<Option<Box<dyn TunnelProvider>>>> =
+            Arc::new(AsyncMutex::new(Some(provider_box)));
         {
-            let mut slot = self.in_flight_ct.lock().await;
-            *slot = Some(ct.clone());
+            let mut slot = self.active_gen.lock().await;
+            *slot = Some(GenerationHandle {
+                gen,
+                ct: ct.clone(),
+                resume_notify: Arc::clone(&resume_notify),
+                provider: Arc::clone(&gen_provider),
+                task: None,
+            });
         }
         if self.stop_epoch.load(Ordering::SeqCst) != enter_epoch {
-            if let Some(in_flight) = self.in_flight_ct.lock().await.take() {
-                in_flight.cancel();
+            ct.cancel();
+            let mut slot = self.active_gen.lock().await;
+            if slot.as_ref().is_some_and(|h| h.gen == gen) {
+                slot.take();
             }
-            self.cleanup_cancelled_provider().await;
+            drop(slot);
+            Self::cleanup_gen_provider(&gen_provider).await;
             return TunnelState::Off;
         }
-        {
-            let mut kind_guard = self.active_kind.write().unwrap_or_else(|p| p.into_inner());
-            if self.is_current_gen(gen) {
-                *kind_guard = Some(kind);
-            }
-        }
+        self.set_active_kind_if_gen(gen, Some(kind));
         self.set_state_if_gen(gen, TunnelState::Starting, &on_change);
         if ct.is_cancelled() || !self.is_current_gen(gen) {
-            self.cleanup_cancelled_provider().await;
+            Self::cleanup_gen_provider(&gen_provider).await;
             return self.state();
         }
-        {
-            let mut prov = self.provider.lock().await;
-            *prov = Some(provider_box);
-        }
 
-        let resume_notify = Arc::new(Notify::new());
         let mgr = self.clone();
         let ct_loop = ct.clone();
         let notify_loop = Arc::clone(&resume_notify);
         let cb_loop = on_change.clone();
+        let gen_provider_loop = Arc::clone(&gen_provider);
 
-        // Cancellable initial connect so stop() or a competing start immediately interrupts it
+        // Cancellable initial connect on this generation's private provider handle (never holds shared manager locks)
         let initial_url_res = {
-            let mut prov = self.provider.lock().await;
+            let mut prov = gen_provider.lock().await;
             match prov.as_mut() {
                 Some(p) => tokio::select! {
                     biased;
@@ -565,12 +662,13 @@ impl TunnelManager {
         };
 
         if ct.is_cancelled() || !self.is_current_gen(gen) {
-            self.cleanup_cancelled_provider().await;
+            Self::cleanup_gen_provider(&gen_provider).await;
             return self.state();
         }
 
         let mut initial_online_url: Option<String> = None;
         let mut initial_probe_client: Option<reqwest::Client> = None;
+        let mut initial_error_raw = String::new();
         let last_known_url: Option<String>;
         match initial_url_res {
             Ok(public_url) => {
@@ -582,14 +680,14 @@ impl TunnelManager {
                     },
                     &on_change,
                 ) {
-                    self.cleanup_cancelled_provider().await;
+                    Self::cleanup_gen_provider(&gen_provider).await;
                     return self.state();
                 }
                 let probe_tries = if kind == TunnelKind::Cloudflare { 10 } else { 5 };
                 match probe_with_retries(&public_url, &proxy_mode, &ct, probe_tries).await {
                     Ok((latency_ms, warm_client)) => {
                         if ct.is_cancelled() || !self.is_current_gen(gen) {
-                            self.cleanup_cancelled_provider().await;
+                            Self::cleanup_gen_provider(&gen_provider).await;
                             return self.state();
                         }
                         initial_online_url = Some(public_url.clone());
@@ -605,18 +703,23 @@ impl TunnelManager {
                     }
                     Err(e) => {
                         if ct.is_cancelled() || !self.is_current_gen(gen) {
-                            self.cleanup_cancelled_provider().await;
+                            Self::cleanup_gen_provider(&gen_provider).await;
                             return self.state();
                         }
-                        let (short_reason, suggestion) = classify_tunnel_error(&e.to_string());
+                        let raw = e.to_string();
+                        initial_error_raw = raw.clone();
+                        let (short_reason, suggestion) = classify_tunnel_error(&raw);
                         if !self.auto_reconnect_enabled() {
-                            *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                            self.set_active_kind_if_gen(gen, None);
                             self.set_state_if_gen(
                                 gen,
-                                TunnelState::Error { message: short_reason, suggestion },
+                                TunnelState::Error {
+                                    message: short_reason,
+                                    suggestion,
+                                },
                                 &on_change,
                             );
-                            self.cleanup_cancelled_provider().await;
+                            Self::cleanup_gen_provider(&gen_provider).await;
                             return self.state();
                         }
                         self.set_state_if_gen(
@@ -632,13 +735,14 @@ impl TunnelManager {
             }
             Err(err) => {
                 if ct.is_cancelled() || !self.is_current_gen(gen) {
-                    self.cleanup_cancelled_provider().await;
+                    Self::cleanup_gen_provider(&gen_provider).await;
                     return self.state();
                 }
                 let raw = err.to_string();
+                initial_error_raw = raw.clone();
                 let (message, suggestion) = classify_tunnel_error(&raw);
                 if is_fatal_tunnel_error(&raw) || !self.auto_reconnect_enabled() {
-                    *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                    self.set_active_kind_if_gen(gen, None);
                     self.set_state_if_gen(
                         gen,
                         TunnelState::Error {
@@ -647,13 +751,12 @@ impl TunnelManager {
                         },
                         &on_change,
                     );
-                    let mut prov = self.provider.lock().await;
-                    if let Some(mut p) = prov.take() {
+                    if let Some(mut p) = gen_provider.lock().await.take() {
                         let _ = tokio::time::timeout(Duration::from_secs(3), p.disconnect()).await;
                     }
                     return self.state();
                 }
-                // Transient network/TLS/proxy error: enter self-healing auto-reconnect instead of dead-end Error
+                // Transient network/TLS/proxy/429 error: enter bounded self-healing auto-reconnect
                 last_known_url = None;
                 self.set_state_if_gen(
                     gen,
@@ -667,15 +770,22 @@ impl TunnelManager {
         }
 
         if ct.is_cancelled() || !self.is_current_gen(gen) {
-            self.cleanup_cancelled_provider().await;
+            Self::cleanup_gen_provider(&gen_provider).await;
             return self.state();
         }
 
-        // Background health watchdog & auto-reconnect loop
+        // Background health watchdog & bounded auto-reconnect loop (owns only this generation's provider)
         let task = tokio::spawn(async move {
             let mut current_url = initial_online_url;
             let mut warm_client = initial_probe_client;
             let mut fallback_url = last_known_url;
+            let mut last_error_raw = initial_error_raw;
+            let mut reconnect_started_at: Option<tokio::time::Instant> =
+                if current_url.is_none() {
+                    Some(tokio::time::Instant::now())
+                } else {
+                    None
+                };
             // Count completed retries only, whether the failure is at startup or during a heartbeat.
             let mut attempt: u32 = 0;
 
@@ -728,6 +838,8 @@ impl TunnelManager {
                                 warm_client = Some(fresh);
                             }
                             attempt = 0;
+                            reconnect_started_at = None;
+                            last_error_raw.clear();
                             mgr.set_state_if_gen(
                                 gen,
                                 TunnelState::Online {
@@ -742,9 +854,13 @@ impl TunnelManager {
                             warm_client = None;
                             fallback_url = Some(url.clone());
                             current_url = None;
-                            let (short_reason, suggestion) = classify_tunnel_error(&err.to_string());
+                            last_error_raw = err.to_string();
+                            if reconnect_started_at.is_none() {
+                                reconnect_started_at = Some(tokio::time::Instant::now());
+                            }
+                            let (short_reason, suggestion) = classify_tunnel_error(&last_error_raw);
                             if !mgr.auto_reconnect_enabled() {
-                                *mgr.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                                mgr.set_active_kind_if_gen(gen, None);
                                 mgr.set_state_if_gen(
                                     gen,
                                     TunnelState::Error {
@@ -753,13 +869,7 @@ impl TunnelManager {
                                     },
                                     &cb_loop,
                                 );
-                                if let Some(mut p) = mgr.provider.lock().await.take() {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(3),
-                                        p.disconnect(),
-                                    )
-                                    .await;
-                                }
+                                Self::cleanup_gen_provider(&gen_provider_loop).await;
                                 break;
                             }
                             if !mgr.set_state_if_gen(
@@ -776,12 +886,33 @@ impl TunnelManager {
                     }
                 }
 
-                let wait_secs = backoff_delay_secs(attempt);
+                let elapsed_exceeded = reconnect_started_at.is_some_and(|started| {
+                    started.elapsed() >= Duration::from_secs(MAX_RECONNECT_ELAPSED_SECS)
+                });
+                if attempt >= MAX_RECONNECT_ATTEMPTS || elapsed_exceeded {
+                    let (base_msg, base_sug) = classify_tunnel_error(&last_error_raw);
+                    let cap_msg = format!("{}（已自动重试 {} 次仍未恢复）", base_msg, attempt);
+                    let cap_sug = format!("{}；请排查后点击「开始连接」重新连接", base_sug);
+                    mgr.set_active_kind_if_gen(gen, None);
+                    mgr.set_state_if_gen(
+                        gen,
+                        TunnelState::Error {
+                            message: cap_msg,
+                            suggestion: cap_sug,
+                        },
+                        &cb_loop,
+                    );
+                    Self::cleanup_gen_provider(&gen_provider_loop).await;
+                    break;
+                }
+
+                let seed = reconnect_jitter_seed(gen, attempt);
+                let wait_dur = reconnect_wait_duration(attempt, &last_error_raw, seed);
                 attempt = attempt.saturating_add(1);
                 let mut woke_from_sleep = false;
                 tokio::select! {
                     _ = ct_loop.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    _ = tokio::time::sleep(wait_dur) => {}
                     _ = notify_loop.notified() => { woke_from_sleep = true; }
                 }
                 if woke_from_sleep {
@@ -796,7 +927,7 @@ impl TunnelManager {
 
                 // The preference can change during the wait. Do not launch another provider.
                 if !mgr.auto_reconnect_enabled() {
-                    *mgr.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                    mgr.set_active_kind_if_gen(gen, None);
                     mgr.set_state_if_gen(
                         gen,
                         TunnelState::Error {
@@ -805,9 +936,7 @@ impl TunnelManager {
                         },
                         &cb_loop,
                     );
-                    if let Some(mut p) = mgr.provider.lock().await.take() {
-                        let _ = tokio::time::timeout(Duration::from_secs(3), p.disconnect()).await;
-                    }
+                    Self::cleanup_gen_provider(&gen_provider_loop).await;
                     break;
                 }
                 let cur_proxy = mgr.current_proxy_mode();
@@ -819,6 +948,8 @@ impl TunnelManager {
                     };
                     if let Ok((latency_ms, fresh_cli)) = reprobe {
                         attempt = 0;
+                        reconnect_started_at = None;
+                        last_error_raw.clear();
                         let url = existing_url.clone();
                         current_url = Some(url.clone());
                         warm_client = Some(fresh_cli);
@@ -838,11 +969,12 @@ impl TunnelManager {
                     break;
                 }
                 let connect_res = {
-                    let mut prov = mgr.provider.lock().await;
+                    let mut prov = gen_provider_loop.lock().await;
                     match prov.as_mut() {
                         Some(p) => {
                             let _ = tokio::time::timeout(Duration::from_secs(3), p.disconnect()).await;
                             tokio::select! {
+                                biased;
                                 _ = ct_loop.cancelled() => break,
                                 res = p.connect(local_port) => res,
                             }
@@ -870,6 +1002,8 @@ impl TunnelManager {
                         match probe_with_retries(&url, &cur_proxy_after, &ct_loop, probe_tries).await {
                             Ok((latency_ms, next_client)) => {
                                 attempt = 0;
+                                reconnect_started_at = None;
+                                last_error_raw.clear();
                                 current_url = Some(url.clone());
                                 warm_client = Some(next_client);
                                 mgr.set_state_if_gen(
@@ -885,7 +1019,8 @@ impl TunnelManager {
                                 if ct_loop.is_cancelled() || !mgr.is_current_gen(gen) {
                                     break;
                                 }
-                                let (short_reason, _) = classify_tunnel_error(&err.to_string());
+                                last_error_raw = err.to_string();
+                                let (short_reason, _) = classify_tunnel_error(&last_error_raw);
                                 mgr.set_state_if_gen(
                                     gen,
                                     TunnelState::DegradedReconnecting {
@@ -899,9 +1034,10 @@ impl TunnelManager {
                     }
                     Err(err) => {
                         let raw = err.to_string();
+                        last_error_raw = raw.clone();
                         let (message, suggestion) = classify_tunnel_error(&raw);
                         if is_fatal_tunnel_error(&raw) {
-                            *mgr.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                            mgr.set_active_kind_if_gen(gen, None);
                             mgr.set_state_if_gen(
                                 gen,
                                 TunnelState::Error {
@@ -910,46 +1046,49 @@ impl TunnelManager {
                                 },
                                 &cb_loop,
                             );
-                            if let Some(mut p) = mgr.provider.lock().await.take() {
-                                let _ =
-                                    tokio::time::timeout(Duration::from_secs(3), p.disconnect())
-                                        .await;
-                            }
+                            Self::cleanup_gen_provider(&gen_provider_loop).await;
                             break;
                         }
-                        mgr.set_state_if_gen(
-                            gen,
-                            TunnelState::DegradedReconnecting {
-                                attempt: attempt.saturating_add(1),
-                                reason: format!("{}（{}）", message, suggestion),
-                            },
-                            &cb_loop,
-                        );
+                        if attempt < MAX_RECONNECT_ATTEMPTS {
+                            mgr.set_state_if_gen(
+                                gen,
+                                TunnelState::DegradedReconnecting {
+                                    attempt: attempt.saturating_add(1),
+                                    reason: format!("{}（{}）", message, suggestion),
+                                },
+                                &cb_loop,
+                            );
+                        }
                     }
                 }
             }
+            // Stale or cancelled generation always cleans up only its own provider.
+            if ct_loop.is_cancelled() || !mgr.is_current_gen(gen) {
+                Self::cleanup_gen_provider(&gen_provider_loop).await;
+            }
         });
 
-        let mut loop_guard = self.active_loop.lock().await;
-        if self.is_current_gen(gen) && !ct.is_cancelled() {
-            *loop_guard = Some(ActiveLoop {
-                ct,
-                resume_notify,
-                task,
-            });
+        let mut slot = self.active_gen.lock().await;
+        if self.is_current_gen(gen)
+            && !ct.is_cancelled()
+            && slot.as_ref().is_some_and(|h| h.gen == gen)
+        {
+            if let Some(ref mut h) = *slot {
+                h.task = Some(task);
+            }
         } else {
+            drop(slot);
             task.abort();
-            drop(loop_guard);
-            self.cleanup_cancelled_provider().await;
+            Self::cleanup_gen_provider(&gen_provider).await;
         }
 
         self.state()
     }
 
     pub async fn trigger_power_resume_check(&self) {
-        let guard = self.active_loop.lock().await;
-        if let Some(ref lp) = *guard {
-            lp.resume_notify.notify_one();
+        let guard = self.active_gen.lock().await;
+        if let Some(ref h) = *guard {
+            h.resume_notify.notify_one();
         }
     }
 
@@ -960,31 +1099,35 @@ impl TunnelManager {
 
     async fn stop_inner(&self, on_change: Option<StateCallback>) -> TunnelState {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(in_flight) = self.in_flight_ct.lock().await.take() {
-            in_flight.cancel();
-        }
-        if let Some(mut active) = self.active_loop.lock().await.take() {
-            active.ct.cancel();
-            active.resume_notify.notify_one();
-            if tokio::time::timeout(Duration::from_millis(200), &mut active.task)
-                .await
-                .is_err()
+        let old = self.active_gen.lock().await.take();
+        if let Some(mut handle) = old {
+            handle.ct.cancel();
+            handle.resume_notify.notify_one();
+            if let Some(mut task) = handle.task.take() {
+                if tokio::time::timeout(Duration::from_millis(200), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+            }
+            *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+            self.set_state(TunnelState::Off, &on_change);
+            if let Ok(mut guard) =
+                tokio::time::timeout(Duration::from_millis(150), handle.provider.lock()).await
             {
-                active.task.abort();
+                if let Some(mut prov) = guard.take() {
+                    drop(guard);
+                    let disconnect_task = tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(3), prov.disconnect()).await;
+                    });
+                    let _ = tokio::time::timeout(Duration::from_millis(500), disconnect_task).await;
+                }
             }
-        }
-        *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
-        self.set_state(TunnelState::Off, &on_change);
-        if let Ok(mut guard) =
-            tokio::time::timeout(Duration::from_millis(150), self.provider.lock()).await
-        {
-            if let Some(mut prov) = guard.take() {
-                drop(guard);
-                let handle = tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), prov.disconnect()).await;
-                });
-                let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
-            }
+        } else {
+            *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+            self.set_state(TunnelState::Off, &on_change);
         }
         TunnelState::Off
     }
@@ -1182,7 +1325,15 @@ mod error_hint_tests {
 
         let (rate_msg, _) = classify_tunnel_error("failed to request quick Tunnel: status 429 Too Many Requests");
         assert!(rate_msg.contains("429"));
-        assert!(is_fatal_tunnel_error("status 429 Too Many Requests"));
+        assert!(
+            !is_fatal_tunnel_error("status 429 Too Many Requests"),
+            "transient 429 rate limit must use bounded backoff rather than immediate fatal abort"
+        );
+        assert!(is_rate_limited_tunnel_error("status 429 Too Many Requests"));
+        assert!(is_fatal_tunnel_error("invalid tunnel token"));
+        assert_eq!(parse_retry_after_secs("HTTP 429 Retry-After: 45"), Some(45));
+        assert_eq!(parse_retry_after_secs("retry-after=1"), Some(RETRY_AFTER_MIN_SECS));
+        assert_eq!(parse_retry_after_secs("Retry-After: 9999"), Some(RETRY_AFTER_MAX_SECS));
     }
 
     #[tokio::test]
@@ -1608,6 +1759,235 @@ mod error_hint_tests {
             );
         }
 
+        health_srv.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_429_backoff_respects_retry_after_jitter_and_caps_gracefully_with_virtual_clock() {
+        let err_text = "failed to request quick Tunnel: status 429 Too Many Requests; Retry-After: 25";
+        let timestamps: Arc<std::sync::Mutex<Vec<Duration>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_attempts: Arc<std::sync::Mutex<Vec<u32>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start_ts = tokio::time::Instant::now();
+
+        struct RateLimitProvider {
+            err_text: String,
+            start_ts: tokio::time::Instant,
+            timestamps: Arc<std::sync::Mutex<Vec<Duration>>>,
+        }
+        #[async_trait]
+        impl TunnelProvider for RateLimitProvider {
+            async fn connect(&mut self, _local_port: u16) -> Result<String, AppError> {
+                self.timestamps
+                    .lock()
+                    .unwrap()
+                    .push(self.start_ts.elapsed());
+                Err(AppError::Tunnel(self.err_text.clone()))
+            }
+            async fn disconnect(&mut self) -> Result<(), AppError> {
+                Ok(())
+            }
+        }
+
+        let mgr = TunnelManager::new();
+        let attempts_cb = Arc::clone(&observed_attempts);
+        let cb: StateCallback = Arc::new(move |st| {
+            if let TunnelState::DegradedReconnecting { attempt, .. } = st {
+                attempts_cb.lock().unwrap().push(*attempt);
+            }
+        });
+
+        let init_state = mgr
+            .start_with_provider(
+                TunnelKind::Cloudflare,
+                3927,
+                ProxyMode::Direct,
+                Box::new(RateLimitProvider {
+                    err_text: err_text.to_string(),
+                    start_ts,
+                    timestamps: Arc::clone(&timestamps),
+                }),
+                Some(cb),
+            )
+            .await;
+        assert!(matches!(
+            init_state,
+            TunnelState::DegradedReconnecting { attempt: 1, .. }
+        ));
+        let gen = mgr.current_generation();
+
+        // Let the virtual clock advance through all bounded retries until graceful Error cap.
+        for _ in 0..40 {
+            if matches!(mgr.state(), TunnelState::Error { .. }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+
+        match mgr.state() {
+            TunnelState::Error { message, suggestion } => {
+                assert!(
+                    message.contains(&MAX_RECONNECT_ATTEMPTS.to_string()),
+                    "capped Error message should report retry count, got: {}",
+                    message
+                );
+                assert!(
+                    suggestion.contains("重新连接"),
+                    "capped Error suggestion should guide manual reconnect, got: {}",
+                    suggestion
+                );
+            }
+            other => panic!("expected graceful Error after retry cap, got {:?}", other),
+        }
+        assert_eq!(mgr.active_kind(), None);
+
+        let ts = timestamps.lock().unwrap().clone();
+        assert_eq!(
+            ts.len(),
+            (MAX_RECONNECT_ATTEMPTS + 1) as usize,
+            "initial attempt + MAX_RECONNECT_ATTEMPTS retries expected, got {:?}",
+            ts
+        );
+
+        // Verify first and second reconnect wait intervals match deterministic Retry-After + ±20% jitter.
+        let expected_wait_0 = reconnect_wait_duration(0, err_text, reconnect_jitter_seed(gen, 0));
+        let expected_wait_1 = reconnect_wait_duration(1, err_text, reconnect_jitter_seed(gen, 1));
+        assert!(expected_wait_0 >= Duration::from_secs(20) && expected_wait_0 <= Duration::from_secs(30));
+        assert!(expected_wait_1 >= Duration::from_secs(20) && expected_wait_1 <= Duration::from_secs(30));
+
+        let actual_wait_0 = ts[1].saturating_sub(ts[0]);
+        let actual_wait_1 = ts[2].saturating_sub(ts[1]);
+        assert!(
+            actual_wait_0.abs_diff(expected_wait_0) < Duration::from_millis(50),
+            "first reconnect wait {:?} did not match expected {:?}",
+            actual_wait_0,
+            expected_wait_0
+        );
+        assert!(
+            actual_wait_1.abs_diff(expected_wait_1) < Duration::from_millis(50),
+            "second reconnect wait {:?} did not match expected {:?}",
+            actual_wait_1,
+            expected_wait_1
+        );
+
+        let seen = observed_attempts.lock().unwrap().clone();
+        assert_eq!(&seen[..2], &[1, 2]);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_late_events_never_overwrite_new_generation_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let health_url = format!("http://{}", addr);
+        let health_srv = tokio::spawn(async move {
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 256];
+                        let _ = sock.read(&mut buf).await;
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    });
+                }
+            }
+        });
+
+        let gen1_disconnected = Arc::new(AtomicBool::new(false));
+        let gen1_flag = Arc::clone(&gen1_disconnected);
+
+        struct StaleGenProvider {
+            disconnected: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl TunnelProvider for StaleGenProvider {
+            async fn connect(&mut self, _local_port: u16) -> Result<String, AppError> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err(AppError::Tunnel("stale generation late failure".into()))
+            }
+            async fn disconnect(&mut self) -> Result<(), AppError> {
+                self.disconnected.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct HealthyGenProvider {
+            url: String,
+        }
+        #[async_trait]
+        impl TunnelProvider for HealthyGenProvider {
+            async fn connect(&mut self, _local_port: u16) -> Result<String, AppError> {
+                Ok(self.url.clone())
+            }
+            async fn disconnect(&mut self) -> Result<(), AppError> {
+                Ok(())
+            }
+        }
+
+        let mgr = TunnelManager::new();
+        let mgr1 = mgr.clone();
+        let t1 = tokio::spawn(async move {
+            mgr1.start_with_provider(
+                TunnelKind::Cloudflare,
+                addr.port(),
+                ProxyMode::Direct,
+                Box::new(StaleGenProvider {
+                    disconnected: gen1_flag,
+                }),
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Preempt generation 1 with generation 2; stale generation events must be ignored.
+        let _ = mgr.stop(None).await;
+        let st2 = mgr
+            .start_with_provider(
+                TunnelKind::Ngrok,
+                addr.port(),
+                ProxyMode::Direct,
+                Box::new(HealthyGenProvider {
+                    url: health_url.clone(),
+                }),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(st2, TunnelState::Online { .. }),
+            "new generation must reach Online, got {:?}",
+            st2
+        );
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), t1)
+            .await
+            .expect("stale generation task must exit promptly");
+
+        // Late write attempt from stale generation id 1 must be rejected cleanly.
+        assert!(!mgr.set_state_if_gen(
+            1,
+            TunnelState::Error {
+                message: "stale".into(),
+                suggestion: "stale".into(),
+            },
+            &None,
+        ));
+        mgr.set_active_kind_if_gen(1, None);
+
+        assert!(matches!(mgr.state(), TunnelState::Online { .. }));
+        assert_eq!(mgr.active_kind(), Some(TunnelKind::Ngrok));
+        assert!(
+            gen1_disconnected.load(Ordering::SeqCst),
+            "stale generation must clean up its own provider"
+        );
+
+        mgr.stop(None).await;
         health_srv.abort();
     }
 }

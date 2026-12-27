@@ -30,6 +30,45 @@ pub fn is_fake_ip_198_18(ip: IpAddr) -> bool {
     }
 }
 
+pub const NET_DIAG_DNS_TARGETS: &[(&str, &str)] = &[
+    ("connect.ngrok-agent.com", "ngrok 控制面"),
+    ("region1.v2.argotunnel.com", "Cloudflare 边缘控制面"),
+    ("cftunnel.com", "Cloudflare 边缘控制面"),
+    ("api.trycloudflare.com", "Cloudflare 临时域名申请"),
+];
+
+pub fn format_dns_sample_value(ips: &[IpAddr], role: &str) -> (String, bool) {
+    let fake_ip_hit = ips.iter().any(|ip| is_fake_ip_198_18(*ip));
+    let formatted = ips
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if fake_ip_hit {
+        (format!("{} [Fake-IP · {}]", formatted, role), true)
+    } else {
+        (formatted, false)
+    }
+}
+
+pub fn suggested_clash_rules_text() -> String {
+    [
+        "# 将以下规则加入 Clash / Mihomo rules 顶部以绕过 TUN Fake-IP 断流：",
+        "  - DOMAIN-SUFFIX,ngrok-agent.com,DIRECT",
+        "  - DOMAIN-SUFFIX,ngrok.io,DIRECT",
+        "  - DOMAIN-SUFFIX,ngrok-free.app,DIRECT",
+        "  - DOMAIN-SUFFIX,ngrok-free.dev,DIRECT",
+        "  - DOMAIN-SUFFIX,argotunnel.com,DIRECT",
+        "  - DOMAIN-SUFFIX,cftunnel.com,DIRECT",
+        "  - DOMAIN-SUFFIX,trycloudflare.com,DIRECT",
+        "  - PROCESS-NAME,Axon.exe,DIRECT",
+        "  - PROCESS-NAME,cloudflared.exe,DIRECT",
+        "  - PROCESS-NAME,Axon,DIRECT",
+        "  - PROCESS-NAME,cloudflared,DIRECT",
+    ]
+    .join("\n")
+}
+
 pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
     let detected = tokio::task::spawn_blocking(crate::infra::http::detect_system_proxy_uncached)
         .await
@@ -40,14 +79,10 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
         _ => detected,
     };
 
-    let targets = [
-        "connect.ngrok-agent.com",
-        "region1.v2.argotunnel.com",
-    ];
     let mut dns_samples = Vec::new();
     let mut fake_ip_hit = false;
 
-    for host in targets {
+    for &(host, role) in NET_DIAG_DNS_TARGETS {
         let lookup = tokio::time::timeout(
             Duration::from_secs(2),
             tokio::net::lookup_host((host, 443)),
@@ -56,16 +91,10 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
         match lookup {
             Ok(Ok(addrs)) => {
                 let ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).take(3).collect();
-                for ip in &ips {
-                    if is_fake_ip_198_18(*ip) {
-                        fake_ip_hit = true;
-                    }
+                let (formatted, is_fake) = format_dns_sample_value(&ips, role);
+                if is_fake {
+                    fake_ip_hit = true;
                 }
-                let formatted = ips
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 dns_samples.push((host.to_string(), formatted));
             }
             _ => {
@@ -81,20 +110,7 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
         None
     };
 
-    let suggested_clash_rules = [
-        "# 将以下规则加入 Clash / Mihomo rules 顶部以绕过 TUN Fake-IP 断流：",
-        "  - DOMAIN-SUFFIX,ngrok-agent.com,DIRECT",
-        "  - DOMAIN-SUFFIX,ngrok.io,DIRECT",
-        "  - DOMAIN-SUFFIX,ngrok-free.app,DIRECT",
-        "  - DOMAIN-SUFFIX,ngrok-free.dev,DIRECT",
-        "  - DOMAIN-SUFFIX,argotunnel.com,DIRECT",
-        "  - DOMAIN-SUFFIX,trycloudflare.com,DIRECT",
-        "  - PROCESS-NAME,Axon.exe,DIRECT",
-        "  - PROCESS-NAME,cloudflared.exe,DIRECT",
-        "  - PROCESS-NAME,Axon,DIRECT",
-        "  - PROCESS-NAME,cloudflared,DIRECT",
-    ]
-    .join("\n");
+    let suggested_clash_rules = suggested_clash_rules_text();
 
     NetDiagReport {
         system_proxy: system_proxy.as_deref().map(proxy_display_address),
@@ -216,5 +232,44 @@ mod tests {
         assert_eq!(derive_mixed_socks5_fallback("socks5://127.0.0.1:7897"), None);
         assert_eq!(derive_mixed_socks5_fallback("http://user:pass@127.0.0.1:7897"), None);
         assert_eq!(derive_mixed_socks5_fallback("http://proxy.corp.local:8080"), None);
+    }
+
+    #[test]
+    fn net_diag_targets_and_rules_cover_cftunnel_and_trycloudflare_fake_ip() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        assert!(NET_DIAG_DNS_TARGETS
+            .iter()
+            .any(|(h, r)| *h == "cftunnel.com" && r.contains("边缘控制面")));
+        assert!(NET_DIAG_DNS_TARGETS
+            .iter()
+            .any(|(h, r)| *h == "api.trycloudflare.com" && r.contains("临时域名申请")));
+
+        let rules = suggested_clash_rules_text();
+        assert!(rules.contains("DOMAIN-SUFFIX,cftunnel.com,DIRECT"));
+        assert!(rules.contains("DOMAIN-SUFFIX,trycloudflare.com,DIRECT"));
+        assert!(rules.contains("DOMAIN-SUFFIX,argotunnel.com,DIRECT"));
+
+        assert!(is_fake_ip_198_18(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_fake_ip_198_18(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
+        assert!(!is_fake_ip_198_18(IpAddr::V4(Ipv4Addr::new(198, 17, 255, 255))));
+        assert!(!is_fake_ip_198_18(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
+        assert!(!is_fake_ip_198_18(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        let (fake_label, fake_hit) = format_dns_sample_value(
+            &[IpAddr::V4(Ipv4Addr::new(198, 18, 1, 22))],
+            "Cloudflare 临时域名申请",
+        );
+        assert!(fake_hit);
+        assert!(fake_label.contains("198.18.1.22"));
+        assert!(fake_label.contains("Fake-IP"));
+        assert!(fake_label.contains("临时域名申请"));
+
+        let (normal_label, normal_hit) = format_dns_sample_value(
+            &[IpAddr::V4(Ipv4Addr::new(104, 16, 132, 229))],
+            "Cloudflare 边缘控制面",
+        );
+        assert!(!normal_hit);
+        assert_eq!(normal_label, "104.16.132.229");
     }
 }

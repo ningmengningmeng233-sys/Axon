@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -140,12 +141,167 @@ const USAGE_MONITOR_CACHE_MAX_AGE_MS: u64 = 24 * 3600 * 1000;
 const ANTIGRAVITY_PROBE_META_BODY: &str =
     r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}"#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRpcTransport {
+    Https,
+    Http1,
+    H2c,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DaemonHubEntry {
     https_port: Option<u16>,
     http_port: Option<u16>,
     csrf_token: String,
+    version: Option<String>,
     mtime_secs: u64,
+}
+
+static HUB_TRANSPORT_CACHE: OnceLock<Mutex<HashMap<u16, LocalRpcTransport>>> = OnceLock::new();
+
+fn hub_transport_cache() -> &'static Mutex<HashMap<u16, LocalRpcTransport>> {
+    HUB_TRANSPORT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_hub_transport(port: u16) -> Option<LocalRpcTransport> {
+    hub_transport_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&port)
+        .copied()
+}
+
+fn remember_hub_transport(port: u16, transport: LocalRpcTransport) {
+    let mut cache = hub_transport_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(port, transport);
+}
+
+fn version_supports_h2c(version: Option<&str>) -> Option<bool> {
+    let raw = version?.trim().trim_start_matches(['v', 'V']);
+    if raw.is_empty() {
+        return None;
+    }
+    let core = raw.split(['-', '+', ' ']).next().unwrap_or(raw);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let parsed = semver::Version::new(major, minor, patch);
+    let threshold = semver::Version::new(2, 41, 1);
+    Some(parsed >= threshold)
+}
+
+fn build_loopback_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+fn build_loopback_h2c_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
+}
+
+fn build_loopback_rpc_url(host: &str, scheme: &str, port: u16, method: &str) -> Option<String> {
+    if port == 0 || !matches!(scheme, "http" | "https") || !is_loopback_host(host) {
+        return None;
+    }
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]", host.trim())
+    } else {
+        host.trim().to_string()
+    };
+    Some(format!(
+        "{}://{}:{}/exa.language_server_pb.LanguageServerService/{}",
+        scheme, formatted_host, port, method
+    ))
+}
+
+/// Selects a single transport+port from known version, port shape, or cached probe evidence.
+/// Returns `None` when version is unknown and an open `http_port` requires a payload-free probe.
+fn select_hub_transport_from_evidence(
+    hub: &DaemonHubEntry,
+    cached_http: Option<LocalRpcTransport>,
+    https_open: bool,
+    http_open: bool,
+) -> Option<(LocalRpcTransport, u16)> {
+    let https_port = hub.https_port.filter(|_| https_open);
+    let http_port = hub.http_port.filter(|_| http_open);
+
+    match version_supports_h2c(hub.version.as_deref()) {
+        Some(true) => {
+            if let Some(p) = http_port {
+                return Some((LocalRpcTransport::H2c, p));
+            }
+            if let Some(hp) = https_port {
+                return Some((LocalRpcTransport::Https, hp));
+            }
+            return None;
+        }
+        Some(false) => {
+            if let Some(hp) = https_port {
+                return Some((LocalRpcTransport::Https, hp));
+            }
+            if let Some(p) = http_port {
+                return Some((LocalRpcTransport::Http1, p));
+            }
+            return None;
+        }
+        None => {}
+    }
+
+    if let Some(p) = http_port {
+        if let Some(cached) = cached_http {
+            return Some((cached, p));
+        }
+        if https_port.is_none() {
+            // Open HTTP-only port with unknown version -> caller runs payload-free h2c probe first.
+            return None;
+        }
+    }
+
+    if let Some(hp) = https_port {
+        return Some((LocalRpcTransport::Https, hp));
+    }
+    None
+}
+
+/// Lightweight payload-free protocol probe (`HEAD /`) on loopback to detect h2c support
+/// without ever sending or replaying a business POST across protocols.
+async fn probe_loopback_http_transport(
+    h2c_cli: &reqwest::Client,
+    port: u16,
+) -> LocalRpcTransport {
+    if let Some(cached) = cached_hub_transport(port) {
+        return cached;
+    }
+    let url = format!("http://127.0.0.1:{}/", port);
+    let detected = match h2c_cli.head(&url).send().await {
+        Ok(resp) if resp.version() == reqwest::Version::HTTP_2 => LocalRpcTransport::H2c,
+        Ok(_) => LocalRpcTransport::Http1,
+        Err(_) => LocalRpcTransport::Http1,
+    };
+    remember_hub_transport(port, detected);
+    detected
 }
 
 fn discover_usage_monitor_data_dirs_with_roots(
@@ -454,6 +610,7 @@ async fn probe_antigravity_via_usage_monitor_http(data_dirs: &[PathBuf]) -> Opti
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_millis(3500))
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
     let cached_pools =
@@ -550,16 +707,113 @@ fn discover_antigravity_daemon_hubs_in_dirs(daemon_dirs: &[PathBuf]) -> Vec<Daem
             if https_port.is_none() && http_port.is_none() {
                 continue;
             }
+            let version = v
+                .get("version")
+                .or_else(|| v.get("ideVersion"))
+                .or_else(|| v.get("appVersion"))
+                .or_else(|| v.get("serverVersion"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             out.push(DaemonHubEntry {
                 https_port,
                 http_port,
                 csrf_token: csrf,
+                version,
                 mtime_secs,
             });
         }
     }
     out.sort_by(|a, b| b.mtime_secs.cmp(&a.mtime_secs));
     out
+}
+
+async fn probe_antigravity_via_daemon_hubs_entries(
+    hubs: Vec<DaemonHubEntry>,
+) -> Option<LimitProviderStatus> {
+    if hubs.is_empty() {
+        return None;
+    }
+
+    let local_cli = build_loopback_http_client(Duration::from_millis(1200)).ok()?;
+    let h2c_cli = build_loopback_h2c_client(Duration::from_millis(1200)).ok()?;
+
+    let mut probed = 0usize;
+    for hub in hubs {
+        if probed >= 4 {
+            break;
+        }
+        let https_open = hub
+            .https_port
+            .is_some_and(crate::hub::services::is_local_port_open);
+        let http_open = hub
+            .http_port
+            .is_some_and(crate::hub::services::is_local_port_open);
+        if !https_open && !http_open {
+            continue;
+        }
+        probed += 1;
+
+        let cached_http = hub.http_port.and_then(cached_hub_transport);
+        let chosen = match select_hub_transport_from_evidence(&hub, cached_http, https_open, http_open) {
+            Some(pair) => pair,
+            None => {
+                let Some(http_port) = hub.http_port.filter(|_| http_open) else {
+                    continue;
+                };
+                let transport = probe_loopback_http_transport(&h2c_cli, http_port).await;
+                (transport, http_port)
+            }
+        };
+
+        let (transport, port) = chosen;
+        let (client, scheme) = match transport {
+            LocalRpcTransport::Https => (&local_cli, "https"),
+            LocalRpcTransport::Http1 => (&local_cli, "http"),
+            LocalRpcTransport::H2c => (&h2c_cli, "http"),
+        };
+
+        // Strictly send the business POST at most once per hub — never replay across protocols.
+        if let Some(body) = call_antigravity_rpc(
+            client,
+            scheme,
+            port,
+            &hub.csrf_token,
+            "RetrieveUserQuotaSummary",
+            r#"{"forceRefresh":false}"#,
+        )
+        .await
+        {
+            let windows = parse_antigravity_quota_windows(&body);
+            if !windows.is_empty() {
+                let plan = call_antigravity_rpc(
+                    client,
+                    scheme,
+                    port,
+                    &hub.csrf_token,
+                    "GetUserStatus",
+                    ANTIGRAVITY_PROBE_META_BODY,
+                )
+                .await
+                .and_then(|st| extract_antigravity_plan(&st))
+                .or_else(|| Some("Local RPC".into()));
+                return Some(finish_status(
+                    "antigravity",
+                    "Antigravity",
+                    "local_auto".into(),
+                    "subscription",
+                    plan,
+                    windows,
+                    "",
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    None
 }
 
 async fn probe_antigravity_via_daemon_hubs(
@@ -577,79 +831,7 @@ async fn probe_antigravity_via_daemon_hubs(
         }
     }
     let hubs = discover_antigravity_daemon_hubs_in_dirs(&daemon_dirs);
-    if hubs.is_empty() {
-        return None;
-    }
-
-    let local_cli = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .connect_timeout(Duration::from_millis(500))
-        .timeout(Duration::from_millis(1200))
-        .no_proxy()
-        .build()
-        .ok()?;
-
-    let mut probed = 0usize;
-    for hub in hubs {
-        if probed >= 4 {
-            break;
-        }
-        let mut candidates: Vec<(&'static str, u16)> = Vec::new();
-        if let Some(hp) = hub.https_port {
-            if crate::hub::services::is_local_port_open(hp) {
-                candidates.push(("https", hp));
-            }
-        }
-        if let Some(p) = hub.http_port {
-            if crate::hub::services::is_local_port_open(p) {
-                candidates.push(("http", p));
-            }
-        }
-        if candidates.is_empty() {
-            continue;
-        }
-        probed += 1;
-        for (scheme, port) in &candidates {
-            if let Some(body) = call_antigravity_rpc(
-                &local_cli,
-                scheme,
-                *port,
-                &hub.csrf_token,
-                "RetrieveUserQuotaSummary",
-                r#"{"forceRefresh":false}"#,
-            )
-            .await
-            {
-                let windows = parse_antigravity_quota_windows(&body);
-                if !windows.is_empty() {
-                    let plan = call_antigravity_rpc(
-                        &local_cli,
-                        scheme,
-                        *port,
-                        &hub.csrf_token,
-                        "GetUserStatus",
-                        ANTIGRAVITY_PROBE_META_BODY,
-                    )
-                    .await
-                    .and_then(|st| extract_antigravity_plan(&st))
-                    .or_else(|| Some("Local RPC".into()));
-                    return Some(finish_status(
-                        "antigravity",
-                        "Antigravity",
-                        "local_auto".into(),
-                        "subscription",
-                        plan,
-                        windows,
-                        "",
-                        None,
-                        None,
-                        None,
-                    ));
-                }
-            }
-        }
-    }
-    None
+    probe_antigravity_via_daemon_hubs_entries(hubs).await
 }
 
 pub(super) async fn probe_antigravity() -> LimitProviderStatus {
@@ -724,13 +906,9 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
         }
         procs.sort_by_key(|(p, _)| (p.rank, p.pid));
 
-        let local_cli = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .connect_timeout(Duration::from_millis(600))
-            .timeout(Duration::from_millis(1200))
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let Ok(local_cli) = build_loopback_http_client(Duration::from_millis(1200)) else {
+            return antigravity_timeout_status(true);
+        };
 
         const PROBE_META_BODY: &str = r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}"#;
 
@@ -862,10 +1040,19 @@ async fn call_antigravity_rpc(
     method: &str,
     body_json: &str,
 ) -> Option<Value> {
-    let url = format!(
-        "{}://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/{}",
-        scheme, port, method
-    );
+    call_antigravity_rpc_on_host(client, "127.0.0.1", scheme, port, csrf, method, body_json).await
+}
+
+async fn call_antigravity_rpc_on_host(
+    client: &reqwest::Client,
+    host: &str,
+    scheme: &str,
+    port: u16,
+    csrf: &str,
+    method: &str,
+    body_json: &str,
+) -> Option<Value> {
+    let url = build_loopback_rpc_url(host, scheme, port, method)?;
     let mut req = client
         .post(&url)
         .header("content-type", "application/json")
@@ -1137,5 +1324,166 @@ mod tests {
         assert_eq!(hubs[0].https_port, Some(19009));
         assert_eq!(hubs[0].http_port, Some(19010));
         assert_eq!(hubs[0].csrf_token, "tok_abc");
+    }
+
+    #[test]
+    fn h2c_client_builder_and_protocol_selection_by_version_and_port() {
+        // Both loopback HTTP/1.1+HTTPS and h2c clients must build cleanly with reqwest/http2 enabled.
+        assert!(build_loopback_http_client(Duration::from_millis(800)).is_ok());
+        assert!(build_loopback_h2c_client(Duration::from_millis(800)).is_ok());
+
+        assert_eq!(version_supports_h2c(Some("2.41.1")), Some(true));
+        assert_eq!(version_supports_h2c(Some("v2.42.0-beta.1")), Some(true));
+        assert_eq!(version_supports_h2c(Some("2.41.0")), Some(false));
+        assert_eq!(version_supports_h2c(Some("1.9.3")), Some(false));
+        assert_eq!(version_supports_h2c(None), None);
+
+        let modern_hub = DaemonHubEntry {
+            https_port: Some(19009),
+            http_port: Some(19010),
+            csrf_token: "tok".into(),
+            version: Some("2.41.1".into()),
+            mtime_secs: 10,
+        };
+        assert_eq!(
+            select_hub_transport_from_evidence(&modern_hub, None, true, true),
+            Some((LocalRpcTransport::H2c, 19010))
+        );
+
+        let legacy_hub = DaemonHubEntry {
+            https_port: Some(19009),
+            http_port: Some(19010),
+            csrf_token: "tok".into(),
+            version: Some("2.40.0".into()),
+            mtime_secs: 10,
+        };
+        assert_eq!(
+            select_hub_transport_from_evidence(&legacy_hub, None, true, true),
+            Some((LocalRpcTransport::Https, 19009))
+        );
+        assert_eq!(
+            select_hub_transport_from_evidence(&legacy_hub, None, false, true),
+            Some((LocalRpcTransport::Http1, 19010))
+        );
+
+        let unknown_http_only = DaemonHubEntry {
+            https_port: None,
+            http_port: Some(19010),
+            csrf_token: "tok".into(),
+            version: None,
+            mtime_secs: 10,
+        };
+        assert_eq!(
+            select_hub_transport_from_evidence(&unknown_http_only, None, false, true),
+            None
+        );
+        assert_eq!(
+            select_hub_transport_from_evidence(
+                &unknown_http_only,
+                Some(LocalRpcTransport::H2c),
+                false,
+                true
+            ),
+            Some((LocalRpcTransport::H2c, 19010))
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_rpc_rejects_non_loopback_hosts_without_sending() {
+        assert!(build_loopback_rpc_url("127.0.0.1", "http", 19010, "GetUserStatus").is_some());
+        assert!(build_loopback_rpc_url("localhost", "https", 19009, "GetUserStatus").is_some());
+        assert!(build_loopback_rpc_url("::1", "http", 19010, "GetUserStatus").is_some());
+        assert!(build_loopback_rpc_url("192.168.1.10", "http", 19010, "GetUserStatus").is_none());
+        assert!(build_loopback_rpc_url("example.com", "https", 443, "GetUserStatus").is_none());
+        assert!(build_loopback_rpc_url("169.254.169.254", "http", 80, "GetUserStatus").is_none());
+        assert!(build_loopback_rpc_url("127.0.0.1", "ftp", 19010, "GetUserStatus").is_none());
+        assert!(build_loopback_rpc_url("127.0.0.1", "http", 0, "GetUserStatus").is_none());
+
+        let cli = build_loopback_http_client(Duration::from_millis(500)).unwrap();
+        let res = call_antigravity_rpc_on_host(
+            &cli,
+            "192.168.1.10",
+            "http",
+            19010,
+            "tok",
+            "RetrieveUserQuotaSummary",
+            "{}",
+        )
+        .await;
+        assert!(res.is_none());
+    }
+
+    #[tokio::test]
+    async fn daemon_hub_unknown_version_probes_without_payload_and_sends_post_at_most_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h2c_probes = Arc::new(AtomicUsize::new(0));
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let h2c_probes_srv = Arc::clone(&h2c_probes);
+        let post_hits_srv = Arc::clone(&post_hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let h2c_c = Arc::clone(&h2c_probes_srv);
+                let post_c = Arc::clone(&post_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let head = &buf[..n];
+                    if head.starts_with(b"PRI * HTTP/2.0") {
+                        h2c_c.fetch_add(1, Ordering::SeqCst);
+                        // Reject h2c cleanly so payload-free probe selects HTTP/1.1.
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if head.starts_with(b"POST ") {
+                        post_c.fetch_add(1, Ordering::SeqCst);
+                        // Return 500 to prove a failed business POST is never replayed across protocols.
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let hub = DaemonHubEntry {
+            https_port: None,
+            http_port: Some(port),
+            csrf_token: "tok_single_post".into(),
+            version: None,
+            mtime_secs: 1,
+        };
+        let status = probe_antigravity_via_daemon_hubs_entries(vec![hub]).await;
+        assert!(status.is_none());
+        assert!(
+            h2c_probes.load(Ordering::SeqCst) >= 1,
+            "unknown-version HTTP hub must run payload-free h2c probe first"
+        );
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            1,
+            "business POST must be sent strictly at most once even when it fails"
+        );
+        assert_eq!(cached_hub_transport(port), Some(LocalRpcTransport::Http1));
+
+        srv.abort();
     }
 }
