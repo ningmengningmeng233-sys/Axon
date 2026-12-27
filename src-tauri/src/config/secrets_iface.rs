@@ -283,7 +283,16 @@ pub fn default_secrets_store(paths: &AppDataPaths) -> Arc<dyn SecretsStore> {
     }
     #[cfg(not(windows))]
     {
-        let _ = paths;
+        if cfg!(test)
+            || (cfg!(debug_assertions)
+                && std::env::var_os("AXON_TEST_FILE_KEYRING").is_some())
+        {
+            return Arc::new(KeyringStoreWithBackend {
+                backend: TestFileKeyringBackend {
+                    path: paths.secrets_file.clone(),
+                },
+            });
+        }
         Arc::new(KeyringSecretsStore::new(
             "com.axon.desktop",
             "secrets_bundle",
@@ -461,6 +470,30 @@ impl KeyringSecretsStore {
         Self {
             backend: OsKeyringBackend { service, user },
         }
+    }
+}
+
+#[cfg(not(windows))]
+struct TestFileKeyringBackend {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(windows))]
+impl KeyringBackend for TestFileKeyringBackend {
+    fn get_secret(&self) -> Result<String, SecretsLoadError> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(raw) => Ok(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(SecretsLoadError::NotFound),
+            Err(e) => Err(SecretsLoadError::Io(e.to_string())),
+        }
+    }
+
+    fn set_secret(&self, raw: &str) -> Result<(), AppError> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
+        }
+        axon_core::atomic_write_bytes(&self.path, raw.as_bytes())
+            .map_err(|e| AppError::Io(e.to_string()))
     }
 }
 

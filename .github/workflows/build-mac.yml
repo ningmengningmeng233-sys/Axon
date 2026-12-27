@@ -119,6 +119,7 @@ jobs:
         working-directory: src-tauri
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          AXON_TEST_FILE_KEYRING: "1"
           TAURI_CONFIG: '{"build":{"frontendDist":"../dist-public"}}'
         run: |
           cargo test --lib -- --test-threads=4
