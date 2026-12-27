@@ -436,6 +436,7 @@ pub(crate) fn invoke_handler(
             "copy_portable_to_desktop_cmd" => async_arm!(invoke, "copy_portable_to_desktop_cmd", AllowWin::MainOnly, commands::copy_portable_to_desktop_cmd, s),
             "export_redacted_diagnostics_cmd" => async_arm!(invoke, "export_redacted_diagnostics_cmd", AllowWin::MainOnly, commands::export_redacted_diagnostics_cmd, s, (jostr "netDiagNote")),
             "get_remote_config_state" => sync_arm!(invoke, "get_remote_config_state", AllowWin::MainOnly, val, commands::get_remote_config_state, s),
+            "get_update_status" => sync_arm!(invoke, "get_update_status", AllowWin::MainOnly, val, commands::get_update_status, s),
             "get_background_image" => sync_arm!(invoke, "get_background_image", AllowWin::MainOrDash, res, commands::get_background_image, s),
             "set_background_image" => sync_arm!(invoke, "set_background_image", AllowWin::MainOnly, res, commands::set_background_image, a, s, (jostr "dataUrl")),
             "revoke_command_prefix" => sync_arm!(invoke, "revoke_command_prefix", AllowWin::MainOnly, res, commands::revoke_command_prefix, a, s, (jstr "workspaceId"), (jstr "prefix")),
@@ -490,6 +491,8 @@ pub(crate) fn invoke_handler(
             "hub_probe_url" => async_arm!(invoke, "hub_probe_url", AllowWin::MainOnly, commands::hub_probe_url, s, (jstr "url")),
             "hub_one_click_connect" => async_arm!(invoke, "hub_one_click_connect", AllowWin::MainOrBallMenu, commands::hub_one_click_connect, s, (jstr "serviceId"), (j "preferPublic")),
             "check_app_update_cmd" => async_arm!(invoke, "check_app_update_cmd", AllowWin::MainOnly, commands::check_app_update_cmd, a, s),
+            "check_app_update" => async_arm!(invoke, "check_app_update", AllowWin::MainOnly, commands::check_app_update, a, s, (j "manual")),
+            "apply_app_update" => async_arm!(invoke, "apply_app_update", AllowWin::MainOnly, commands::apply_app_update, a, s),
             "refresh_remote_config" => async_arm!(invoke, "refresh_remote_config", AllowWin::MainOnly, commands::refresh_remote_config, a, s),
             "get_away_readiness_env" => async_arm!(invoke, "get_away_readiness_env", AllowWin::MainOnly, commands::get_away_readiness_env, s),
             "get_pinky_status" => async_arm!(invoke, "get_pinky_status", AllowWin::MainOnly, commands::get_pinky_status, s),
@@ -556,9 +559,9 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_table_attaches_explicit_window_policy_to_all_146_commands() {
+    fn dispatch_table_attaches_explicit_window_policy_to_all_149_commands() {
         let policies = declared_dispatch_policies();
-        assert_eq!(policies.len(), 146, "expected exactly 146 IPC commands with ACL policies");
+        assert_eq!(policies.len(), 149, "expected exactly 149 IPC commands with ACL policies");
     }
 
     #[test]
@@ -588,6 +591,9 @@ mod tests {
             "save_custom_api_plan",
             "delete_custom_api_plan",
             "test_custom_api_plan",
+            "check_app_update",
+            "apply_app_update",
+            "get_update_status",
         ];
 
         for cmd in restricted_cmds {
@@ -629,6 +635,9 @@ mod tests {
             "save_custom_api_plan",
             "delete_custom_api_plan",
             "test_custom_api_plan",
+            "check_app_update",
+            "apply_app_update",
+            "get_update_status",
         ] {
             let policy = policies[cmd];
             assert!(
@@ -724,6 +733,9 @@ mod tests {
                     "save_custom_api_plan",
                     "delete_custom_api_plan",
                     "test_custom_api_plan",
+                    "check_app_update",
+                    "apply_app_update",
+                    "get_update_status",
                 ],
             ),
             // 2. dashboard (src/dashboard/)

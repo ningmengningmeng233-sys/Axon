@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://github.com/ningmengningmeng233-sys/Axon/releases">
-  <img src="./docs/assets/hero.png" alt="智枢（Axon）— 面向 AI 新手的跨平台桌面安全连接与本机额度管家" width="100%" />
+  <img src="./docs/assets/hero.png" alt="智枢（Axon）— 中文用户的 AI 额度总管 + 本地安全连接器" width="100%" />
 </a>
 
 <br />
@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Idle%20CPU-&lt;%200.5%25-14b8a6?style=for-the-badge" alt="Idle CPU < 0.5%" />
 </p>
 
-<h3>智枢（Axon）— 面向 AI 新手的跨平台桌面安全连接与本机额度管家</h3>
+<h3>智枢（Axon）— 中文用户的 AI 额度总管 + 本地安全连接器</h3>
 
 <p>
   <a href="#下载与-3-步上手"><strong>下载与上手</strong></a>
@@ -36,7 +36,7 @@
 
 想让 **Muse、Gemini 网页版或云端 AI** 安全操作你本地的一个文件夹，又担心 AI 乱删文件、乱跑命令？出门想通过微信让家里的电脑干活，却怕电源休眠或临时线路断线卡住？想一眼看清电脑上 **DSH 各渠道与 Z Code 还剩多少额度、今天花了多少钱**，又不想折腾黑框命令行？
 
-**智枢（Axon）v2.3.0** 是一款专为普通用户和 AI 新手打造的 **Windows + macOS 跨平台桌面安全连接与本机额度管家**。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 6 MiB 以内的轻量桌面应用里。
+**智枢（Axon）v2.3.0** 是 **中文用户的 AI 额度总管 + 本地安全连接器**，支持 Windows 与 macOS 双平台。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 6 MiB 以内的轻量桌面应用里。
 
 ---
 

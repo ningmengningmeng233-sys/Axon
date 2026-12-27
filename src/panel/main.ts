@@ -47,6 +47,8 @@ import { initHomeCards } from './home_cards.ts';
 import { initBridgeCtrl } from './bridge_ctrl.ts';
 import { initSubviewRouter } from './subview_router.ts';
 import { initSettingsCtrl } from './settings_ctrl.ts';
+import { initUpdaterUi } from './updater_ctrl.ts';
+import { initOnboarding, syncOnboardingFromSnapshot } from './onboarding.ts';
 
 function initPanelUi(): void {
   const shell = byId('app-shell');
@@ -72,6 +74,7 @@ function initPanelUi(): void {
     setHid('temp-dir-banner', !snap.running_in_temp);
     homeCtrl.applyMods((cfg.monitor ?? DEFAULT_MONITOR_CONFIG).home_modules ?? DEFAULT_HOME_MODULE_PREFS);
     homeCtrl.renderModPrefs();
+    syncOnboardingFromSnapshot(snap);
     appearanceCtrl.syncWinBehav(cfg.window_behavior ?? 'normal');
     bridgeCtrl.renderWs(snap);
     appearanceCtrl.syncSkinUi(cfg.skin || 'prism');
@@ -134,6 +137,8 @@ function initPanelUi(): void {
   initBridgeCtrl(ctx);
   initSubviewRouter(ctx);
   initSettingsCtrl(ctx);
+  initUpdaterUi();
+  initOnboarding();
 
   const switchPanelView = (v: ActivePanelView) => routerCtrl.goView(v);
   onClick('cloud-conn-banner', () => switchPanelView('sessions'));

@@ -58,13 +58,22 @@ pub(super) fn run_setup(
     let state = match AppRuntimeState::init_for_app(paths) {
         Ok(s) => Arc::new(s),
         Err(e) => {
-            crate::platform::show_fatal_error(
-                "智枢初始化失败",
-                &format!("初始化运行环境失败：{}\n请检查数据目录读写权限。", e),
+            let rolled_back = crate::updater::swap::emergency_rollback_current_exe_if_pending(
+                &format!("初始化运行环境失败: {}", e),
             );
+            let msg = if rolled_back {
+                format!(
+                    "检测到新版初始化异常（{}），已自动回滚恢复上一稳定版本，请重新打开软件。",
+                    e
+                )
+            } else {
+                format!("初始化运行环境失败：{}\n请检查数据目录读写权限。", e)
+            };
+            crate::platform::show_fatal_error("智枢初始化失败", &msg);
             return Err(Box::new(e));
         }
     };
+    state.updater.run_startup_self_check(Some(&state.log_vault));
     app.manage(Arc::clone(&state));
     crate::graceful_exit::spawn_graceful_exit_listener(app.handle().clone());
 

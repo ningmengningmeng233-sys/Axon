@@ -60,6 +60,7 @@ struct AssembleStateParams {
     monitor: Arc<MonitorEngine>,
     task_watchdog: Arc<crate::monitor::task_watchdog::TaskWatchdog>,
     remote_config: Arc<crate::remote_config::RemoteConfigManager>,
+    updater: Arc<crate::updater::UpdateManager>,
     driver: Arc<dyn PlatformDriver>,
     pinky_proxy: Arc<PinkyProxyRuntime>,
     ext: StateExt,
@@ -131,6 +132,7 @@ fn assemble_state(p: AssembleStateParams) -> Result<AppRuntimeState, AppError> {
         monitor: p.monitor,
         task_watchdog: p.task_watchdog,
         remote_config: p.remote_config,
+        updater: p.updater,
         last_mcp_connected: RwLock::new(None),
         driver: p.driver,
         windows: Arc::new(WindowRegistry::new()),
@@ -217,6 +219,7 @@ impl AppRuntimeState {
                 false, false,
             )),
             remote_config: Arc::new(crate::remote_config::RemoteConfigManager::new_in_memory()),
+            updater: Arc::new(crate::updater::UpdateManager::new_in_memory()),
             driver,
             pinky_proxy: Arc::new(PinkyProxyRuntime::default()),
             ext,
@@ -255,9 +258,11 @@ impl AppRuntimeState {
         let gemini_token_hash = bundle.gemini_token_hash.clone();
         let pinky_agent_token = bundle.pinky_agent_token.clone();
 
-        let exe_dir = std::env::current_exe()
-            .ok()
+        let exe_path = std::env::current_exe().ok();
+        let exe_dir = exe_path
+            .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
+        let updater = Arc::new(crate::updater::UpdateManager::new_for_app(exe_path));
         let ext = StateExt::for_app(&cfg, &bundle, exe_dir.as_deref(), &paths);
         let secrets = Arc::new(Mutex::new(bundle));
         let limit_credentials = Arc::new(Mutex::new(loaded_limit_creds));
@@ -367,6 +372,7 @@ impl AppRuntimeState {
             monitor,
             task_watchdog,
             remote_config,
+            updater,
             driver,
             pinky_proxy,
             ext,

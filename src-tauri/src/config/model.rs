@@ -29,6 +29,40 @@ pub enum TunnelKind {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePolicy {
+    Auto,
+    #[default]
+    Notify,
+    Off,
+}
+
+pub fn default_ui_locale() -> String {
+    "zh-CN".to_string()
+}
+
+pub fn normalize_onboarding_profile(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "quota" => Some("quota".to_string()),
+        "bridge" => Some("bridge".to_string()),
+        "full" => Some("full".to_string()),
+        _ => None,
+    }
+}
+
+pub fn normalize_ui_locale(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("en")
+        || trimmed.to_ascii_lowercase().starts_with("en-")
+        || trimmed.to_ascii_lowercase().starts_with("en_")
+    {
+        "en".to_string()
+    } else {
+        "zh-CN".to_string()
+    }
+}
+
 fn default_smart_avoid() -> bool {
     true
 }
@@ -201,6 +235,12 @@ pub struct AppConfig {
     pub webquota: WebQuotaConfig,
     #[serde(default)]
     pub env_shield: EnvShieldConfig,
+    #[serde(default)]
+    pub onboarding_profile: Option<String>,
+    #[serde(default)]
+    pub update_policy: UpdatePolicy,
+    #[serde(default = "default_ui_locale")]
+    pub ui_locale: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +414,9 @@ impl Default for AppConfig {
             pinky_bridge_enabled: false,
             webquota: WebQuotaConfig::default(),
             env_shield: EnvShieldConfig::default(),
+            onboarding_profile: None,
+            update_policy: UpdatePolicy::Notify,
+            ui_locale: default_ui_locale(),
         }
     }
 }
@@ -434,5 +477,37 @@ impl AppConfig {
             .retain(|b| b.workspace_id != bookmark.workspace_id && b.path != bookmark.path);
         self.recent_workspaces.insert(0, bookmark);
         self.recent_workspaces.truncate(5);
+    }
+}
+
+#[cfg(test)]
+mod v24_model_tests {
+    use super::*;
+
+    #[test]
+    fn v24_onboarding_updater_locale_fields_preserve_legacy_defaults() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"port":3927}"#).unwrap();
+        assert_eq!(legacy.onboarding_profile, None);
+        assert_eq!(legacy.update_policy, UpdatePolicy::Notify);
+        assert_eq!(legacy.ui_locale, "zh-CN");
+
+        assert_eq!(
+            normalize_onboarding_profile(" QUOTA "),
+            Some("quota".to_string())
+        );
+        assert_eq!(
+            normalize_onboarding_profile("bridge"),
+            Some("bridge".to_string())
+        );
+        assert_eq!(
+            normalize_onboarding_profile("Full"),
+            Some("full".to_string())
+        );
+        assert_eq!(normalize_onboarding_profile("invalid"), None);
+
+        assert_eq!(normalize_ui_locale("en"), "en");
+        assert_eq!(normalize_ui_locale("en-US"), "en");
+        assert_eq!(normalize_ui_locale("zh-CN"), "zh-CN");
+        assert_eq!(normalize_ui_locale("fr"), "zh-CN");
     }
 }

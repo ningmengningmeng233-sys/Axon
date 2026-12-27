@@ -28,6 +28,8 @@ pub const EVENT_BRIDGE_FINGERPRINT_UPDATED: &str = "bridge://fingerprint-updated
 pub const EVENT_MCP_UNAUTHORIZED: &str = "mcp://unauthorized";
 pub const EVENT_MCP_CONNECTED: &str = "mcp://client-connected";
 pub const EVENT_REMOTE_CONFIG_UPDATED: &str = "axon://remote-config-updated";
+pub const EVENT_UPDATE_STATUS: &str = "axon://update-status";
+pub const EVENT_LOCALE_CHANGED: &str = "axon://locale-changed";
 
 pub(crate) fn sync_keep_awake(state: &AppRuntimeState) {
     let keep_pref = state

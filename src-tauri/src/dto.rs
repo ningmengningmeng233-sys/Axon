@@ -1,3 +1,4 @@
+use crate::config::model::{default_ui_locale, UpdatePolicy};
 use crate::config::{
     AppConfig, AppearanceConfig, LegacyImportPreview, ProxyMode, TunnelKind,
 };
@@ -7,6 +8,7 @@ use crate::security::{
     cmd_guard::RiskLevel,
 };
 use crate::tunnel::TunnelState;
+pub use crate::updater::{UpdateStateKind, UpdateStatusDto};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -91,6 +93,12 @@ pub struct AppStateSnapshot {
     pub pinky: Option<crate::hub::pinky::PinkyStatus>,
     #[serde(default)]
     pub owner_notes_count: usize,
+    #[serde(default)]
+    pub onboarding_profile: Option<String>,
+    #[serde(default)]
+    pub update_policy: UpdatePolicy,
+    #[serde(default = "default_ui_locale")]
+    pub ui_locale: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +187,12 @@ pub struct SaveSettingsPayload {
     pub keep_awake_on_tunnel: Option<bool>,
     pub lan_gate_pin: Option<String>,
     pub pinky_bridge_enabled: Option<bool>,
+    #[serde(default)]
+    pub onboarding_profile: Option<String>,
+    #[serde(default)]
+    pub update_policy: Option<UpdatePolicy>,
+    #[serde(default)]
+    pub ui_locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

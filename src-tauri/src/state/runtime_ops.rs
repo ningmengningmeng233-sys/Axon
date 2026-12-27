@@ -144,6 +144,9 @@ impl AppRuntimeState {
             remote_mcp_url: pinky_remote_url,
         });
         let owner_notes_count = self.owner_notes.pending_count();
+        let onboarding_profile = cfg.onboarding_profile.clone();
+        let update_policy = cfg.update_policy;
+        let ui_locale = cfg.ui_locale.clone();
         AppStateSnapshot {
             config: cfg,
             theme,
@@ -192,6 +195,9 @@ impl AppRuntimeState {
             gemini_bridge,
             pinky,
             owner_notes_count,
+            onboarding_profile,
+            update_policy,
+            ui_locale,
         }
     }
 

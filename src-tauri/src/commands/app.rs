@@ -7,11 +7,13 @@ use crate::config::{
 use crate::dto::{
     AppStateSnapshot, AppearanceUpdatedPayload, AwayReadinessEnv, BallPrefsPayload,
     DashboardTabPayload, LegacyImportApplyOutcome, OAuthPairingStartResponse, SaveSettingsPayload,
+    UpdateStatusDto,
 };
 use crate::events::{
     emit_ball_state, emit_tunnel_lifecycle, sync_keep_awake, EVENT_APPEARANCE_UPDATED,
     EVENT_BALL_CUSTOM_SKIN, EVENT_BALL_PREFS_UPDATED, EVENT_BALL_VISIBILITY, EVENT_DASHBOARD_TAB,
-    EVENT_REMOTE_CONFIG_UPDATED, EVENT_WORKSPACE_CHANGED,
+    EVENT_LOCALE_CHANGED, EVENT_REMOTE_CONFIG_UPDATED, EVENT_UPDATE_STATUS,
+    EVENT_WORKSPACE_CHANGED,
 };
 use crate::mcp::tools::McpToolsPolicy;
 use crate::state::{now_unix_secs, AppRuntimeState};
@@ -66,6 +68,9 @@ pub fn save_settings(
         keep_awake_on_tunnel,
         lan_gate_pin,
         pinky_bridge_enabled,
+        onboarding_profile,
+        update_policy,
+        ui_locale,
     } = payload;
 
     let active_ws_snap = state.active_workspace();
@@ -82,6 +87,7 @@ pub fn save_settings(
         task_watchdog_enabled: Option<bool>,
         task_watchdog_sound: Option<bool>,
         ball_size_updated: Option<String>,
+        locale_changed: Option<String>,
         prefs_payload: Option<BallPrefsPayload>,
         ws_policy: WorkspaceSafetyPolicy,
         all_policies: HashMap<String, WorkspaceSafetyPolicy>,
@@ -97,6 +103,7 @@ pub fn save_settings(
         let mut wd_enabled_updated = None;
         let mut wd_sound_updated = None;
         let mut ball_size_updated = None;
+        let mut locale_changed = None;
 
         if let Some(k) = tunnel_kind {
             if cfg.tunnel_kind != k {
@@ -167,6 +174,26 @@ pub fn save_settings(
         if let Some(v) = pinky_bridge_enabled {
             cfg.pinky_bridge_enabled = v;
             pinky_bridge_updated = Some(v);
+        }
+        if let Some(prof) = onboarding_profile {
+            let trimmed = prof.trim();
+            if trimmed.is_empty() {
+                cfg.onboarding_profile = None;
+            } else if let Some(valid) =
+                crate::config::model::normalize_onboarding_profile(trimmed)
+            {
+                cfg.onboarding_profile = Some(valid);
+            }
+        }
+        if let Some(pol) = update_policy {
+            cfg.update_policy = pol;
+        }
+        if let Some(loc) = ui_locale {
+            let norm = crate::config::model::normalize_ui_locale(&loc);
+            if cfg.ui_locale != norm {
+                cfg.ui_locale = norm.clone();
+                locale_changed = Some(norm);
+            }
         }
         if let Some(v) = show_ball {
             cfg.show_ball = v;
@@ -250,6 +277,7 @@ pub fn save_settings(
             task_watchdog_enabled: wd_enabled_updated,
             task_watchdog_sound: wd_sound_updated,
             ball_size_updated,
+            locale_changed,
             prefs_payload,
             ws_policy,
             all_policies,
@@ -285,6 +313,9 @@ pub fn save_settings(
     }
     if let Some(prefs) = effects.prefs_payload {
         let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
+    }
+    if let Some(ref new_locale) = effects.locale_changed {
+        let _ = app.emit(EVENT_LOCALE_CHANGED, new_locale);
     }
     state
         .approval_gate
@@ -697,6 +728,70 @@ pub async fn check_app_update_cmd(
         let _ = app.emit(EVENT_REMOTE_CONFIG_UPDATED, &snap);
     }
     Ok(crate::diagnostics::release_check_from_remote_snapshot(&snap))
+}
+
+pub fn get_update_status(state: State<'_, Arc<AppRuntimeState>>) -> UpdateStatusDto {
+    state.updater.status()
+}
+
+pub async fn check_app_update(
+    app: AppHandle,
+    state: Arc<AppRuntimeState>,
+    manual: Option<bool>,
+) -> Result<UpdateStatusDto, AppError> {
+    let is_manual = manual.unwrap_or(false);
+    let (proxy_mode, policy) = {
+        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+        (cfg.proxy_mode.clone(), cfg.update_policy)
+    };
+    if !is_manual && policy == crate::config::model::UpdatePolicy::Off {
+        return Ok(state.updater.status());
+    }
+    let app_emit = app.clone();
+    state
+        .updater
+        .check_for_update(is_manual, &proxy_mode, Some(&state.log_vault), move |st| {
+            let _ = app_emit.emit(EVENT_UPDATE_STATUS, st);
+        })
+        .await
+}
+
+pub async fn apply_app_update(
+    app: AppHandle,
+    state: Arc<AppRuntimeState>,
+) -> Result<UpdateStatusDto, AppError> {
+    let proxy_mode = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .proxy_mode
+        .clone();
+    let app_emit = app.clone();
+    let status = state
+        .updater
+        .download_verify_and_swap(&proxy_mode, Some(&state.log_vault), move |st| {
+            let _ = app_emit.emit(EVENT_UPDATE_STATUS, st);
+        })
+        .await?;
+
+    if let Err(spawn_err) = state.updater.spawn_relaunch_process() {
+        let rb_status = state
+            .updater
+            .rollback_after_relaunch_failure(&spawn_err, Some(&state.log_vault));
+        let _ = app.emit(EVENT_UPDATE_STATUS, &rb_status);
+        return Err(AppError::Platform(
+            rb_status
+                .error
+                .unwrap_or_else(|| format!("启动新版失败，已自动回滚旧版: {}", spawn_err)),
+        ));
+    }
+
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        request_graceful_exit(&app_exit);
+    });
+    Ok(status)
 }
 
 pub fn get_remote_config_state(

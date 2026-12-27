@@ -38,7 +38,7 @@ const radioOpt = (val: string, title: string, sub?: string) =>
 const actCard = (t: string, stId: string, stTxt: string, btn: string) =>
   `<div class="row-between"><div><div class="small bold">${t}</div><div id="${stId}" class="muted small">${stTxt}</div></div>${btn}</div>`;
 
-const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
+export const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
   {
     id: 'general',
     title: '常规与快捷键',
@@ -47,13 +47,15 @@ const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
     expanded: true,
     items: [
       ['raw', rowItem('general', '呼出 快捷键 shortcut 热键 Ctrl+Shift+Space', '全局呼出快捷键', `<div class="inline-field"><input id="input-toggle-shortcut" type="text" value="Ctrl+Shift+Space" placeholder="如 Ctrl+Shift+Space 或 Ctrl+Shift+L" />${mb('btn-save-shortcut', '应用')}</div>`)],
+      ['sel', 'sel-onboarding-profile', '使用场景', '场景 模式 引导 首页 额度 连接', [['quota', '看额度和花费'], ['bridge', '让 AI 安全操作文件夹'], ['full', '两个都要']]],
+      ['raw', rowItem('general', '更新 升级 自动 版本 检查 update', '软件更新策略', `<div class="inline-field">${selHtml('sel-update-policy', [['notify', '发现新版本提醒（默认）'], ['auto', '自动检查并提示升级'], ['off', '关闭自动检查']])}${mb('btn-check-update', '检查更新')}</div>`)],
       ['sw', 'opt-autostart', '开机自动运行', '开机 自启 启动 autostart'],
       ['sw', 'opt-keep-awake', '连接或跑任务期间防止系统休眠', '防休眠 锁屏 断联 挂机 sleep', true],
       ['sel', 'sel-default-period', '默认统计周期', '默认 周期 统计 今日 本周 本月', [['today', '今日'], ['last7d', '近 7 天'], ['last30d', '近 30 天'], ['all', '全部']]],
       ['sel', 'sel-currency', '计价币种', '货币 人民币 美元 CNY USD', [['CNY', '¥ CNY（人民币）'], ['USD', '$ USD（美元）']]],
       ['sel', 'sel-refresh-interval', '监控刷新间隔', '刷新 间隔 频率 监控', [['30', '30 秒'], ['60', '60 秒（默认）'], ['120', '2 分钟'], ['300', '5 分钟']]],
       ['raw', `<div id="engine-center-host" class="${S_CLS} eng-card" data-search-item="general" data-search-keywords="引擎 版本 升级 tokscale mihomo cloudflared gemini 崩溃 诊断"></div>`],
-      ['raw', detItem('general', '运行 日志 脱敏 debug 诊断包', '运行日志（已脱敏）', `<div class="row-actions wrap" style="margin-top:6px">${mb('btn-refresh-logs', '刷新日志')}${mb('btn-open-log-dir', '打开日志目录')}${cpBt('btn-copy-diag', 'micro-btn', '复制脱敏诊断摘要')}${mb('btn-export-diag-bundle', '导出脱敏诊断包')}${mb('btn-check-update', '检查更新')}</div><pre id="raw-log-box" class="code-box log-box">点击「刷新日志」查看最新记录</pre>`, 'log-details')],
+      ['raw', detItem('general', '运行 日志 脱敏 debug 诊断包', '运行日志（已脱敏）', `<div class="row-actions wrap" style="margin-top:6px">${mb('btn-refresh-logs', '刷新日志')}${mb('btn-open-log-dir', '打开日志目录')}${cpBt('btn-copy-diag', 'micro-btn', '复制脱敏诊断摘要')}${mb('btn-export-diag-bundle', '导出脱敏诊断包')}</div><pre id="raw-log-box" class="code-box log-box">点击「刷新日志」查看最新记录</pre>`, 'log-details')],
     ],
   },
   {
@@ -63,8 +65,6 @@ const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
     summary: '普通窗口',
     items: [
       ['raw', si('window', '窗口 置顶 普通 贴桌面 三态 topmost desktop', lbl('主面板窗口层级') + segHtml('window-behavior-seg', 'seg-3', '主面板窗口层级', 'win-behavior', [['topmost', '⇧ 悬浮置顶'], ['normal', '▫ 普通窗口', true], ['desktop', '⇩ 贴桌面']]))],
-      ['sw', 'opt-edge-dock', '启用屏幕侧边停靠条', '侧边 停靠 边缘 条'],
-      ['sel', 'sel-edge-dock-side', '侧边停靠位置', '侧边 停靠 左 右', [['right', '屏幕右侧（默认）'], ['left', '屏幕左侧']], 'edge-dock-side-row'],
       ['sw', 'opt-show-ball', '桌面显示 WebGL 悬浮球', '悬浮球 桌面 显示'],
       ['sw', 'opt-task-watchdog', '后台 AI 任务完成自动轻提醒', '完成 提醒 盯梢 后台 任务', true],
       ['sw', 'opt-task-watchdog-sound', '完成提醒附带轻提示音', '提醒 提示音 声音 静音', true],
@@ -143,6 +143,18 @@ const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
       ['raw', detItem('bridge', '配对 客户端 6位', '5 分钟临时配对码（免复制长密码）', `<div class="row-actions" style="margin-top:6px">${mb('btn-start-oauth', '开启 5 分钟配对码')}<span id="oauth-pin-badge" class="pin-badge" hidden></span></div><ul id="oauth-client-list" class="mini-list"></ul>`)],
       ['raw', detItem('bridge', '快照 撤回 还原 checkpoint 文件 变更历史', '文件快照：按步骤还原最近修改', `<div class="row-between" style="margin-top:6px"><span class="muted small">点击对应记录可恢复改动前内容</span>${mb('btn-refresh-checkpoints', '刷新')}</div><div id="checkpoint-undo-list" class="checkpoint-undo-list"><div class="muted small">暂无可还原记录</div></div>`, 'checkpoints-details')],
       ['raw', si('bridge', '账单 导出 CSV JSON HTML 报表', `${lbl('导出全机 AI 用量账单')}<div class="export-row">${selHtml('sel-export-period', [['last30d', '近 30 天'], ['today', '今日'], ['last7d', '近 7 天'], ['all', '全部历史']])}${[['csv', 'CSV', 'ctrl-btn'], ['json', 'JSON', 'ctrl-btn'], ['html', 'HTML 账单', 'ctrl-btn ctrl-accent']].map(([f, t, c]) => bt('', `${c} export-btn`, t, ` data-export-format="${f}"`)).join('')}</div>`)],
+    ],
+  },
+  {
+    id: 'labs',
+    title: '实验室 / 高级',
+    summaryId: 'summary-labs',
+    summary: '边缘条 · 探针 · 网关',
+    expanded: false,
+    items: [
+      ['sw', 'opt-edge-dock', '启用屏幕侧边停靠条', '侧边 停靠 边缘 条 edge dock 实验室 高级'],
+      ['sel', 'sel-edge-dock-side', '侧边停靠位置', '侧边 停靠 左 右 edge dock 实验室 高级', [['right', '屏幕右侧（默认）'], ['left', '屏幕左侧']], 'edge-dock-side-row'],
+      ['raw', si('labs', '实验室 高级 指纹 探针 网页额度 网关 隧道 frpc bore', `<div class="labs-hint-box"><div class="small bold">高级与实验能力说明</div><div class="muted small">模型指纹探针（用量统计 → 模型验真）、网页额度本地网关（主视图 → 网页额度）及自建中转线路（连接与导出 → frpc / bore）均默认就绪，按需使用即可。</div></div>`, 'labs-entries-hint')],
     ],
   },
 ];

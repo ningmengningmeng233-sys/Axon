@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="智枢（Axon）— 中文用户的 AI 额度总管 + 本地安全连接器" />
   <title>智枢</title>
   <link rel="stylesheet" href="/src/shared/glisse.css" />
   <link rel="stylesheet" href="/src/panel/panel.css" />
@@ -58,6 +59,7 @@
         <button id="btn-ver-upd-dismiss" class="ob-close ver-dl-btn" type="button" title="忽略此版本">×</button>
       </div>
     </div>
+    <div id="update-banner" class="ver-banner is-upd update-banner" role="status" hidden></div>
 
     <!-- 2. 常驻「连接控制条」 -->
     <section id="bridge-bar" class="bridge-bar" aria-label="云电脑连接控制条">
@@ -262,6 +264,7 @@
         </div>
         <div id="sessions-list" class="sessions-list"></div>
       </section>
+      <button id="home-more-toggle" class="home-more-btn" type="button" hidden>展开更多功能</button>
     </div>
 
         <!-- 4b. 主面板内嵌深度子视图 -->
@@ -338,6 +341,7 @@
             <button class="settings-nav-item" type="button" data-settings-nav="modules">首页模块</button>
             <button class="settings-nav-item" type="button" data-settings-nav="monitor">监控与额度</button>
             <button class="settings-nav-item" type="button" data-settings-nav="bridge">连接与导出</button>
+            <button class="settings-nav-item" type="button" data-settings-nav="labs">实验室 / 高级</button>
           </div>
           <div class="settings-sidebar-foot">
             <span id="sidebar-ver-label" class="sidebar-ver-label">智枢 v2.3.0</span>
@@ -442,6 +446,34 @@
       </div>
       <div id="hub-wizard-body" class="drawer-body hub-body"></div>
     </aside>
+
+    <!-- 首次启动 3 选 1 场景引导弹窗 -->
+    <div id="onboarding-modal" class="ob-ov" role="dialog" aria-modal="true" aria-labelledby="ob-title" hidden>
+      <div class="ob-box glass-panel">
+        <div class="ob-head">
+          <div class="ob-kicker">智枢 · 中文用户的 AI 额度总管 + 本地安全连接器</div>
+          <h2 id="ob-title" class="ob-title">你主要想用智枢做什么？</h2>
+          <p class="ob-sub">只调整首页默认展示，不会关闭任何功能，随时可在设置中切换。</p>
+        </div>
+        <div class="ob-cards">
+          <button class="ob-card" type="button" data-onboarding-choice="quota">
+            <span class="ob-card-title">看额度和花费</span>
+            <span class="ob-card-desc">聚焦套餐余量、今日费用、AI 工具明细与走势热力图，首页更清爽。</span>
+          </button>
+          <button class="ob-card" type="button" data-onboarding-choice="bridge">
+            <span class="ob-card-title">让 AI 安全操作我的文件夹</span>
+            <span class="ob-card-desc">突出连接线路、文件夹权限、安全审批与远端会话，分析图表收入更多功能。</span>
+          </button>
+          <button class="ob-card" type="button" data-onboarding-choice="full">
+            <span class="ob-card-title">两个都要</span>
+            <span class="ob-card-desc">完整展示全部 5 个首页模块，兼顾 AI 额度统计与本地安全连接。</span>
+          </button>
+        </div>
+        <div class="ob-foot">
+          <button id="btn-onboarding-skip" class="mini-link" type="button">先全部展示，稍后再选</button>
+        </div>
+      </div>
+    </div>
 
     <input id="input-custom-orb-img" type="file" accept="image/png,image/jpeg,image/webp" hidden />
     <div id="heatmap-tip" class="heatmap-tip" hidden></div>

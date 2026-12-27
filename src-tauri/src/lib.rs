@@ -17,6 +17,7 @@ pub mod remote_config;
 pub mod security;
 pub mod token_stats;
 pub mod tunnel;
+pub mod updater;
 #[cfg(feature = "private-ext")]
 pub mod webquota;
 
@@ -45,21 +46,23 @@ pub use approval_flow::{approval_payload_from_request, handle_approve_window_clo
 pub use ball::{
     build_ball_menu_state_from_tunnel, classify_orb_drop, prepare_drop_send_muse, OrbDropAction,
 };
+pub use config::model::UpdatePolicy;
 pub use dto::{
     AppStateSnapshot, AppearanceUpdatedPayload, ApprovalRequestEventPayload, AwayReadinessEnv,
     BallMenuState, BallPrefsPayload, BallStatePayload, DashboardTabPayload,
     ExportUsageReportResult, GeminiTokenIssueResult, LegacyImportApplyOutcome,
     McpClientConnectedEvent, OAuthClientSummary, OAuthPairingStartResponse, RollbackSessionResult,
-    SaveSettingsPayload, SwitchWorkspaceOutcome, WorkspaceRulesPayload,
+    SaveSettingsPayload, SwitchWorkspaceOutcome, UpdateStateKind, UpdateStatusDto,
+    WorkspaceRulesPayload,
 };
 pub use events::{
     EVENT_ACTIVITY, EVENT_APPEARANCE_UPDATED, EVENT_APPROVAL_REQUEST, EVENT_BALL_CUSTOM_SKIN,
     EVENT_BALL_DRAG_ENDED, EVENT_BALL_DROP_HOVER, EVENT_BALL_LIVE_PULSE, EVENT_BALL_MENU_OPEN,
     EVENT_BALL_PASSTHROUGH, EVENT_BALL_PREFS_UPDATED, EVENT_BALL_PROGRESS, EVENT_BALL_STATE,
     EVENT_BALL_VISIBILITY, EVENT_BRIDGE_FINGERPRINT_UPDATED, EVENT_DASHBOARD_TAB,
-    EVENT_MCP_CONNECTED, EVENT_MCP_UNAUTHORIZED, EVENT_MONITOR_UPDATED, EVENT_OPEN_SETTINGS,
-    EVENT_REMOTE_CONFIG_UPDATED, EVENT_TASK_COMPLETED, EVENT_TOKEN_STATS, EVENT_TUNNEL_STATE,
-    EVENT_WORKSPACE_CHANGED,
+    EVENT_LOCALE_CHANGED, EVENT_MCP_CONNECTED, EVENT_MCP_UNAUTHORIZED, EVENT_MONITOR_UPDATED,
+    EVENT_OPEN_SETTINGS, EVENT_REMOTE_CONFIG_UPDATED, EVENT_TASK_COMPLETED, EVENT_TOKEN_STATS,
+    EVENT_TUNNEL_STATE, EVENT_UPDATE_STATUS, EVENT_WORKSPACE_CHANGED,
 };
 pub use state::{ActiveWorkspace, AppRuntimeState};
 pub use workspace::{switch_workspace, switch_workspace_sync};

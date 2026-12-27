@@ -1,0 +1,827 @@
+//! 绿色版自升级全链路单测与 4 类必过故障注入测试：
+//! 1. 篡改清单 Ed25519 签名 -> 拒装，旧版 exe 与 data/ 原封不动
+//! 2. ZIP / 二进制 SHA-256 不匹配 -> 拒装，清理 `.part` / `.staged`，旧版 exe 原封不动
+//! 3. 下载连接中断 / HTTP 错误 / 超时 -> 拒装，清理临时文件，旧版 exe 原封不动
+//! 4. 原子替换失败与新版启动自检失败 -> 自动从 `.old` 回滚恢复 `Axon.exe`，`data/secrets.enc` 100% 无损
+
+use super::manifest::{verify_update_manifest_json, AssetKind, ManifestError};
+use super::swap::{
+    build_stored_zip_bytes, failed_exe_path, old_exe_path, part_download_path,
+    pending_marker_path, staged_exe_path, StartupCheckOutcome,
+};
+use super::{UpdateManager, UpdateStateKind};
+use crate::config::ProxyMode;
+use crate::crypto_util::sha256_hex;
+use crate::remote_config::canonicalize_json_value;
+use base64::Engine as _;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn gen_test_keypair() -> (Ed25519KeyPair, [u8; 32]) {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let mut pub32 = [0u8; 32];
+    pub32.copy_from_slice(kp.public_key().as_ref());
+    (kp, pub32)
+}
+
+fn sign_manifest_value(mut val: serde_json::Value, kp: &Ed25519KeyPair) -> String {
+    let canonical = canonicalize_json_value(&val, true).unwrap();
+    let sig = kp.sign(canonical.as_bytes());
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+    val.as_object_mut()
+        .unwrap()
+        .insert("signature".to_string(), serde_json::Value::String(sig_b64));
+    serde_json::to_string(&val).unwrap()
+}
+
+struct PortableSandbox {
+    _dir: tempfile::TempDir,
+    exe_dir: PathBuf,
+    exe_path: PathBuf,
+    secrets_path: PathBuf,
+    config_path: PathBuf,
+    old_exe_bytes: Vec<u8>,
+    secrets_bytes: Vec<u8>,
+    config_bytes: Vec<u8>,
+}
+
+impl PortableSandbox {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe_dir = dir.path().join("智枢");
+        let data_dir = exe_dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(exe_dir.join("portable.flag"), b"").unwrap();
+
+        let exe_path = exe_dir.join("Axon.exe");
+        let old_exe_bytes = b"MZ\x90\x00AXON_PORTABLE_OLD_V2_3_0_BINARY_PAYLOAD".to_vec();
+        fs::write(&exe_path, &old_exe_bytes).unwrap();
+
+        let secrets_path = data_dir.join("secrets.enc");
+        let secrets_bytes =
+            b"DPAPI_ENCRYPTED_USER_SECRETS_VAULT_DO_NOT_TOUCH_998877665544332211".to_vec();
+        fs::write(&secrets_path, &secrets_bytes).unwrap();
+
+        let config_path = data_dir.join("config.json");
+        let config_bytes = br#"{"port":3927,"onboarding_profile":"full","update_policy":"notify"}"#.to_vec();
+        fs::write(&config_path, &config_bytes).unwrap();
+
+        Self {
+            _dir: dir,
+            exe_dir,
+            exe_path,
+            secrets_path,
+            config_path,
+            old_exe_bytes,
+            secrets_bytes,
+            config_bytes,
+        }
+    }
+
+    fn assert_old_exe_and_data_intact(&self) {
+        assert_eq!(
+            fs::read(&self.exe_path).expect("Axon.exe must exist"),
+            self.old_exe_bytes,
+            "original Axon.exe must remain 100% untouched/restored"
+        );
+        self.assert_data_dir_intact();
+    }
+
+    fn assert_data_dir_intact(&self) {
+        assert_eq!(
+            fs::read(&self.secrets_path).expect("data/secrets.enc must exist"),
+            self.secrets_bytes,
+            "data/secrets.enc must remain 100% byte-for-byte intact"
+        );
+        assert_eq!(
+            fs::read(&self.config_path).expect("data/config.json must exist"),
+            self.config_bytes,
+            "data/config.json must remain 100% byte-for-byte intact"
+        );
+        // Ensure zero updater marker/temp files were ever created inside data/
+        let mut data_names: Vec<String> = fs::read_dir(self.exe_dir.join("data"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        data_names.sort();
+        assert_eq!(data_names, vec!["config.json", "secrets.enc"]);
+    }
+
+    fn assert_no_temp_staging_leftovers(&self) {
+        assert!(
+            !part_download_path(&self.exe_dir).exists(),
+            ".axon_update_download.part must be cleaned up"
+        );
+        assert!(
+            !staged_exe_path(&self.exe_path).exists(),
+            "Axon.exe.staged must be cleaned up"
+        );
+    }
+}
+
+enum MockRouteReply {
+    Full {
+        status: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    },
+}
+
+async fn spawn_mock_update_server(
+    manifest_reply: MockRouteReply,
+    asset_reply: MockRouteReply,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let asset_hits = Arc::new(AtomicUsize::new(0));
+    let asset_hits_bg = Arc::clone(&asset_hits);
+
+    let manifest_arc = Arc::new(manifest_reply);
+    let asset_arc = Arc::new(asset_reply);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let m_rep = Arc::clone(&manifest_arc);
+            let a_rep = Arc::clone(&asset_arc);
+            let hits = Arc::clone(&asset_hits_bg);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let n = match sock.read(&mut req_buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_head = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_head.lines().next().unwrap_or("");
+                let is_manifest = first_line.contains("/latest.json");
+                let reply = if is_manifest {
+                    m_rep.as_ref()
+                } else {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    a_rep.as_ref()
+                };
+
+                match reply {
+                    MockRouteReply::Full {
+                        status,
+                        content_type,
+                        body,
+                    } => {
+                        let header = format!(
+                            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            status,
+                            content_type,
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), asset_hits, handle)
+}
+
+fn build_manifest_json_for_url(
+    kp: &Ed25519KeyPair,
+    version: &str,
+    asset_url: &str,
+    sha256: &str,
+    size: usize,
+    asset_kind: &str,
+) -> String {
+    let val = serde_json::json!({
+        "schema_version": 1,
+        "version": version,
+        "min_version": "2.0.0",
+        "published_at": "2026-12-27T08:00:00Z",
+        "channel": "public",
+        "notes": "v2.4.0 绿色版一键升级与首屏减法。",
+        "assets": {
+            "windows_x64": {
+                "url": asset_url,
+                "sha256": sha256,
+                "size": size,
+                "asset_kind": asset_kind
+            }
+        }
+    });
+    sign_manifest_value(val, kp)
+}
+
+// ============================================================================
+// 故障注入 (1)：篡改 Ed25519 签名（篡改版本号/下载链接/伪造签名/错误公钥） -> 严禁下载或替换
+// ============================================================================
+#[tokio::test]
+async fn fault_injection_1_tampered_ed25519_manifest_signature_is_rejected() {
+    let sb = PortableSandbox::new();
+    let (kp, trusted_pub) = gen_test_keypair();
+    let (attacker_kp, _) = gen_test_keypair();
+
+    let evil_exe = b"MZ_ATTACKER_PAYLOAD";
+    let evil_zip = build_stored_zip_bytes(&[("智枢/Axon.exe", evil_exe)]);
+    let evil_sha = sha256_hex(&evil_zip);
+
+    // 1a. 签名后篡改清单内容（例如篡改版本号或下载链接）
+    let valid_signed = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.4.0/axon.zip",
+        &evil_sha,
+        evil_zip.len(),
+        "zip",
+    );
+    let tampered_url_json = valid_signed.replace("v2.4.0/axon.zip", "v2.4.0/evil.zip");
+    assert!(matches!(
+        verify_update_manifest_json(&tampered_url_json, &trusted_pub, true),
+        Err(ManifestError::Signature(_))
+    ));
+
+    // 1b. 攻击者使用非受信任私钥伪造完整签名清单并托管在服务端
+    let placeholder_url = "http://127.0.0.1:9/axon.zip";
+    let forged_placeholder = build_manifest_json_for_url(
+        &attacker_kp,
+        "2.9.9",
+        placeholder_url,
+        &evil_sha,
+        evil_zip.len(),
+        "zip",
+    );
+
+    let (base_url, asset_hits, srv) = spawn_mock_update_server(
+        MockRouteReply::Full {
+            status: "200 OK",
+            content_type: "application/json",
+            body: forged_placeholder.into_bytes(),
+        },
+        MockRouteReply::Full {
+            status: "200 OK",
+            content_type: "application/zip",
+            body: evil_zip,
+        },
+    )
+    .await;
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.3.0",
+        trusted_pub,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    );
+
+    // 后台静默检查必须拒绝伪造清单（不得进入 Available）
+    let bg_status = mgr
+        .check_for_update(false, &ProxyMode::Direct, None, |_| {})
+        .await
+        .expect("background check degrades silently without throwing");
+    assert_eq!(bg_status.state, UpdateStateKind::Idle);
+
+    // 手动检查与强行 apply 均必须报 Security 错误，且对升级包发起的下载请求数严格为 0
+    let manual_err = mgr
+        .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+        .await
+        .expect_err("manual check must reject tampered signature");
+    assert!(matches!(manual_err, crate::AppError::Security(_)));
+    assert_eq!(mgr.status().state, UpdateStateKind::Error);
+
+    let apply_err = mgr
+        .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+        .await
+        .expect_err("apply must reject tampered manifest signature");
+    assert!(matches!(apply_err, crate::AppError::Security(_)));
+    assert_eq!(
+        asset_hits.load(Ordering::SeqCst),
+        0,
+        "must NEVER request asset URL when manifest signature fails"
+    );
+
+    sb.assert_no_temp_staging_leftovers();
+    sb.assert_old_exe_and_data_intact();
+    srv.abort();
+}
+
+// ============================================================================
+// 故障注入 (2)：ZIP / 二进制 SHA-256 不匹配 -> 拒装，清理 `.part` 与 `.staged`，旧版无损
+// ============================================================================
+#[tokio::test]
+async fn fault_injection_2_sha256_mismatch_rejects_and_cleans_staging_files() {
+    let sb = PortableSandbox::new();
+    let (kp, pub32) = gen_test_keypair();
+
+    let expected_zip = build_stored_zip_bytes(&[(
+        "智枢/Axon.exe",
+        b"MZ\x90\x00GENUINE_NEW_AXON_V2_4_0",
+    )]);
+    let expected_sha = sha256_hex(&expected_zip);
+
+    // CDN/传输层返回被篡改的 ZIP 字节（与签名清单中的 SHA-256 不一致）
+    let corrupted_zip = build_stored_zip_bytes(&[(
+        "智枢/Axon.exe",
+        b"MZ\x90\x00TAMPERED_CDN_BINARY_PAYLOAD",
+    )]);
+
+    // 先绑定随机端口，再用真实地址构造合法签名清单
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    // 使用动态服务：对 /latest.json 返回引用自身端口的有效签名清单，对 /pkg.zip 返回篡改字节
+    let listener = TcpListener::bind(("127.0.0.1", port)).await;
+    let listener = match listener {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    };
+    let actual_port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", actual_port);
+    let asset_url = format!("{}/pkg.zip", base_url);
+    let signed_manifest = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        &asset_url,
+        &expected_sha,
+        corrupted_zip.len(),
+        "zip",
+    );
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let m_body = signed_manifest.clone().into_bytes();
+            let a_body = corrupted_zip.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let body = if head.contains("/latest.json") {
+                    m_body
+                } else {
+                    a_body
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.3.0",
+        pub32,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    );
+
+    let check_st = mgr
+        .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+        .await
+        .expect("signed manifest check succeeds");
+    assert_eq!(check_st.state, UpdateStateKind::Available);
+
+    let apply_err = mgr
+        .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+        .await
+        .expect_err("SHA-256 mismatch must be rejected");
+    assert!(matches!(apply_err, crate::AppError::Security(_)));
+    assert_eq!(mgr.status().state, UpdateStateKind::Error);
+    assert!(mgr
+        .status()
+        .error
+        .unwrap_or_default()
+        .contains("SHA-256"));
+
+    sb.assert_no_temp_staging_leftovers();
+    assert!(!old_exe_path(&sb.exe_path).exists());
+    assert!(!pending_marker_path(&sb.exe_dir).exists());
+    sb.assert_old_exe_and_data_intact();
+    srv.abort();
+}
+
+// ============================================================================
+// 故障注入 (3)：下载中途断流 / HTTP 500 错误 -> 拒装，清理 `.part`，旧版无损
+// ============================================================================
+#[tokio::test]
+async fn fault_injection_3_download_interrupted_or_http_error_preserves_old_exe() {
+    let sb = PortableSandbox::new();
+    let (kp, pub32) = gen_test_keypair();
+
+    let full_exe = vec![b'A'; 32_768];
+    let expected_sha = sha256_hex(&full_exe);
+
+    // 3a. 下载中途 TCP 连接断开（声明 32768 字节，仅发 4096 字节后断连）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let asset_url = format!("{}/Axon.exe", base_url);
+    let signed_manifest = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        &asset_url,
+        &expected_sha,
+        full_exe.len(),
+        "exe",
+    );
+
+    let mode_flag = Arc::new(AtomicUsize::new(0)); // 0 = truncated drop, 1 = HTTP 502
+    let mode_bg = Arc::clone(&mode_flag);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let m_body = signed_manifest.clone().into_bytes();
+            let mode = mode_bg.load(Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.contains("/latest.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        m_body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&m_body).await;
+                    let _ = sock.shutdown().await;
+                } else if mode == 0 {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&[b'A'; 4096]).await;
+                    drop(sock);
+                } else {
+                    let hdr = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.3.0",
+        pub32,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(3),
+    );
+
+    // 场景 3a：半途断连
+    let err_trunc = mgr
+        .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+        .await
+        .expect_err("truncated download must fail");
+    assert!(matches!(err_trunc, crate::AppError::Io(_)));
+    assert_eq!(mgr.status().state, UpdateStateKind::Error);
+    sb.assert_no_temp_staging_leftovers();
+    sb.assert_old_exe_and_data_intact();
+
+    // 场景 3b：HTTP 502 错误
+    mode_flag.store(1, Ordering::SeqCst);
+    let err_502 = mgr
+        .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+        .await
+        .expect_err("HTTP 502 download must fail");
+    assert!(matches!(err_502, crate::AppError::Io(_)));
+    assert_eq!(mgr.status().state, UpdateStateKind::Error);
+    sb.assert_no_temp_staging_leftovers();
+    sb.assert_old_exe_and_data_intact();
+
+    srv.abort();
+}
+
+// ============================================================================
+// 故障注入 (4)：原子替换失败 & 启动期健康自检失败 -> 自动从 `.old` 回滚恢复 `Axon.exe` 且 `data/secrets.enc` 100% 无损
+// ============================================================================
+#[tokio::test]
+async fn fault_injection_4_swap_and_startup_self_check_failures_auto_rollback_preserving_data() {
+    let sb = PortableSandbox::new();
+    let (kp, pub32) = gen_test_keypair();
+
+    let new_exe_bytes = b"MZ\x90\x00AXON_PORTABLE_NEW_V2_4_0_BINARY_PAYLOAD".to_vec();
+    let new_zip_bytes = build_stored_zip_bytes(&[
+        ("智枢/portable.flag", b""),
+        ("智枢/Axon.exe", &new_exe_bytes),
+    ]);
+    let zip_sha = sha256_hex(&new_zip_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let asset_url = format!("{}/智枢-v2.4.0-Windows轻量精简版.zip", base_url);
+    let signed_manifest = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        &asset_url,
+        &zip_sha,
+        new_zip_bytes.len(),
+        "zip",
+    );
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let m_body = signed_manifest.clone().into_bytes();
+            let a_body = new_zip_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let body = if head.contains("/latest.json") {
+                    m_body
+                } else {
+                    a_body
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.3.0",
+        pub32,
+        manifest_url.clone(),
+        manifest_url.clone(),
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    );
+
+    // 阶段 4a：模拟将 `Axon.exe` 改名为 `Axon.exe.old` 后，`Axon.exe.staged -> Axon.exe` 提权/杀软拦截失败
+    let swap_fail = mgr
+        .download_verify_and_swap_with(
+            &ProxyMode::Direct,
+            None,
+            |_| {},
+            |_staged, _target| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated AV lock during promote",
+                ))
+            },
+        )
+        .await
+        .expect_err("promote failure must trigger swap rollback");
+    assert!(matches!(swap_fail, crate::AppError::Io(_)));
+    assert_eq!(mgr.status().state, UpdateStateKind::RolledBack);
+    assert!(!old_exe_path(&sb.exe_path).exists());
+    assert!(!pending_marker_path(&sb.exe_dir).exists());
+    sb.assert_no_temp_staging_leftovers();
+    sb.assert_old_exe_and_data_intact();
+
+    // 阶段 4b：正常完成原子替换（`Axon.exe` 变为 v2.4.0，`Axon.exe.old` 保留 v2.3.0，写入 `.update_pending.json`），
+    // 随后模拟新版首次启动时健康自检失败 -> 自动把 `Axon.exe.old` 回滚恢复为 `Axon.exe`！
+    let ready_st = mgr
+        .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+        .await
+        .expect("normal swap succeeds");
+    assert_eq!(ready_st.state, UpdateStateKind::Ready);
+    assert_eq!(fs::read(&sb.exe_path).unwrap(), new_exe_bytes);
+    assert_eq!(
+        fs::read(old_exe_path(&sb.exe_path)).unwrap(),
+        sb.old_exe_bytes
+    );
+    assert!(pending_marker_path(&sb.exe_dir).is_file());
+    sb.assert_data_dir_intact();
+
+    // 模拟新版（v2.4.0）启动，但启动健康自检探针报错
+    let booted_new_mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.4.0",
+        pub32,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    );
+    let outcome = booted_new_mgr
+        .run_startup_self_check_with(None, |_marker| {
+            Err("simulated WebView2 / runtime self-check failure".into())
+        });
+    assert!(matches!(outcome, StartupCheckOutcome::RolledBack { .. }));
+    assert_eq!(booted_new_mgr.status().state, UpdateStateKind::RolledBack);
+    assert!(!old_exe_path(&sb.exe_path).exists());
+    assert!(!failed_exe_path(&sb.exe_path).exists());
+    assert!(!pending_marker_path(&sb.exe_dir).exists());
+
+    // 验证 `Axon.exe` 已 100% 恢复为旧版字节，且 `data/secrets.enc` 与 `data/config.json` 100% 无损！
+    sb.assert_old_exe_and_data_intact();
+    srv.abort();
+}
+
+// ============================================================================
+// 正向全链路 + 防 Zip-Slip 穿越 + 生产 HTTPS 强制校验单测
+// ============================================================================
+#[tokio::test]
+async fn happy_path_upgrade_and_healthy_startup_cleans_old_backup_and_blocks_zip_slip_or_plain_http() {
+    let sb = PortableSandbox::new();
+    let (kp, pub32) = gen_test_keypair();
+
+    // 1. 生产策略（allow_loopback_http = false）必须拦截 http://127.0.0.1；
+    // 测试策略（allow_loopback_http = true）仍必须拦截外部明文 http://evil.example.com
+    let dummy_sha = "a".repeat(64);
+    let loopback_manifest = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        "http://127.0.0.1:8080/pkg.zip",
+        &dummy_sha,
+        128,
+        "zip",
+    );
+    assert!(matches!(
+        verify_update_manifest_json(&loopback_manifest, &pub32, false),
+        Err(ManifestError::InsecureUrl(_))
+    ));
+    let remote_http_manifest = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        "http://releases.example.com/pkg.zip",
+        &dummy_sha,
+        128,
+        "zip",
+    );
+    assert!(matches!(
+        verify_update_manifest_json(&remote_http_manifest, &pub32, true),
+        Err(ManifestError::InsecureUrl(_))
+    ));
+
+    // 2. Zip-Slip 路径穿越攻击包（即便通过了签名与 SHA-256 校验，提取前中央目录扫描也必须直接拒绝！）
+    let zip_slip_bytes = build_stored_zip_bytes(&[
+        ("../../evil.dll", b"MALICIOUS_DLL"),
+        ("智枢/Axon.exe", b"MZ\x90\x00NEW_EXE"),
+    ]);
+    let slip_zip_path = sb.exe_dir.join("slip_test.zip");
+    fs::write(&slip_zip_path, &zip_slip_bytes).unwrap();
+    let slip_res =
+        super::swap::extract_verified_zip_to_staged(&slip_zip_path, &staged_exe_path(&sb.exe_path));
+    fs::remove_file(&slip_zip_path).unwrap();
+    assert!(slip_res.is_err(), "Zip-Slip archive must be rejected");
+    assert!(!staged_exe_path(&sb.exe_path).exists());
+
+    // 3. 正向完整升级（Windows 环境下使用真实 Deflate 压缩 ZIP 验证 .NET 流式解压，其他平台用 Stored ZIP）
+    let new_exe_bytes = b"MZ\x90\x00AXON_GENUINE_RELEASE_V2_4_0_EXE".to_vec();
+    let release_zip_bytes = create_test_release_zip(&sb.exe_dir, &new_exe_bytes);
+    let zip_sha = sha256_hex(&release_zip_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let asset_url = format!("{}/axon-v2.4.0.zip", base_url);
+    let signed_manifest = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        &asset_url,
+        &zip_sha,
+        release_zip_bytes.len(),
+        "zip",
+    );
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let m_body = signed_manifest.clone().into_bytes();
+            let a_body = release_zip_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let body = if head.contains("/latest.json") {
+                    m_body
+                } else {
+                    a_body
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.3.0",
+        pub32,
+        "http://127.0.0.1:1/unreachable_primary.json".into(),
+        manifest_url.clone(),
+        true,
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+    );
+
+    // 验证主源不可达时自动回退备源并成功完成检查与原子替换
+    let avail = mgr
+        .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+        .await
+        .expect("fallback manifest succeeds");
+    assert_eq!(avail.state, UpdateStateKind::Available);
+    assert_eq!(avail.latest_version.as_deref(), Some("2.4.0"));
+
+    let ready = mgr
+        .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+        .await
+        .expect("deflate zip download + verify + extract + swap succeeds");
+    assert_eq!(ready.state, UpdateStateKind::Ready);
+    assert_eq!(fs::read(&sb.exe_path).unwrap(), new_exe_bytes);
+    assert!(old_exe_path(&sb.exe_path).is_file());
+    assert!(pending_marker_path(&sb.exe_dir).is_file());
+
+    // 新版 v2.4.0 启动通过健康自检 -> 自动清理 `.old` 与 `.update_pending.json`
+    let v24_mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.4.0",
+        pub32,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let startup_out = v24_mgr.run_startup_self_check(None);
+    assert_eq!(
+        startup_out,
+        StartupCheckOutcome::HealthyUpgraded {
+            from_version: "2.3.0".into(),
+            to_version: "2.4.0".into(),
+        }
+    );
+    assert!(!old_exe_path(&sb.exe_path).exists());
+    assert!(!pending_marker_path(&sb.exe_dir).exists());
+    assert_eq!(fs::read(&sb.exe_path).unwrap(), new_exe_bytes);
+    sb.assert_data_dir_intact();
+
+    // 再次检查更新应返回 UpToDate
+    let up_to_date = v24_mgr
+        .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(up_to_date.state, UpdateStateKind::UpToDate);
+    assert_eq!(AssetKind::default(), AssetKind::Zip);
+
+    srv.abort();
+}
+
+fn create_test_release_zip(work_parent: &Path, exe_bytes: &[u8]) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        let stage_root = work_parent.join("_deflate_build");
+        let app_dir = stage_root.join("智枢");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("Axon.exe"), exe_bytes).unwrap();
+        fs::write(app_dir.join("portable.flag"), b"").unwrap();
+        let out_zip = work_parent.join("_deflate_out.zip");
+        let status = crate::infra::exec::hidden_command_str("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:SRC_DIR, $env:DST_ZIP, [System.IO.Compression.CompressionLevel]::Optimal, $false, [System.Text.Encoding]::UTF8)",
+            ])
+            .env("SRC_DIR", &stage_root)
+            .env("DST_ZIP", &out_zip)
+            .status()
+            .unwrap();
+        let _ = fs::remove_dir_all(&stage_root);
+        if status.success() && out_zip.is_file() {
+            let data = fs::read(&out_zip).unwrap();
+            let _ = fs::remove_file(&out_zip);
+            return data;
+        }
+    }
+    let _ = work_parent;
+    build_stored_zip_bytes(&[("智枢/portable.flag", b""), ("智枢/Axon.exe", exe_bytes)])
+}

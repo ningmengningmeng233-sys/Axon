@@ -1,4 +1,5 @@
 import { renderSettingsSections } from './settings_schema.ts';
+import { syncUpdatePolicyUi, triggerManualUpdateCheck } from './updater_ctrl.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import {
   askConfirm,
@@ -8,8 +9,8 @@ import {
   isTauriRuntime,
   type AppStateSnapshot,
   type BallMenuShortcut,
-  type CurrencyCode,
   type MonitorConfig,
+  type OnboardingProfile,
   type UsagePeriodKey,
   type WorkspaceRulesPayload,
 } from '../shared/ipc.ts';
@@ -18,7 +19,6 @@ import { basenameOfPath, byId, domEl as mk, evOn, setAttr } from '../shared/form
 import {
   computeSettingsSearchVisibility,
   createWorkspaceRulesLoader,
-  isSafeHttpUrl,
   parseIgnorePatternSet,
   toggleIgnorePresetText,
   type SettingsSearchItem,
@@ -121,6 +121,8 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   const inputToggleShortcut = inputById('input-toggle-shortcut');
   const optAutostart = inputById('opt-autostart');
   const optKeepAwake = inputById('opt-keep-awake');
+  const selUpdatePolicy = selectById('sel-update-policy');
+  const selOnboardingProfile = selectById('sel-onboarding-profile');
   const selDefaultPeriod = selectById('sel-default-period');
   const selCurrency = selectById('sel-currency');
   const selRefreshInterval = selectById('sel-refresh-interval');
@@ -448,21 +450,35 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   });
   onClick('btn-export-diag-bundle', () => void routerCtrl.exportDiag());
   onClick('btn-check-update', () => {
-    if (!isTauriRuntime()) return;
-    void ipc.checkAppUpdate().then(async (res) => {
-      void ipc.getRemoteConfigState().then((rc) => bridgeCtrl.applyRc(rc)).catch(() => {});
-      if (res.has_update && res.latest_version) {
-        if (isSafeHttpUrl(res.release_url)) {
-          if (await askConfirm(`发现新版本 ${res.latest_version}（当前 ${res.current_version}），是否打开下载页？`, '打开下载页')) {
-            void ipc.openExternalUrl(res.release_url).catch(fail);
-          }
-        } else {
-          toast(`发现新版本 ${res.latest_version}，但暂未提供安全下载地址`);
-        }
-      } else {
-        toast(res.notes || `当前已是最新版 ${res.current_version}`);
-      }
-    }).catch(failMsg('检查更新失败'));
+    void triggerManualUpdateCheck();
+  });
+
+  if (selUpdatePolicy) evOn(selUpdatePolicy, 'change', () => {
+    const val = selUpdatePolicy.value;
+    if (val !== 'auto' && val !== 'notify' && val !== 'off') return;
+    if (isTauriRuntime()) {
+      void ipc.saveSettings({ update_policy: val }).then((snap) => {
+        coreCtrl.commit(snap);
+        toast(val === 'off' ? '已关闭自动检查更新' : val === 'auto' ? '已设为自动检查并提示升级' : '已设为发现新版本提醒');
+      }).catch(failMsg('保存更新策略失败'));
+    }
+  });
+
+  const PROFILE_LABELS: Readonly<Record<OnboardingProfile, string>> = {
+    quota: '看额度和花费',
+    bridge: '让 AI 安全操作文件夹',
+    full: '两个都要',
+  };
+  if (selOnboardingProfile) evOn(selOnboardingProfile, 'change', () => {
+    const val = selOnboardingProfile.value;
+    if (val !== 'quota' && val !== 'bridge' && val !== 'full') return;
+    window.dispatchEvent(new CustomEvent<OnboardingProfile>('axon:onboarding-profile-changed', { detail: val }));
+    if (isTauriRuntime()) {
+      void ipc.saveSettings({ onboarding_profile: val }).then((snap) => {
+        coreCtrl.commit(snap);
+        toast(`已切换首页场景为「${PROFILE_LABELS[val]}」`);
+      }).catch(failMsg('保存使用场景失败'));
+    }
   });
 
   onClick('btn-save-shortcut', () => {
@@ -799,6 +815,11 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
 
     if (inputToggleShortcut) inputToggleShortcut.value = cfg.toggle_panel_shortcut || 'Ctrl+Shift+Space';
     setTxt('summary-general', cfg.toggle_panel_shortcut || 'Ctrl+Shift+Space');
+    syncUpdatePolicyUi(cfg.update_policy ?? snap.update_policy ?? 'notify');
+    if (selOnboardingProfile) {
+      const prof = cfg.onboarding_profile ?? snap.onboarding_profile ?? 'full';
+      selOnboardingProfile.value = prof === 'quota' || prof === 'bridge' || prof === 'full' ? prof : 'full';
+    }
     setChk(optKeepAwake, cfg.keep_awake_on_tunnel ?? true);
     setChk(optEdgeDock, Boolean(cfg.edge_dock_enabled));
     setHid('edge-dock-side-row', !cfg.edge_dock_enabled);

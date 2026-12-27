@@ -64,6 +64,7 @@ pub struct AppRuntimeState {
     pub(crate) monitor: Arc<MonitorEngine>,
     pub(crate) task_watchdog: Arc<crate::monitor::task_watchdog::TaskWatchdog>,
     pub(crate) remote_config: Arc<crate::remote_config::RemoteConfigManager>,
+    pub(crate) updater: Arc<crate::updater::UpdateManager>,
     pub(crate) last_mcp_connected: RwLock<Option<McpClientConnectedEvent>>,
     pub(crate) driver: Arc<dyn PlatformDriver>,
     pub(crate) windows: Arc<WindowRegistry>,
@@ -173,6 +174,10 @@ impl AppRuntimeState {
 
     pub fn bridge_fp(&self) -> &Arc<BridgeFingerprintEngine> {
         &self.bridge_fp
+    }
+
+    pub fn updater(&self) -> &Arc<crate::updater::UpdateManager> {
+        &self.updater
     }
 }
 

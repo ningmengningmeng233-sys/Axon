@@ -5395,3 +5395,91 @@ test('Wave1: panel controllers initialize cleanly in arbitrary order without imp
     }
   });
 });
+
+test('Wave2 Stage1: Positioning B copy, 3-choice onboarding profiles, legacy zero-popup, labs group & main panel mount', async () => {
+  const {
+    getModulePrefsForProfile,
+    isLegacyUserConfig,
+    POSITIONING_TAGLINE,
+  } = await import('./onboarding.ts');
+  const { SETTINGS_GROUPS } = await import('./settings_schema.ts');
+
+  const root = new URL('../../', import.meta.url);
+  const readme = readFileSync(new URL('README.md', root), 'utf8');
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const mainSrc = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const onboardingSrc = readFileSync(new URL('./onboarding.ts', import.meta.url), 'utf8');
+  const settingsHtml = renderSettingsMarkup();
+
+  // (a) Positioning B copy unified in README.md & index.html, keeping Axon/releases links intact
+  assert.equal(POSITIONING_TAGLINE, '中文用户的 AI 额度总管 + 本地安全连接器');
+  assert.ok(readme.includes(POSITIONING_TAGLINE), 'README.md must use Positioning B tagline');
+  assert.ok(readme.includes('https://github.com/ningmengningmeng233-sys/Axon/releases'), 'README.md must keep Axon/releases links');
+  assert.ok(indexHtml.includes(POSITIONING_TAGLINE), 'index.html must include Positioning B tagline');
+  assert.match(indexHtml, /id="update-banner"[^>]*hidden/);
+  assert.match(indexHtml, /id="onboarding-modal"[^>]*hidden/);
+  assert.match(indexHtml, /你主要想用智枢做什么？/);
+  assert.match(indexHtml, /id="home-more-toggle"[^>]*hidden/);
+
+  // (b) quota & bridge profiles yield <= 4 (and <= 5) visible home modules; full keeps all 5
+  const quotaPrefs = getModulePrefsForProfile('quota');
+  const bridgePrefs = getModulePrefsForProfile('bridge');
+  const fullPrefs = getModulePrefsForProfile('full');
+  const quotaVis = quotaPrefs.filter((m) => m.visible);
+  const bridgeVis = bridgePrefs.filter((m) => m.visible);
+  const fullVis = fullPrefs.filter((m) => m.visible);
+  assert.ok(quotaVis.length >= 1 && quotaVis.length <= 4, `quota visible modules must be <= 4, got ${quotaVis.length}`);
+  assert.ok(bridgeVis.length >= 1 && bridgeVis.length <= 4, `bridge visible modules must be <= 4, got ${bridgeVis.length}`);
+  assert.equal(fullVis.length, 5, 'full profile must keep all 5 home modules visible');
+  assert.equal(quotaPrefs.find((m) => m.id === 'sessions')?.visible, false);
+  assert.equal(bridgePrefs.find((m) => m.id === 'sessions')?.visible, true);
+
+  // (c) isLegacyUserConfig returns true for existing workspace / history / custom prefs -> zero popup disruption
+  assert.equal(isLegacyUserConfig({ active_workspace: 'C:\\Work\\MyApp', recent_workspaces: [] }), true);
+  assert.equal(isLegacyUserConfig({ active_workspace: null, recent_workspaces: [{ path: 'D:\\Old' }] }), true);
+  assert.equal(isLegacyUserConfig({ active_workspace: null, recent_workspaces: [], onboarding_profile: 'quota' }), true);
+  assert.equal(
+    isLegacyUserConfig({
+      active_workspace: null,
+      recent_workspaces: [],
+      monitor: { custom_api_plans: [{ id: 'plan-1' }] },
+    }),
+    true,
+  );
+  assert.equal(
+    isLegacyUserConfig(
+      { active_workspace: null, recent_workspaces: [] },
+      [{ id: 'overview', visible: true }, { id: 'sessions', visible: false }],
+    ),
+    true,
+  );
+  assert.equal(
+    isLegacyUserConfig({
+      active_workspace: null,
+      recent_workspaces: [],
+      onboarding_profile: null,
+      monitor: { home_modules: [...fullPrefs], custom_api_plans: [], enabled_limit_providers: [] },
+    }),
+    false,
+  );
+
+  // (d) settings_schema.ts has collapsed labs group + #sel-update-policy + #sel-onboarding-profile + existing IDs preserved
+  const labsGroup = SETTINGS_GROUPS.find((g) => g.id === 'labs');
+  assert.ok(labsGroup, 'SETTINGS_GROUPS must include labs group');
+  assert.equal(labsGroup.expanded, false, 'labs group must default to collapsed (expanded: false)');
+  assert.match(settingsHtml, /data-settings-group="labs"[\s\S]*?aria-expanded="false"/);
+  assert.match(settingsHtml, /id="sel-onboarding-profile"/);
+  assert.match(settingsHtml, /id="sel-update-policy"/);
+  assert.match(settingsHtml, /id="btn-check-update"/);
+  assert.match(settingsHtml, /id="opt-edge-dock"/);
+  assert.match(settingsHtml, /id="sel-edge-dock-side"/);
+  assert.match(indexHtml, /data-settings-nav="labs"/);
+
+  // (e) main.ts mounts initUpdaterUi() and initOnboarding(); onboarding.ts stays compact <= 260 lines & zero any
+  assert.match(mainSrc, /import\s*\{[^}]*initUpdaterUi[^}]*\}\s*from\s*'\.\/updater_ctrl\.ts'/);
+  assert.match(mainSrc, /import\s*\{[^}]*initOnboarding[^}]*\}\s*from\s*'\.\/onboarding\.ts'/);
+  assert.match(mainSrc, /initUpdaterUi\(\)/);
+  assert.match(mainSrc, /initOnboarding\(\)/);
+  assert.ok(onboardingSrc.split(/\r?\n/).length <= 260, 'onboarding.ts must stay <= 260 lines');
+  assert.doesNotMatch(onboardingSrc, /\bany\b|@ts-ignore/);
+});

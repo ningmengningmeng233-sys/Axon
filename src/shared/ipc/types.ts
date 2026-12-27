@@ -23,6 +23,31 @@ export type UsagePeriodKey = 'today' | 'week' | 'last7d' | 'month' | 'last30d' |
 export type HomeModuleId = 'overview' | 'limits' | 'clients' | 'heatmap' | 'sessions';
 export type DashboardTab = 'overview' | 'trends' | 'clients' | 'projects' | 'fingerprint' | 'sessions';
 export type ExportFormat = 'csv' | 'json' | 'html';
+export type OnboardingProfile = 'quota' | 'bridge' | 'full';
+export type UpdatePolicy = 'auto' | 'notify' | 'off';
+export type UiLocale = 'zh-CN' | 'en';
+export type UpdateStateKind =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'up_to_date'
+  | 'error'
+  | 'rolled_back';
+
+export interface UpdateStatusDto {
+  state: UpdateStateKind;
+  current_version: string;
+  latest_version?: string | null;
+  notes?: string | null;
+  download_url?: string | null;
+  sha256?: string | null;
+  progress_pct?: number | null;
+  error?: string | null;
+  last_checked_unix?: number | null;
+}
 
 export interface StealthConfig {
   edge_peek: boolean;
@@ -237,6 +262,9 @@ export interface AppConfig {
   keep_awake_on_tunnel?: boolean;
   lan_gate_pin?: string | null;
   pinky_bridge_enabled?: boolean;
+  onboarding_profile?: OnboardingProfile | null;
+  update_policy?: UpdatePolicy;
+  ui_locale?: UiLocale;
 }
 
 export interface BallMenuShortcut {
@@ -313,6 +341,9 @@ export interface AppStateSnapshot {
   gemini_bridge?: GeminiBridgeStatus;
   pinky?: PinkyStatus;
   owner_notes_count?: number;
+  onboarding_profile?: OnboardingProfile | null;
+  update_policy?: UpdatePolicy;
+  ui_locale?: UiLocale;
 }
 
 export interface TokenToolEntry {
@@ -717,6 +748,9 @@ export interface SaveSettingsPayload {
   keep_awake_on_tunnel?: boolean;
   lan_gate_pin?: string | null;
   pinky_bridge_enabled?: boolean;
+  onboarding_profile?: OnboardingProfile | null;
+  update_policy?: UpdatePolicy;
+  ui_locale?: UiLocale;
 }
 
 export interface AppearanceUpdatedPayload {
@@ -1684,4 +1718,6 @@ export const TAURI_EVENTS = {
   MCP_UNAUTHORIZED: 'mcp://unauthorized',
   MCP_CLIENT_CONNECTED: 'mcp://client-connected',
   REMOTE_CONFIG_UPDATED: 'axon://remote-config-updated',
+  UPDATE_STATUS: 'axon://update-status',
+  LOCALE_CHANGED: 'axon://locale-changed',
 } as const;
