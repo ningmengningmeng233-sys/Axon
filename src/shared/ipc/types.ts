@@ -241,6 +241,7 @@ export interface AppConfig {
   custom_tunnel_server: string | null;
   custom_tunnel_config: string | null;
   cf_named_tunnel: boolean;
+  cloudflare_protocol?: string | null;
   auto_connect: boolean;
   show_ball: boolean;
   ball_position: [number, number] | null;
@@ -734,6 +735,7 @@ export interface SaveSettingsPayload {
   custom_tunnel_server?: string | null;
   custom_tunnel_config?: string | null;
   cf_named_tunnel?: boolean;
+  cloudflare_protocol?: string | null;
   auto_connect?: boolean;
   show_ball?: boolean;
   daily_budget_amount?: number;

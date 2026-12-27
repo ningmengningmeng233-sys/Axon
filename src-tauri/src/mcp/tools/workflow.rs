@@ -487,7 +487,8 @@ impl WorkflowStore {
 
         if let Some(ref cur) = guard.progress {
             if let Some(incoming_seq) = args.seq {
-                if incoming_seq < cur.seq {
+                let cur_seq = cur.seq;
+                if incoming_seq < cur_seq {
                     let view = progress_to_json(cur);
                     drop(guard);
                     for n in wakes {
@@ -496,12 +497,12 @@ impl WorkflowStore {
                     return Ok(json!({
                         "ok": true,
                         "ignored_stale_seq": true,
-                        "current_seq": cur.seq,
+                        "current_seq": cur_seq,
                         "incoming_seq": incoming_seq,
                         "progress": view,
                     }));
                 }
-                if incoming_seq == cur.seq {
+                if incoming_seq == cur_seq {
                     let view = progress_to_json(cur);
                     drop(guard);
                     for n in wakes {
@@ -510,7 +511,7 @@ impl WorkflowStore {
                     return Ok(json!({
                         "ok": true,
                         "idempotent_replay": true,
-                        "current_seq": cur.seq,
+                        "current_seq": cur_seq,
                         "progress": view,
                     }));
                 }
@@ -3135,10 +3136,7 @@ mod tests {
         //    - a.rs (untouched by user during verify) MUST auto-rollback to `1`
         //    - b.rs (modified externally by user during verify) MUST NOT be overwritten, and MUST appear in rollback_conflicts!
         let file_b_for_hook = file_b.clone();
-        #[cfg(windows)]
-        let fail_cmd = "cmd /c exit 1";
-        #[cfg(not(windows))]
-        let fail_cmd = "false";
+        let fail_cmd = "rustc --edition 2021 --crate-type lib nonexistent_fail_target.rs";
 
         let conflict_res = ok_svc
             .exec_edit_and_verify_with_hook(
@@ -3152,16 +3150,16 @@ mod tests {
                     file_edits: Some(vec![
                         FileEditPlanItem {
                             path: "a.rs".into(),
-                            old_string: Some("1".into()),
-                            new_string: Some("100".into()),
+                            old_string: Some("{ 1 }".into()),
+                            new_string: Some("{ 100 }".into()),
                             replace_all: None,
                             edits: None,
                             expected_etag: None,
                         },
                         FileEditPlanItem {
                             path: "b.rs".into(),
-                            old_string: Some("2".into()),
-                            new_string: Some("200".into()),
+                            old_string: Some("{ 2 }".into()),
+                            new_string: Some("{ 200 }".into()),
                             replace_all: None,
                             edits: None,
                             expected_etag: None,
@@ -3180,7 +3178,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_ne!(conflict_res.is_error, Some(true));
+        assert_ne!(
+            conflict_res.is_error,
+            Some(true),
+            "unexpected error body: {:?}",
+            conflict_res.content.first().and_then(|c| c.as_text()).map(|t| t.text.as_str())
+        );
         let body: Value =
             serde_json::from_str(&conflict_res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(body["ok"], false);
@@ -3206,8 +3209,8 @@ mod tests {
         let pass_res = ok_svc
             .edit_and_verify(Parameters(EditAndVerifyArgs {
                 path: Some("a.rs".into()),
-                old_string: Some("1".into()),
-                new_string: Some("42".into()),
+                old_string: Some("{ 1 }".into()),
+                new_string: Some("{ 42 }".into()),
                 replace_all: None,
                 edits: None,
                 expected_etag: None,

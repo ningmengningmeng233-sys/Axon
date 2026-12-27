@@ -1481,6 +1481,7 @@ impl AxonMcpService {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn search_text(
         &self,
         Parameters(args): Parameters<SearchTextArgs>,

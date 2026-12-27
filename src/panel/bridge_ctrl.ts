@@ -177,6 +177,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   const inputNgrokDomain = inputById('input-ngrok-domain');
   const selProxyMode = selectById('sel-proxy-mode');
   const chkCfNamed = inputById('chk-cf-named');
+  const chkCfHttp2 = inputById('chk-cf-http2');
   const inputCfToken = inputById('input-cf-token');
   const inputCfPublicUrl = inputById('input-cf-public-url');
   const inputCustomUrl = inputById('input-custom-url');
@@ -568,6 +569,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     lastSyncedProxyMode = cfg.proxy_mode;
     syncProxyModeSelect(selProxyMode, cfg.proxy_mode);
     setChk(chkCfNamed, cfg.cf_named_tunnel);
+    setChk(chkCfHttp2, cfg.cloudflare_protocol === 'http2');
     setHid('cf-token-row', !cfg.cf_named_tunnel);
     if (inputCfToken) inputCfToken.placeholder = snap.has_cf_token ? '已保存' : '备用线路连接密码';
     if (inputCfPublicUrl && !cfUrlDirty) inputCfPublicUrl.value = cfg.custom_tunnel_url ?? '';
@@ -800,6 +802,9 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     setHid('cf-token-row', !chkCfNamed.checked);
     saveLegacySettings({ cf_named_tunnel: chkCfNamed.checked });
   });
+  if (chkCfHttp2) evOn(chkCfHttp2, 'change', () => {
+    saveLegacySettings({ cloudflare_protocol: chkCfHttp2.checked ? 'http2' : 'auto' });
+  });
   onClick('btn-save-cf', () => {
     const cfHost = inputCfPublicUrl?.value.trim() || '';
     const normCfUrl = cfHost ? (cfHost.startsWith('http://') || cfHost.startsWith('https://') ? cfHost : `https://${cfHost}`) : null;
@@ -807,6 +812,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
       {
         tunnel_kind: 'cloudflare',
         cf_named_tunnel: chkCfNamed?.checked ?? true,
+        cloudflare_protocol: chkCfHttp2?.checked ? 'http2' : 'auto',
         cloudflare_token: inputCfToken?.value.trim() || null,
         custom_tunnel_url: normCfUrl,
       },

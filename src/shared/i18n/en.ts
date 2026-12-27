@@ -3330,6 +3330,8 @@ for (const l of raw.slice(0, cut).split('\n')) {
 }
 d['自动回滚失败，请手动恢复'] = 'Auto-rollback failed — manual recovery required';
 d['新版本启动失败且自动回滚未成功，请按顶部提示手动恢复 Axon.exe.old'] = 'New version failed to launch and auto-rollback failed — follow the banner to restore Axon.exe.old';
+d['HTTP/2 兼容防断流'] = 'HTTP/2 anti-drop mode';
+d['外部扩展（如 MCP-SuperAssistant-G）可直接填写上方 /mcp 网址，无需额外配置。'] = 'External extensions (e.g. MCP-SuperAssistant-G) can use the /mcp URL above directly.';
 export const EN_DICT: Readonly<Record<string, string>> = d;
 const pList: LocalePattern[] = raw.slice(cut + 2).split('\n').map((l): LocalePattern => {
   const t = l.indexOf('\t');

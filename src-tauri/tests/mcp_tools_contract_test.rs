@@ -63,8 +63,14 @@ async fn mcp_tools_exact_13_instructions_clean_and_guards_enforced() {
     let svc = AxonMcpService::new_for_test(ws.path());
 
     let names = svc.list_tool_names();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 26);
     assert!(names.contains(&"get_dropped_files"));
+    assert!(names.contains(&"code_outline"));
+    assert!(names.contains(&"batch_search"));
+    assert!(names.contains(&"project_bootstrap"));
+    assert!(names.contains(&"edit_and_verify"));
+    assert!(names.contains(&"update_progress"));
+    assert!(names.contains(&"ask_user_choice"));
     assert!(names.contains(&"phone_adb_status"));
     assert!(names.contains(&"read_dropped_file"));
     assert!(names.contains(&"phone_screen"));

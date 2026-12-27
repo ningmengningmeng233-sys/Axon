@@ -101,14 +101,14 @@ pub struct BootstrapGitSummary {
     pub is_repo: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub dirty_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapTreeEntry {
     pub path: String,
-    pub kind: &'static str,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1433,6 +1433,15 @@ fn extract_json_outline(lines: &[&str]) -> Vec<OutlineSymbol> {
                         }
                     }
                     let _ = stack.pop();
+                    if let Some(pk) = active_keys.last() {
+                        if pk.parent_depth == stack.len() {
+                            if let Some(finished) = active_keys.pop() {
+                                if let Some(sym) = out.get_mut(finished.sym_idx) {
+                                    sym.end_line = line_no.max(sym.start_line);
+                                }
+                            }
+                        }
+                    }
                 }
                 b',' => {
                     while let Some(pk) = active_keys.last() {
@@ -1641,7 +1650,7 @@ fn collect_bootstrap_tree_2level(
         if ft.is_dir() {
             out.push(BootstrapTreeEntry {
                 path: format!("{}/", rel_str.trim_end_matches('/')),
-                kind: "dir",
+                kind: "dir".to_string(),
             });
             if depth + 1 < max_depth {
                 collect_bootstrap_tree_2level(
@@ -1660,7 +1669,7 @@ fn collect_bootstrap_tree_2level(
         } else if ft.is_file() {
             out.push(BootstrapTreeEntry {
                 path: rel_str,
-                kind: "file",
+                kind: "file".to_string(),
             });
         }
     }

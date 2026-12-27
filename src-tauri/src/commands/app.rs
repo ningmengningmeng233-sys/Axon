@@ -53,6 +53,7 @@ pub fn save_settings(
         custom_tunnel_server,
         custom_tunnel_config,
         cf_named_tunnel,
+        cloudflare_protocol,
         auto_connect,
         show_ball,
         daily_budget_amount,
@@ -167,6 +168,14 @@ pub fn save_settings(
         }
         if let Some(v) = cf_named_tunnel {
             cfg.cf_named_tunnel = v;
+        }
+        if let Some(proto) = cloudflare_protocol {
+            let norm = crate::config::model::normalize_cloudflare_protocol(Some(&proto));
+            cfg.cloudflare_protocol = if norm == "http2" {
+                Some("http2".to_string())
+            } else {
+                None
+            };
         }
         if let Some(v) = auto_connect {
             cfg.auto_connect = v;

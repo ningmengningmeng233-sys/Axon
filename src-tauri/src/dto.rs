@@ -172,6 +172,8 @@ pub struct SaveSettingsPayload {
     pub custom_tunnel_server: Option<String>,
     pub custom_tunnel_config: Option<PathBuf>,
     pub cf_named_tunnel: Option<bool>,
+    #[serde(default)]
+    pub cloudflare_protocol: Option<String>,
     pub auto_connect: Option<bool>,
     pub show_ball: Option<bool>,
     pub daily_budget_amount: Option<u32>,

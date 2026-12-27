@@ -766,6 +766,7 @@ export function initHubWizard(opts: {
         toast((await ipc.registerGeminiExtensionHost(br, idVal)).message);
       })),
       ...(ids.length > 0 ? [el('div', 'k5', `已绑定扩展 ID：${ids.join('、')}`)] : []),
+      el('div', 'k5', '外部扩展（如 MCP-SuperAssistant-G）可直接填写上方 /mcp 网址，无需额外配置。'),
     ));
   };
 

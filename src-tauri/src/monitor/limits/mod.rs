@@ -1195,6 +1195,7 @@ pub async fn refresh_all_limits_with_plans(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn refresh_all_limits_with_proxy_plan(
     stored: &HashMap<String, StoredLimitCredential>,

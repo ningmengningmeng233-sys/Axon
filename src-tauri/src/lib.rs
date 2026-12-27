@@ -1,3 +1,7 @@
+#[cfg(all(windows, test))]
+#[link(name = "resource", kind = "static", modifiers = "+whole-archive")]
+extern "C" {}
+
 pub mod config;
 pub mod crash_guard;
 pub mod diagnostics;

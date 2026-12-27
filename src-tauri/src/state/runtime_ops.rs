@@ -306,6 +306,7 @@ impl AppRuntimeState {
                     cfg.proxy_mode,
                     Arc::clone(&self.driver),
                 )
+                .with_protocol(cfg.cloudflare_protocol)
                 .with_log_vault(Arc::new(self.log_vault.clone())),
             ),
             TunnelKind::Tailscale => Box::new(TailscaleFunnelProvider::new()),
