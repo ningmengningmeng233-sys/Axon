@@ -272,6 +272,20 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn normalize_macos_os_alias(p: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(s) = p.to_str() {
+            for prefix in ["/var/", "/tmp/", "/etc/"] {
+                if s.starts_with(prefix) || s == &prefix[..prefix.len() - 1] {
+                    return PathBuf::from(format!("/private{}", s));
+                }
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 impl PathGuard {
     pub fn new(workspace_root: &Path) -> Result<Self, AppError> {
         let canonical = fs::canonicalize(workspace_root)
@@ -380,14 +394,14 @@ impl PathGuard {
     }
 
     pub fn extra_for(&self, raw: &str) -> Option<Arc<Self>> {
-        let p = Path::new(raw.trim());
+        let p = normalize_macos_os_alias(Path::new(raw.trim()));
         if !p.is_absolute() { return None; }
-        self.extras.iter().find(|g| path_starts_with_ci(p, g.canonical_root())).cloned()
+        self.extras.iter().find(|g| path_starts_with_ci(&p, g.canonical_root())).cloned()
     }
 
     pub fn matches_root(&self, raw: &str) -> bool {
-        let path = Path::new(raw.trim());
-        path.is_absolute() && paths_equal_ci(path, self.canonical_root())
+        let path = normalize_macos_os_alias(Path::new(raw.trim()));
+        path.is_absolute() && paths_equal_ci(&path, self.canonical_root())
             && !raw.trim().starts_with(r"\\") && !raw.trim().starts_with("//")
     }
 
@@ -543,7 +557,7 @@ impl PathGuard {
 
         let input_path = Path::new(raw_input);
         let lexical_candidate = if input_path.is_absolute() {
-            normalize_lexical_checked(input_path)
+            normalize_lexical_checked(&normalize_macos_os_alias(input_path))
         } else {
             normalize_lexical_checked(&self.display_root.join(input_path))
         };
