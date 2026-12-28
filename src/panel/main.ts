@@ -82,7 +82,7 @@ function initPanelUi(): void {
     appearanceCtrl.syncBallToggle(cfg.show_ball);
     appearanceCtrl.syncBallSize(cfg.ball_size);
 
-    const appVer = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.3.0';
+    const appVer = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.4.0';
     const verText = snap.is_portable ? `智枢 v${appVer}（绿色便携）` : `智枢 v${appVer}`;
     setTxt('ver-label', verText);
     setTxt('sidebar-ver-label', verText);

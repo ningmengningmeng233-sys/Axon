@@ -906,3 +906,182 @@ fn create_test_release_zip(work_parent: &Path, exe_bytes: &[u8]) -> Vec<u8> {
     let _ = work_parent;
     build_stored_zip_bytes(&[("智枢/portable.flag", b""), ("智枢/Axon.exe", exe_bytes)])
 }
+
+#[tokio::test]
+async fn github_release_fallback_notifies_without_auto_apply_and_refuses_unsigned_swap() {
+    let sb = PortableSandbox::new();
+    let (_kp, pub32) = gen_test_keypair();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let release_json = serde_json::json!({
+        "tag_name": "v2.4.0",
+        "name": "智枢 v2.4.0",
+        "body": "新增双通道智能更新提醒与上游引擎同步",
+        "html_url": "https://github.com/ningmengningmeng233-sys/Axon/releases/tag/v2.4.0",
+        "draft": false,
+        "prerelease": false
+    })
+    .to_string();
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = release_json.clone().into_bytes();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.contains("/latest.json") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let gh_url = format!("{}/releases/latest", base_url);
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.3.0",
+        pub32,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    )
+    .with_github_releases_urls(gh_url.clone(), gh_url);
+
+    let st = mgr
+        .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+        .await
+        .expect("GitHub Releases fallback should notify on 404 latest.json");
+    assert_eq!(st.state, UpdateStateKind::Available);
+    assert_eq!(st.latest_version.as_deref(), Some("2.4.0"));
+    assert!(!st.can_auto_apply, "GitHub Release fallback must be remind-only");
+    assert!(st.download_url.is_none());
+    assert!(st.sha256.is_none());
+    assert_eq!(
+        st.release_url.as_deref(),
+        Some("https://github.com/ningmengningmeng233-sys/Axon/releases/tag/v2.4.0")
+    );
+
+    // Unsigned GitHub Release MUST NEVER trigger binary replacement!
+    let swap_res = mgr
+        .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+        .await;
+    assert!(
+        swap_res.is_err(),
+        "download_verify_and_swap must refuse unsigned GitHub Release fallback"
+    );
+    sb.assert_old_exe_and_data_intact();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn signature_tampering_never_falls_back_to_github_releases() {
+    let sb = PortableSandbox::new();
+    let (kp, _pub32) = gen_test_keypair();
+    let (_wrong_kp, wrong_pub32) = gen_test_keypair();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let tampered_manifest = build_manifest_json_for_url(
+        &kp,
+        "2.4.0",
+        &format!("{}/pkg.zip", base_url),
+        &"a".repeat(64),
+        1024,
+        "zip",
+    );
+    let release_json = serde_json::json!({
+        "tag_name": "v2.4.0",
+        "name": "智枢 v2.4.0",
+        "body": "should never be used after signature tamper",
+        "html_url": "https://github.com/ningmengningmeng233-sys/Axon/releases/tag/v2.4.0",
+        "draft": false,
+        "prerelease": false
+    })
+    .to_string();
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let m_body = tampered_manifest.clone().into_bytes();
+            let g_body = release_json.clone().into_bytes();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let body = if head.contains("/latest.json") { m_body } else { g_body };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let gh_url = format!("{}/releases/latest", base_url);
+    let mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.3.0",
+        wrong_pub32,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    )
+    .with_github_releases_urls(gh_url.clone(), gh_url);
+
+    let err = mgr
+        .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+        .await
+        .expect_err("signature failure must fail closed without falling back to unsigned release");
+    assert!(matches!(err, crate::AppError::Security(_)));
+    assert_eq!(mgr.status().state, UpdateStateKind::Error);
+    srv.abort();
+}
+
+#[test]
+fn github_release_parser_rejects_draft_prerelease_and_untrusted_html_url() {
+    use super::manifest::{parse_github_release_json, ManifestError};
+
+    let draft = r#"{"tag_name":"v2.4.0","html_url":"https://github.com/ningmengningmeng233-sys/Axon/releases/tag/v2.4.0","draft":true,"prerelease":false}"#;
+    assert!(matches!(
+        parse_github_release_json(draft, false),
+        Err(ManifestError::InvalidSchema(_))
+    ));
+
+    let pre = r#"{"tag_name":"v2.4.0-rc1","html_url":"https://github.com/ningmengningmeng233-sys/Axon/releases/tag/v2.4.0-rc1","draft":false,"prerelease":true}"#;
+    assert!(matches!(
+        parse_github_release_json(pre, false),
+        Err(ManifestError::InvalidSchema(_))
+    ));
+
+    let evil_url = r#"{"tag_name":"v2.4.0","html_url":"https://evil.example.com/phish","draft":false,"prerelease":false}"#;
+    assert!(matches!(
+        parse_github_release_json(evil_url, false),
+        Err(ManifestError::InsecureUrl(_))
+    ));
+
+    let ok = r###"{"tag_name":"v2.4.0","name":"智枢 v2.4.0","body":"## 更新亮点\n- 修复问题","html_url":"https://github.com/ningmengningmeng233-sys/Axon/releases/tag/v2.4.0","draft":false,"prerelease":false}"###;
+    let parsed = parse_github_release_json(ok, false).expect("trusted release parses");
+    assert_eq!(parsed.version_str, "2.4.0");
+    assert!(parsed.notes.contains("智枢 v2.4.0"));
+}

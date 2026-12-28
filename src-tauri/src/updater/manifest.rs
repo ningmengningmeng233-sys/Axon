@@ -15,19 +15,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 
-#[cfg(feature = "personal-gateways")]
 pub const DEFAULT_MANIFEST_PRIMARY_URL: &str =
     "https://raw.githubusercontent.com/ningmengningmeng233-sys/Axon-releases/main/latest.json";
-#[cfg(not(feature = "personal-gateways"))]
-pub const DEFAULT_MANIFEST_PRIMARY_URL: &str =
-    "https://raw.githubusercontent.com/axon-hub/Axon-releases/main/latest.json";
 
-#[cfg(feature = "personal-gateways")]
 pub const DEFAULT_MANIFEST_FALLBACK_URL: &str =
     "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/latest/download/latest.json";
-#[cfg(not(feature = "personal-gateways"))]
-pub const DEFAULT_MANIFEST_FALLBACK_URL: &str =
-    "https://github.com/axon-hub/Axon-releases/releases/latest/download/latest.json";
+
+pub const DEFAULT_GITHUB_RELEASES_API_PRIMARY: &str =
+    "https://api.github.com/repos/ningmengningmeng233-sys/Axon/releases/latest";
+
+pub const DEFAULT_GITHUB_RELEASES_API_FALLBACK: &str =
+    "https://api.github.com/repos/ningmengningmeng233-sys/Axon-releases/releases/latest";
+
+pub const DEFAULT_GITHUB_RELEASES_PAGE_URL: &str =
+    "https://github.com/ningmengningmeng233-sys/Axon/releases/latest";
+
+const TRUSTED_GITHUB_RELEASE_URL_PREFIX: &str = "https://github.com/ningmengningmeng233-sys/";
 
 pub const UPDATE_MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPDATE_MANIFEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -173,6 +176,127 @@ pub fn resolve_manifest_urls(allow_loopback_http: bool) -> (String, String) {
         .unwrap_or_else(|| DEFAULT_MANIFEST_FALLBACK_URL.to_string());
 
     (primary, fallback)
+}
+
+pub fn resolve_github_releases_urls(allow_loopback_http: bool) -> (String, String) {
+    let env_primary = if ALLOW_LOOPBACK_HTTP_DEFAULT {
+        std::env::var("AXON_UPDATE_RELEASES_API_URL").ok()
+    } else {
+        std::env::var("AXON_UPDATE_RELEASES_API_URL")
+            .ok()
+            .filter(|u| sanitize_fetch_url(u, false).is_some())
+    };
+    let env_fallback = if ALLOW_LOOPBACK_HTTP_DEFAULT {
+        std::env::var("AXON_UPDATE_RELEASES_API_FALLBACK_URL").ok()
+    } else {
+        std::env::var("AXON_UPDATE_RELEASES_API_FALLBACK_URL")
+            .ok()
+            .filter(|u| sanitize_fetch_url(u, false).is_some())
+    };
+
+    let primary = env_primary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|u| sanitize_fetch_url(u, allow_loopback_http))
+        .unwrap_or_else(|| DEFAULT_GITHUB_RELEASES_API_PRIMARY.to_string());
+
+    let fallback = env_fallback
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|u| sanitize_fetch_url(u, allow_loopback_http))
+        .unwrap_or_else(|| DEFAULT_GITHUB_RELEASES_API_FALLBACK.to_string());
+
+    (primary, fallback)
+}
+
+/// 仅用于提醒的 GitHub Release 元数据（严禁触发未签名自动替换）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubReleaseInfo {
+    pub version: semver::Version,
+    pub version_str: String,
+    pub html_url: String,
+    pub notes: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGitHubRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+pub fn sanitize_github_release_html_url(raw: &str, allow_loopback_http: bool) -> Option<String> {
+    let clean = sanitize_fetch_url(raw, allow_loopback_http)?;
+    if allow_loopback_http && is_loopback_url(&clean) {
+        return Some(clean);
+    }
+    if clean
+        .to_ascii_lowercase()
+        .starts_with(&TRUSTED_GITHUB_RELEASE_URL_PREFIX.to_ascii_lowercase())
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+pub fn parse_github_release_json(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<GitHubReleaseInfo, ManifestError> {
+    if raw.len() > UPDATE_MANIFEST_MAX_BYTES {
+        return Err(ManifestError::TooLarge);
+    }
+    let parsed: RawGitHubRelease =
+        serde_json::from_str(raw).map_err(|e| ManifestError::InvalidJson(e.to_string()))?;
+    if parsed.draft || parsed.prerelease {
+        return Err(ManifestError::InvalidSchema(
+            "跳过草稿或预发布版本".into(),
+        ));
+    }
+    let version = parse_semver_lenient(&parsed.tag_name)
+        .map_err(|e| ManifestError::InvalidSchema(format!("tag_name 无效: {}", e)))?;
+    let version_str = version.to_string();
+    let html_url = sanitize_github_release_html_url(&parsed.html_url, allow_loopback_http)
+        .ok_or_else(|| {
+            ManifestError::InsecureUrl(format!("发行页地址不在受信任仓库范围: {}", parsed.html_url))
+        })?;
+
+    let title = parsed.name.unwrap_or_default();
+    let body_first_line = parsed
+        .body
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim_start_matches('-').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let combined = match (title.trim().is_empty(), body_first_line.is_empty()) {
+        (false, false) if !body_first_line.starts_with(title.trim()) => {
+            format!("{} — {}", title.trim(), body_first_line)
+        }
+        (false, _) => title.trim().to_string(),
+        (true, false) => body_first_line,
+        (true, true) => String::new(),
+    };
+
+    Ok(GitHubReleaseInfo {
+        version,
+        version_str,
+        html_url,
+        notes: sanitize_notes(&combined, 280),
+    })
 }
 
 pub fn normalize_sha256_hex(raw: &str) -> Result<String, String> {
@@ -456,6 +580,134 @@ pub async fn fetch_verified_manifest_from_urls(
 
     if let Some(sig_err) = saw_signature_err {
         return Err(sig_err);
+    }
+    Err(last_err)
+}
+
+async fn send_github_release_get_once(
+    url: &str,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Response, (reqwest::Error, bool)> {
+    let via_proxy = proxy_url.is_some();
+    let connect_timeout = UPDATE_MANIFEST_CONNECT_TIMEOUT.min(timeout);
+    let client = match build_probe_http_client(proxy_url, connect_timeout, timeout) {
+        Ok(c) => c,
+        Err(_msg) => {
+            let dummy_err = reqwest::Client::new()
+                .get("http://256.256.256.256")
+                .build()
+                .unwrap_err();
+            return Err((dummy_err, via_proxy));
+        }
+    };
+    client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "Axon-Updater/2.4")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| (e, via_proxy))
+}
+
+async fn fetch_single_github_release_url(
+    url: &str,
+    proxy_mode: &ProxyMode,
+    allow_loopback_http: bool,
+    timeout: Duration,
+) -> Result<GitHubReleaseInfo, ManifestError> {
+    let clean_url = sanitize_fetch_url(url, allow_loopback_http)
+        .ok_or_else(|| ManifestError::InsecureUrl(format!("不安全的发行接口地址: {}", url)))?;
+
+    let target_is_loopback = is_loopback_url(&clean_url);
+    let plan = if target_is_loopback {
+        ProbeProxyPlan::DirectOnly
+    } else {
+        resolve_probe_proxy_plan_async(proxy_mode).await
+    };
+
+    if let ProbeProxyPlan::BlockedExternal(ref cfg_err) = plan {
+        return Err(ManifestError::Network(cfg_err.user_message()));
+    }
+
+    let first_proxy = plan.active_proxy_url();
+    if let Some(px) = first_proxy {
+        if let Err(msg) = build_probe_http_client(
+            Some(px),
+            UPDATE_MANIFEST_CONNECT_TIMEOUT.min(timeout),
+            timeout,
+        ) {
+            return Err(ManifestError::Network(msg));
+        }
+    }
+
+    let resp = match send_github_release_get_once(&clean_url, first_proxy, timeout).await {
+        Ok(r) => r,
+        Err((err, via_proxy)) => {
+            let kind = classify_reqwest_probe_error(&err, via_proxy);
+            if should_allow_auto_direct_fallback(&plan, target_is_loopback, "GET", kind) {
+                send_github_release_get_once(&clean_url, None, timeout)
+                    .await
+                    .map_err(|(e2, _)| ManifestError::Network(e2.to_string()))?
+            } else {
+                return Err(ManifestError::Network(err.to_string()));
+            }
+        }
+    };
+
+    if !resp.status().is_success() {
+        return Err(ManifestError::Network(format!(
+            "HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > UPDATE_MANIFEST_MAX_BYTES {
+            return Err(ManifestError::TooLarge);
+        }
+    }
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| ManifestError::Network(e.to_string()))?;
+        if buf.len().saturating_add(chunk.len()) > UPDATE_MANIFEST_MAX_BYTES {
+            return Err(ManifestError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    let raw =
+        String::from_utf8(buf).map_err(|e| ManifestError::InvalidJson(e.to_string()))?;
+    parse_github_release_json(&raw, allow_loopback_http)
+}
+
+/// 仅提醒兜底：按主源 -> 备源拉取官方 GitHub Releases 最新版本信息（绝不用于自动替换二进制）。
+pub async fn fetch_github_latest_release_from_urls(
+    urls: &[&str],
+    proxy_mode: &ProxyMode,
+    allow_loopback_http: bool,
+    timeout: Duration,
+) -> Result<GitHubReleaseInfo, ManifestError> {
+    let mut last_err = ManifestError::Network("未配置 GitHub 发行检查源".into());
+    for (idx, raw_url) in urls.iter().enumerate() {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if idx > 0 && urls[..idx].iter().any(|prev| prev.trim() == trimmed) {
+            continue;
+        }
+        let attempt = tokio::time::timeout(
+            timeout,
+            fetch_single_github_release_url(trimmed, proxy_mode, allow_loopback_http, timeout),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(info)) => return Ok(info),
+            Ok(Err(err)) => last_err = err,
+            Err(_) => last_err = ManifestError::Network("连接 GitHub 发行源超时（5s）".into()),
+        }
     }
     Err(last_err)
 }

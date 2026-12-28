@@ -81,8 +81,21 @@ function renderUpdateBanner(status: UpdateStatusDto): void {
     const note = briefNotes(status.notes);
     if (note) textWrap.append(mk('span', 'update-banner-note', note));
     const acts = mk('div', 'update-banner-actions');
+    const relUrl = typeof status.release_url === 'string' && /^https:\/\/github\.com\//i.test(status.release_url)
+      ? status.release_url
+      : null;
+    if (status.can_auto_apply === false && relUrl) {
+      acts.append(
+        domBtn('micro-btn b2', '前往下载新版', () => {
+          void ipc.openExternalUrl(relUrl).catch((e) => toast(formatIpcError(e)));
+        }),
+      );
+    } else {
+      acts.append(
+        domBtn('micro-btn b2', st.busyApply ? '正在升级…' : '一键升级', () => void runApplyUpdate(), st.busyApply),
+      );
+    }
     acts.append(
-      domBtn('micro-btn b2', st.busyApply ? '正在升级…' : '一键升级', () => void runApplyUpdate(), st.busyApply),
       domBtn('micro-btn', '稍后', () => {
         if (rawVer) saveDismissedVer(rawVer);
         st.bypassDismiss = false;

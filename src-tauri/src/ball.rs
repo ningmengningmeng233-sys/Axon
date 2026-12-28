@@ -389,6 +389,14 @@ pub fn build_ball_menu_state_from_tunnel(
         mode_hint: "home".to_string(),
         appearance: cfg.appearance.clone(),
         theme: cfg.normalized_theme(),
+        available_update_version: {
+            let upd = state.updater.status();
+            if upd.state == crate::updater::UpdateStateKind::Available {
+                upd.latest_version
+            } else {
+                None
+            }
+        },
     }
 }
 

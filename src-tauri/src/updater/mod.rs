@@ -11,9 +11,10 @@ use crate::log_vault::LogVault;
 use crate::remote_config::parse_semver_lenient;
 use crate::AppError;
 use manifest::{
-    fetch_verified_manifest_from_urls, resolve_manifest_public_key, resolve_manifest_urls,
+    fetch_github_latest_release_from_urls, fetch_verified_manifest_from_urls,
+    resolve_github_releases_urls, resolve_manifest_public_key, resolve_manifest_urls,
     ManifestError, VerifiedUpdateTarget, ALLOW_LOOPBACK_HTTP_DEFAULT,
-    UPDATE_MANIFEST_FETCH_TIMEOUT,
+    DEFAULT_GITHUB_RELEASES_PAGE_URL, UPDATE_MANIFEST_FETCH_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,10 @@ pub struct UpdateStatusDto {
     pub progress_pct: Option<u8>,
     pub error: Option<String>,
     pub last_checked_unix: Option<u64>,
+    #[serde(default)]
+    pub can_auto_apply: bool,
+    #[serde(default)]
+    pub release_url: Option<String>,
 }
 
 impl UpdateStatusDto {
@@ -67,6 +72,8 @@ impl UpdateStatusDto {
             progress_pct: None,
             error: None,
             last_checked_unix: None,
+            can_auto_apply: false,
+            release_url: None,
         }
     }
 }
@@ -82,6 +89,8 @@ pub struct UpdateManager {
     pubkey: [u8; 32],
     primary_url: String,
     fallback_url: String,
+    github_api_primary_url: String,
+    github_api_fallback_url: String,
     allow_loopback_http: bool,
     fetch_timeout: Duration,
     download_timeout: Duration,
@@ -93,12 +102,16 @@ impl UpdateManager {
     pub fn new_for_app(target_exe: Option<PathBuf>) -> Self {
         let allow_loopback = ALLOW_LOOPBACK_HTTP_DEFAULT;
         let (primary_url, fallback_url) = resolve_manifest_urls(allow_loopback);
+        let (github_api_primary_url, github_api_fallback_url) =
+            resolve_github_releases_urls(allow_loopback);
         let current_version = env!("CARGO_PKG_VERSION").to_string();
         Self {
             target_exe,
             pubkey: resolve_manifest_public_key(),
             primary_url,
             fallback_url,
+            github_api_primary_url,
+            github_api_fallback_url,
             allow_loopback_http: allow_loopback,
             fetch_timeout: UPDATE_MANIFEST_FETCH_TIMEOUT,
             download_timeout: DEFAULT_DOWNLOAD_TIMEOUT,
@@ -133,6 +146,8 @@ impl UpdateManager {
             pubkey,
             primary_url,
             fallback_url,
+            github_api_primary_url: String::new(),
+            github_api_fallback_url: String::new(),
             allow_loopback_http,
             fetch_timeout,
             download_timeout,
@@ -142,6 +157,13 @@ impl UpdateManager {
             }),
             op_lock: AsyncMutex::new(()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_github_releases_urls(mut self, primary: String, fallback: String) -> Self {
+        self.github_api_primary_url = primary;
+        self.github_api_fallback_url = fallback;
+        self
     }
 
     pub fn status(&self) -> UpdateStatusDto {
@@ -310,11 +332,15 @@ impl UpdateManager {
                         inner.status.sha256 = Some(target.sha256.clone());
                         inner.status.progress_pct = None;
                         inner.status.error = None;
+                        inner.status.release_url =
+                            Some(DEFAULT_GITHUB_RELEASES_PAGE_URL.to_string());
                         if is_newer {
                             inner.status.state = UpdateStateKind::Available;
+                            inner.status.can_auto_apply = true;
                             inner.verified_target = Some(target);
                         } else {
                             inner.status.state = UpdateStateKind::UpToDate;
+                            inner.status.can_auto_apply = false;
                             inner.verified_target = None;
                         }
                     },
@@ -323,6 +349,52 @@ impl UpdateManager {
                 Ok(next)
             }
             Err(err) => {
+                // 安全红线：若签名校验失败或清单地址不安全，严禁降级到未签名 GitHub Releases！
+                let security_block =
+                    matches!(err, ManifestError::Signature(_) | ManifestError::InsecureUrl(_));
+                if !security_block
+                    && (!self.github_api_primary_url.trim().is_empty()
+                        || !self.github_api_fallback_url.trim().is_empty())
+                {
+                    let gh_urls = [
+                        self.github_api_primary_url.as_str(),
+                        self.github_api_fallback_url.as_str(),
+                    ];
+                    if let Ok(rel) = fetch_github_latest_release_from_urls(
+                        &gh_urls,
+                        proxy_mode,
+                        self.allow_loopback_http,
+                        self.fetch_timeout,
+                    )
+                    .await
+                    {
+                        let is_newer = rel.version > cur_ver;
+                        let next = self.update_status(
+                            |inner| {
+                                inner.status.last_checked_unix = Some(now_unix);
+                                inner.status.latest_version = Some(rel.version_str.clone());
+                                inner.status.notes =
+                                    (!rel.notes.is_empty()).then(|| rel.notes.clone());
+                                // 仅提醒模式：严禁下发 download_url/sha256 或写入 verified_target
+                                inner.status.download_url = None;
+                                inner.status.sha256 = None;
+                                inner.status.can_auto_apply = false;
+                                inner.status.release_url = Some(rel.html_url.clone());
+                                inner.status.progress_pct = None;
+                                inner.status.error = None;
+                                inner.verified_target = None;
+                                inner.status.state = if is_newer {
+                                    UpdateStateKind::Available
+                                } else {
+                                    UpdateStateKind::UpToDate
+                                };
+                            },
+                            &mut on_emit,
+                        );
+                        return Ok(next);
+                    }
+                }
+
                 if matches!(err, ManifestError::Signature(_)) {
                     if let Some(lv) = log_vault {
                         lv.emit_log(
@@ -338,6 +410,7 @@ impl UpdateManager {
                         |inner| {
                             inner.verified_target = None;
                             inner.status.state = UpdateStateKind::Idle;
+                            inner.status.can_auto_apply = false;
                             inner.status.error = None;
                             inner.status.progress_pct = None;
                             inner.status.last_checked_unix = Some(now_unix);
@@ -352,6 +425,7 @@ impl UpdateManager {
                     |inner| {
                         inner.verified_target = None;
                         inner.status.state = UpdateStateKind::Error;
+                        inner.status.can_auto_apply = false;
                         inner.status.error = Some(msg.clone());
                         inner.status.progress_pct = None;
                         inner.status.last_checked_unix = Some(now_unix);

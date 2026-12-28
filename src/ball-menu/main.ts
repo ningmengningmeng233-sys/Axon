@@ -25,6 +25,7 @@ import type {
   BallServiceLight,
   DroppedFileItem,
   HubSnapshot,
+  UpdateStatusDto,
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 
@@ -535,8 +536,26 @@ function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean, tunnelR
   }
 }
 
+function renderUpdatePill(ver?: string | null): void {
+  const pill = $('bmUpdatePill');
+  if (!pill) return;
+  const clean = String(ver ?? '').trim().replace(/^[vV]/, '');
+  if (!clean) {
+    pill.hidden = true;
+    pill.replaceChildren();
+    return;
+  }
+  const dot = document.createElement('span');
+  dot.className = 'bm-upd-dot';
+  const txt = document.createElement('span');
+  txt.textContent = `发现新版本 v${clean} · 查看`;
+  pill.replaceChildren(dot, txt);
+  pill.hidden = false;
+}
+
 function renderState(st: BallMenuState): void {
   currentState = st;
+  renderUpdatePill(st.available_update_version);
   currentSkin = normalizeOrbSkin(st.skin);
   currentSize = st.ball_size === 'sm' || st.ball_size === 'lg' ? st.ball_size : 'md';
   syncSizeButtons();
@@ -729,6 +748,11 @@ function init(): void {
     .catch(() => {});
   listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
     applyAppearanceToDocument(p.appearance, p.theme, document);
+  })
+    .then((u) => unlisteners.push(u))
+    .catch(() => {});
+  listenEvent<UpdateStatusDto>(TAURI_EVENTS.UPDATE_STATUS, (u) => {
+    renderUpdatePill(u?.state === 'available' ? u.latest_version : null);
   })
     .then((u) => unlisteners.push(u))
     .catch(() => {});

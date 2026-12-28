@@ -762,12 +762,23 @@ pub async fn check_app_update(
         return Ok(state.updater.status());
     }
     let app_emit = app.clone();
-    state
+    let res = state
         .updater
         .check_for_update(is_manual, &proxy_mode, Some(&state.log_vault), move |st| {
             let _ = app_emit.emit(EVENT_UPDATE_STATUS, st);
         })
-        .await
+        .await;
+    if let Ok(ref st) = res {
+        if st.state == crate::updater::UpdateStateKind::Available {
+            let ts = state.tunnel_manager.state();
+            crate::bootstrap::menu::refresh_tray_update_hint(
+                &app,
+                &ts,
+                st.latest_version.as_deref(),
+            );
+        }
+    }
+    res
 }
 
 pub async fn apply_app_update(

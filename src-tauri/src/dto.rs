@@ -270,4 +270,6 @@ pub struct BallMenuState {
     pub mode_hint: String,
     pub appearance: AppearanceConfig,
     pub theme: String,
+    #[serde(default)]
+    pub available_update_version: Option<String>,
 }

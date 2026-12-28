@@ -139,6 +139,23 @@ pub fn tray_tooltip_for_tunnel(locale: UiLocale, state: &crate::tunnel::TunnelSt
     }
 }
 
+/// Appends an optional available-update hint onto the localized system tray tooltip.
+pub fn tray_tooltip_with_update(
+    locale: UiLocale,
+    state: &crate::tunnel::TunnelState,
+    latest_version: Option<&str>,
+) -> String {
+    let base = tray_tooltip_for_tunnel(locale, state);
+    let Some(ver) = latest_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base;
+    };
+    let clean = ver.trim_start_matches(['v', 'V']);
+    match locale {
+        UiLocale::ZhCn => format!("{} · 发现新版本 v{}", base, clean),
+        UiLocale::En => format!("{} · Update v{} available", base, clean),
+    }
+}
+
 /// All 6 desktop window labels managed by the Tauri app.
 pub const WINDOW_LABELS: [&str; 6] = [
     "main",

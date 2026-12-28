@@ -1,5 +1,6 @@
 use crate::i18n::{
-    current_locale, tray_labels, tray_tooltip_for_tunnel, window_title, UiLocale, WINDOW_LABELS,
+    current_locale, tray_labels, tray_tooltip_for_tunnel, tray_tooltip_with_update, window_title,
+    UiLocale, WINDOW_LABELS,
 };
 use crate::tunnel::TunnelState;
 use crate::windows::{embedded_app_icon, toggle_main_panel};
@@ -85,6 +86,22 @@ pub(crate) fn refresh_system_tray_locale(
             let _ = tray.set_menu(Some(menu));
         }
         let _ = tray.set_tooltip(Some(tray_tooltip_for_tunnel(locale, tunnel_state)));
+    }
+}
+
+/// Live-updates the system tray tooltip with an optional new-version badge.
+pub(crate) fn refresh_tray_update_hint(
+    app: &AppHandle,
+    tunnel_state: &TunnelState,
+    latest_version: Option<&str>,
+) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let locale = current_locale();
+        let _ = tray.set_tooltip(Some(tray_tooltip_with_update(
+            locale,
+            tunnel_state,
+            latest_version,
+        )));
     }
 }
 

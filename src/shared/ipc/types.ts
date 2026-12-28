@@ -48,6 +48,8 @@ export interface UpdateStatusDto {
   progress_pct?: number | null;
   error?: string | null;
   last_checked_unix?: number | null;
+  can_auto_apply?: boolean;
+  release_url?: string | null;
 }
 
 export interface StealthConfig {
@@ -1422,6 +1424,7 @@ export interface BallMenuState {
   mode_hint?: 'home' | 'drop' | 'qr' | string;
   appearance: AppearanceConfig;
   theme: ThemeMode;
+  available_update_version?: string | null;
 }
 
 export interface TaskCompletedEvent {

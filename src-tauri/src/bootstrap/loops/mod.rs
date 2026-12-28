@@ -3,6 +3,7 @@ mod monitor;
 mod remote_config;
 mod server_bind;
 mod smart_avoid;
+mod update_check;
 
 pub(super) use server_bind::ServerBindOptions;
 
@@ -22,6 +23,7 @@ pub(super) fn spawn_all(
     server_bind::spawn_native_control_plane(handle.clone(), Arc::clone(&state), stop_rx.clone());
     server_bind::spawn_server_bind(handle.clone(), Arc::clone(&state), bind_opts, stop_rx.clone());
     remote_config::spawn(handle.clone(), Arc::clone(&state), stop_rx.clone());
+    update_check::spawn(handle.clone(), Arc::clone(&state), stop_rx.clone());
     monitor::spawn(handle.clone(), Arc::clone(&state), stop_rx.clone());
     fullscreen::spawn(handle.clone(), Arc::clone(&state), stop_rx.clone());
     smart_avoid::spawn(handle, state, stop_rx);
@@ -70,6 +72,7 @@ mod tests {
     use super::remote_config::run_remote_config_loop;
     use super::server_bind::run_bind_with_backoff;
     use super::smart_avoid::{run_smart_avoid_loop, SmartAvoidPhase};
+    use super::update_check::run_update_check_loop;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -161,11 +164,33 @@ mod tests {
             }
         });
 
+        let upd_ticks = Arc::new(AtomicUsize::new(0));
+        let upd_ticks_c = Arc::clone(&upd_ticks);
+        let h_update = tokio::spawn({
+            let rx = stop_rx.clone();
+            async move {
+                run_update_check_loop(
+                    Duration::ZERO,
+                    Duration::from_secs(21_600),
+                    rx,
+                    || false,
+                    move || {
+                        let c = Arc::clone(&upd_ticks_c);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                        }
+                    },
+                )
+                .await;
+            }
+        });
+
         // Give every loop a brief moment to settle into its long sleep wait.
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(bind_attempts.load(Ordering::SeqCst), 1);
         assert_eq!(rc_ticks.load(Ordering::SeqCst), 1);
         assert_eq!(mon_ticks.load(Ordering::SeqCst), 1);
+        assert_eq!(upd_ticks.load(Ordering::SeqCst), 1);
 
         let started = Instant::now();
         broadcast_shutdown(&stop_tx);
@@ -177,6 +202,7 @@ mod tests {
             h_monitor.await.expect("monitor task panicked");
             h_fullscreen.await.expect("fullscreen task panicked");
             h_smart_avoid.await.expect("smart_avoid task panicked");
+            h_update.await.expect("update_check task panicked");
         })
         .await;
 
