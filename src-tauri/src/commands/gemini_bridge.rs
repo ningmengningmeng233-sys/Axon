@@ -57,8 +57,8 @@ pub fn register_gemini_extension_host(
     crate::native_host::register_gemini_extension_host(&browser, &extension_id)
 }
 
-pub fn open_gemini_extension_folder() -> Result<(), AppError> {
-    crate::native_host::open_gemini_extension_folder()
+pub async fn open_gemini_extension_folder() -> Result<(), AppError> {
+    super::spawn_blocking_ipc(crate::native_host::open_gemini_extension_folder).await
 }
 
 pub fn list_owner_notes(

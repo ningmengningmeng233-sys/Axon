@@ -494,6 +494,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     openingDreamSkin = true;
     void ipc.hubServiceAction('dreamskin-prism', 'start_local').then((r) => {
       if (r.ok) {
+        void routerCtrl.refreshHub();
         void ipc.openExternalUrl(r.url || 'http://127.0.0.1:17420').catch(fail);
       } else {
         toast('未检测到梦境换肤 Prism，请先安装或指定程序');

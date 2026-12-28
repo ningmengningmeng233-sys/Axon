@@ -198,12 +198,11 @@ pub async fn pick_workspace_folder(
     Ok(Some(outcome))
 }
 
-pub fn open_path_in_explorer(
+pub async fn open_path_in_explorer(
     app: AppHandle,
-    state: State<'_, Arc<AppRuntimeState>>,
+    state: Arc<AppRuntimeState>,
     target: String,
 ) -> Result<(), AppError> {
-    use tauri_plugin_opener::OpenerExt;
     let path: PathBuf = match target.as_str() {
         "logs" => state
             .paths
@@ -227,9 +226,13 @@ pub fn open_path_in_explorer(
             .clone()
             .ok_or_else(|| AppError::Io("尚未选择工作文件夹".into()))?,
     };
-    app.opener()
-        .open_path(path.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|e| AppError::Platform(e.to_string()))
+    spawn_blocking_ipc(move || {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_path(path.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))
+    })
+    .await
 }
 
 pub fn get_workspace_rules(

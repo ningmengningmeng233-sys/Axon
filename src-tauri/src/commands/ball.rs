@@ -697,8 +697,12 @@ pub fn run_ball_menu_action(
                         "url" => {
                             match validate_external_http_url(&item.target) {
                                 Ok(valid_url) => {
-                                    use tauri_plugin_opener::OpenerExt;
-                                    let _ = app.opener().open_url(&valid_url, None::<&str>);
+                                    let app_c = app.clone();
+                                    let url_c = valid_url.clone();
+                                    std::thread::spawn(move || {
+                                        use tauri_plugin_opener::OpenerExt;
+                                        let _ = app_c.opener().open_url(&url_c, None::<&str>);
+                                    });
                                     let _ = app.emit(
                                         EVENT_BALL_PROGRESS,
                                         BallProgressPayload {

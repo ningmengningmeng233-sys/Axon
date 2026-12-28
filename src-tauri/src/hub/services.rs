@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const AUTO_DETECT_CACHE_TTL: Duration = Duration::from_secs(60);
+const AUTO_DETECT_MISS_CACHE_TTL: Duration = Duration::from_secs(5);
 pub(crate) const SHALLOW_SCAN_MAX_DIRS: usize = 220;
 
 static AUTO_DETECT_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<PathBuf>)>>> =
@@ -43,8 +44,17 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
     let cache = AUTO_DETECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some((ts, cached)) = guard.get(&profile.id) {
-            if ts.elapsed() < AUTO_DETECT_CACHE_TTL {
-                return cached.clone();
+            let ttl = if cached.is_some() {
+                AUTO_DETECT_CACHE_TTL
+            } else {
+                AUTO_DETECT_MISS_CACHE_TTL
+            };
+            if ts.elapsed() < ttl {
+                match cached {
+                    Some(p) if p.exists() => return Some(p.clone()),
+                    None => return None,
+                    Some(_) => {}
+                }
             }
         }
     }
@@ -750,7 +760,16 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
             detail: None,
         });
     }
-    let Some(path) = auto_detect_service_path(profile) else {
+    let Some(path) = auto_detect_service_path(profile).or_else(|| {
+        let fresh = auto_detect_service_path_uncached(profile);
+        if let Some(ref found) = fresh {
+            let cache = AUTO_DETECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(profile.id.clone(), (Instant::now(), Some(found.clone())));
+            }
+        }
+        fresh
+    }) else {
         return Err(AppError::Config(format!(
             "还没找到「{}」的程序位置，请先点右侧「指定程序」选中它的 .exe、.py 或 .mjs 文件。",
             profile.name

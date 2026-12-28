@@ -705,12 +705,15 @@ pub fn copy_text_clipboard(text: String) -> Result<bool, AppError> {
     Ok(copy_text_to_clipboard_hidden(&text))
 }
 
-pub fn open_external_url(app: AppHandle, url: String) -> Result<(), AppError> {
+pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), AppError> {
     let safe_url = validate_external_http_url(&url)?;
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_url(&safe_url, None::<&str>)
-        .map_err(|e| AppError::Io(e.to_string()))
+    spawn_blocking_ipc(move || {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_url(&safe_url, None::<&str>)
+            .map_err(|e| AppError::Io(e.to_string()))
+    })
+    .await
 }
 
 pub async fn copy_portable_to_desktop_cmd(
