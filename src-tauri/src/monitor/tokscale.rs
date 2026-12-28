@@ -150,9 +150,10 @@ pub fn locate_tokscale_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -
     None
 }
 
-pub const PINNED_TOKSCALE_TAG: &str = "token-monitor-fe1a432f";
+pub const PINNED_TOKSCALE_TAG: &str = "token-monitor-cd0294aa";
 
-/// Pinned MIT release assets from Token-Monitor's fork (`Javis603/tokscale`, `v4.27.1+`, `token-monitor-fe1a432f`).
+/// Pinned MIT release assets from Token-Monitor's fork (`Javis603/tokscale`, `v4.27.1+`, `token-monitor-cd0294aa`:
+/// Antigravity desktop sync checkpoint + mtime fix & WorkBuddy duration tracking).
 pub fn tokscale_release_asset_for(
     os: &str,
     arch: &str,
@@ -162,38 +163,38 @@ pub fn tokscale_release_asset_for(
         ("windows", "x86_64") => Some((
             TAG,
             "tokscale-win32-x64.exe",
-            "9d401a548e9ce01b1818553d8e432121ec8c90b1d72866ae36c6db0b14b895b6",
+            "0d04c11f7cef1871675a4710372a3c5a0007a6bd1beb2ea172832367732d1bc0",
         )),
         ("windows", "aarch64") => Some((
             TAG,
             "tokscale-win32-arm64.exe",
-            "262dae62f20acaa1d041bfc5fd163ca5fc1063215f5ce4c1a43a42a4f80756f9",
+            "22fa3e6490eb0d34774d4bccfeff031aea631342e8e2271942ef0ecd61a7620f",
         )),
         ("macos", "aarch64") => Some((
             TAG,
             "tokscale-darwin-arm64",
-            "9187475e6573c6b5d910386f713377f72561ccffaf3248a90b08326c4e226203",
+            "443334976c4720583114c61d66e7b12e7769617692950eb96b4c96153bbbd702",
         )),
         ("macos", "x86_64") => Some((
             TAG,
             "tokscale-darwin-x64",
-            "a245539b87586d0086c1b99d1fa63272a4fda1b3f4b21676f93e6fcc8840457e",
+            "88f1fc9744d1a3ab5969de626c2575b0a77ebb017b9b89e6b271a40241a6f041",
         )),
         ("linux", "x86_64") => Some((
             TAG,
             "tokscale-linux-x64",
-            "10c19c575f8352f6979bd38c5c4838099534bceabcb8a02b61b54f1e5d9f9a9a",
+            "a3506ac26b3cdb6f9dc89ab378de7aba430202806a33e2d09fee54cdb5a7f8df",
         )),
         ("linux", "aarch64") => Some((
             TAG,
             "tokscale-linux-arm64",
-            "182b2ea848218523566d130840e5a3e7707ed49922536d2b193d771378443dbc",
+            "d3c13e9418d9b053e424de6c0801f32c75922339810e6592e683ba473da6076f",
         )),
         _ => None,
     }
 }
 
-/// Pinned MIT release assets for the active host platform (`Javis603/tokscale`, `token-monitor-fe1a432f`).
+/// Pinned MIT release assets for the active host platform (`Javis603/tokscale`, `token-monitor-cd0294aa`).
 pub fn tokscale_release_asset() -> Option<(&'static str, &'static str, &'static str)> {
     tokscale_release_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
@@ -1131,23 +1132,55 @@ mod tests {
 
     #[test]
     fn pinned_tokscale_release_assets_match_all_supported_platforms() {
+        assert_eq!(PINNED_TOKSCALE_TAG, "token-monitor-cd0294aa");
         let targets = [
-            ("windows", "x86_64", "tokscale-win32-x64.exe"),
-            ("windows", "aarch64", "tokscale-win32-arm64.exe"),
-            ("macos", "aarch64", "tokscale-darwin-arm64"),
-            ("macos", "x86_64", "tokscale-darwin-x64"),
-            ("linux", "x86_64", "tokscale-linux-x64"),
-            ("linux", "aarch64", "tokscale-linux-arm64"),
+            (
+                "windows",
+                "x86_64",
+                "tokscale-win32-x64.exe",
+                "0d04c11f7cef1871675a4710372a3c5a0007a6bd1beb2ea172832367732d1bc0",
+            ),
+            (
+                "windows",
+                "aarch64",
+                "tokscale-win32-arm64.exe",
+                "22fa3e6490eb0d34774d4bccfeff031aea631342e8e2271942ef0ecd61a7620f",
+            ),
+            (
+                "macos",
+                "aarch64",
+                "tokscale-darwin-arm64",
+                "443334976c4720583114c61d66e7b12e7769617692950eb96b4c96153bbbd702",
+            ),
+            (
+                "macos",
+                "x86_64",
+                "tokscale-darwin-x64",
+                "88f1fc9744d1a3ab5969de626c2575b0a77ebb017b9b89e6b271a40241a6f041",
+            ),
+            (
+                "linux",
+                "x86_64",
+                "tokscale-linux-x64",
+                "a3506ac26b3cdb6f9dc89ab378de7aba430202806a33e2d09fee54cdb5a7f8df",
+            ),
+            (
+                "linux",
+                "aarch64",
+                "tokscale-linux-arm64",
+                "d3c13e9418d9b053e424de6c0801f32c75922339810e6592e683ba473da6076f",
+            ),
         ];
-        for (os, arch, expected_asset) in targets {
+        for (os, arch, expected_asset, expected_sha) in targets {
             let (tag, asset, sha) = tokscale_release_asset_for(os, arch)
                 .unwrap_or_else(|| panic!("missing tokscale asset for {}/{}", os, arch));
             assert_eq!(tag, PINNED_TOKSCALE_TAG);
             assert_eq!(asset, expected_asset);
+            assert_eq!(sha, expected_sha);
             assert_eq!(sha.len(), 64, "sha256 length mismatch for {}", asset);
             assert!(
-                sha.chars().all(|c| c.is_ascii_hexdigit()),
-                "non-hex sha256 for {}",
+                sha.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "non-lowercase-hex sha256 for {}",
                 asset
             );
         }

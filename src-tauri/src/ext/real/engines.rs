@@ -121,7 +121,7 @@ async fn inspect_mihomo(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> Engi
         .as_deref()
         .and_then(parse_semver_tuple)
         .map(|(a, b, c)| format!("v{}.{}.{}", a, b, c));
-    let pinned_tuple = parse_semver_tuple(MIHOMO_PINNED_TAG).unwrap_or((1, 19, 35));
+    let pinned_tuple = parse_semver_tuple(MIHOMO_PINNED_TAG).unwrap_or((1, 19, 36));
     let status = match ver_display.as_deref().and_then(parse_semver_tuple) {
         Some(cur) if cur >= pinned_tuple => "up_to_date",
         Some(_) => "outdated",

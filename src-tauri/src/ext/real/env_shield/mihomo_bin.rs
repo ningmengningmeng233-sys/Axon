@@ -4,7 +4,7 @@ use crate::monitor::tokscale::download_verified_binary;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const MIHOMO_PINNED_TAG: &str = "v1.19.35";
+pub const MIHOMO_PINNED_TAG: &str = "v1.19.36";
 
 pub fn mihomo_binary_name() -> &'static str {
     if cfg!(windows) {
@@ -14,7 +14,7 @@ pub fn mihomo_binary_name() -> &'static str {
     }
 }
 
-/// Official pinned `MetaCubeX/mihomo` `v1.19.35` release archives and SHA-256 digests.
+/// Official pinned `MetaCubeX/mihomo` `v1.19.36` release archives and SHA-256 digests.
 /// Returns `(tag, asset_filename, archive_kind, sha256_hex)`.
 pub fn mihomo_release_asset_for(
     os: &str,
@@ -23,39 +23,39 @@ pub fn mihomo_release_asset_for(
     match (os, arch) {
         ("windows", "x86_64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-windows-amd64-compatible-v1.19.35.zip",
+            "mihomo-windows-amd64-compatible-v1.19.36.zip",
             "zip",
-            "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
+            "db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609",
         )),
         ("windows", "aarch64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-windows-arm64-v1.19.35.zip",
+            "mihomo-windows-arm64-v1.19.36.zip",
             "zip",
-            "1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2",
+            "814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed",
         )),
         ("macos", "aarch64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-darwin-arm64-v1.19.35.gz",
+            "mihomo-darwin-arm64-v1.19.36.gz",
             "gz",
-            "82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7",
+            "49ef7ee8877093f645c1c3b233af7846411591fca2c02c95e9626ae558536acb",
         )),
         ("macos", "x86_64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-darwin-amd64-compatible-v1.19.35.gz",
+            "mihomo-darwin-amd64-compatible-v1.19.36.gz",
             "gz",
-            "59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147",
+            "36cd7990fe964a73fc17d0cfa7faf95e29e2d4cdfbd7c810bdb395f3e34c3f63",
         )),
         ("linux", "x86_64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-linux-amd64-compatible-v1.19.35.gz",
+            "mihomo-linux-amd64-compatible-v1.19.36.gz",
             "gz",
-            "798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f",
+            "fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69",
         )),
         ("linux", "aarch64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-linux-arm64-v1.19.35.gz",
+            "mihomo-linux-arm64-v1.19.36.gz",
             "gz",
-            "c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94",
+            "8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925",
         )),
         _ => None,
     }
@@ -358,7 +358,7 @@ pub async fn download_and_install_mihomo_from_url(
     validate_mihomo_binary_path(&installed, None, Some(data_dir))
 }
 
-/// Ensures unmodified `MetaCubeX/mihomo v1.19.35` exists under `<exe_dir>/bin/mihomo/` or
+/// Ensures unmodified `MetaCubeX/mihomo v1.19.36` exists under `<exe_dir>/bin/mihomo/` or
 /// `<data_dir>/bin/mihomo/`, downloading and SHA-256 verifying it on demand when absent.
 pub async fn ensure_mihomo_binary_in(
     exe_dir: Option<&Path>,
@@ -388,7 +388,7 @@ pub async fn ensure_mihomo_binary_in(
     .await
 }
 
-/// Ensures unmodified `MetaCubeX/mihomo v1.19.35` exists under `<data_dir>/bin/mihomo/`,
+/// Ensures unmodified `MetaCubeX/mihomo v1.19.36` exists under `<data_dir>/bin/mihomo/`,
 /// downloading and SHA-256 verifying it on demand when absent.
 pub async fn ensure_mihomo_binary(
     data_dir: &Path,
@@ -403,46 +403,59 @@ mod tests {
     use axum::{routing::get, Router};
 
     #[test]
-    fn mihomo_asset_table_pins_v1_19_35_official_sha256() {
-        let (tag_w, asset_w, kind_w, sha_w) =
-            mihomo_release_asset_for("windows", "x86_64").expect("win x64 mihomo");
-        assert_eq!(tag_w, "v1.19.35");
-        assert_eq!(asset_w, "mihomo-windows-amd64-compatible-v1.19.35.zip");
-        assert_eq!(kind_w, "zip");
-        assert_eq!(
-            sha_w,
-            "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a"
-        );
+    fn mihomo_asset_table_pins_v1_19_36_official_sha256() {
+        let expected = [
+            (
+                "windows",
+                "x86_64",
+                "mihomo-windows-amd64-compatible-v1.19.36.zip",
+                "zip",
+                "db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609",
+            ),
+            (
+                "windows",
+                "aarch64",
+                "mihomo-windows-arm64-v1.19.36.zip",
+                "zip",
+                "814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed",
+            ),
+            (
+                "macos",
+                "aarch64",
+                "mihomo-darwin-arm64-v1.19.36.gz",
+                "gz",
+                "49ef7ee8877093f645c1c3b233af7846411591fca2c02c95e9626ae558536acb",
+            ),
+            (
+                "macos",
+                "x86_64",
+                "mihomo-darwin-amd64-compatible-v1.19.36.gz",
+                "gz",
+                "36cd7990fe964a73fc17d0cfa7faf95e29e2d4cdfbd7c810bdb395f3e34c3f63",
+            ),
+            (
+                "linux",
+                "x86_64",
+                "mihomo-linux-amd64-compatible-v1.19.36.gz",
+                "gz",
+                "fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69",
+            ),
+            (
+                "linux",
+                "aarch64",
+                "mihomo-linux-arm64-v1.19.36.gz",
+                "gz",
+                "8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925",
+            ),
+        ];
 
-        let (tag_ma, asset_ma, kind_ma, sha_ma) =
-            mihomo_release_asset_for("macos", "aarch64").expect("macos arm64 mihomo");
-        assert_eq!(tag_ma, "v1.19.35");
-        assert_eq!(asset_ma, "mihomo-darwin-arm64-v1.19.35.gz");
-        assert_eq!(kind_ma, "gz");
-        assert_eq!(
-            sha_ma,
-            "82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7"
-        );
-
-        let (tag_mx, asset_mx, kind_mx, sha_mx) =
-            mihomo_release_asset_for("macos", "x86_64").expect("macos x64 mihomo");
-        assert_eq!(tag_mx, "v1.19.35");
-        assert_eq!(asset_mx, "mihomo-darwin-amd64-compatible-v1.19.35.gz");
-        assert_eq!(kind_mx, "gz");
-        assert_eq!(
-            sha_mx,
-            "59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147"
-        );
-
-        for (os, arch) in [
-            ("windows", "x86_64"),
-            ("windows", "aarch64"),
-            ("macos", "aarch64"),
-            ("macos", "x86_64"),
-            ("linux", "x86_64"),
-            ("linux", "aarch64"),
-        ] {
-            let (_, _, _, sha) = mihomo_release_asset_for(os, arch).unwrap();
+        for (os, arch, exp_asset, exp_kind, exp_sha) in expected {
+            let (tag, asset, kind, sha) = mihomo_release_asset_for(os, arch)
+                .unwrap_or_else(|| panic!("missing mihomo asset for {}/{}", os, arch));
+            assert_eq!(tag, "v1.19.36");
+            assert_eq!(asset, exp_asset);
+            assert_eq!(kind, exp_kind);
+            assert_eq!(sha, exp_sha);
             assert_eq!(sha.len(), 64);
             assert!(sha
                 .chars()

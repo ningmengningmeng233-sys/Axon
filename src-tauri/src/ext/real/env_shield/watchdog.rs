@@ -7,7 +7,7 @@ use std::net::{IpAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Child;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -16,6 +16,269 @@ pub const PRE_OPEN_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 pub const UNSUPPORTED_EXIT_COUNTRIES: &[&str] = &[
     "CN", "HK", "MO", "RU", "BY", "KP", "IR", "CU", "SY", "VE",
 ];
+
+/// Progressive backoff ladder (seconds) for static-residential IP drift wait-and-recover
+/// (adapted from Claude-Cage v0.2.9 PR #2063).
+pub const IP_DRIFT_RECOVERY_BACKOFF_SECS: [u64; 5] = [30, 60, 120, 240, 300];
+
+/// Returns the wait delay in seconds for the given zero-based retry attempt, capped at 300s
+/// (`30 -> 60 -> 120 -> 240 -> 300 -> 300`).
+pub fn drift_recovery_backoff_for_attempt(attempt: u32) -> u64 {
+    let idx = (attempt as usize).min(IP_DRIFT_RECOVERY_BACKOFF_SECS.len() - 1);
+    IP_DRIFT_RECOVERY_BACKOFF_SECS[idx]
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Strict eligibility classification for automatic static-residential IP drift recovery.
+/// Only already-verified `Protected` static-residential channels with pure IP drift in an
+/// allowed, expected country are eligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftRecoveryEligibility {
+    Eligible,
+    NotVerifiedProtected,
+    NotStaticResidential,
+    RestrictedRegion,
+    CountryDrift,
+    ManuallyPausedOrStopped,
+    ProbeOrInvalidExit,
+}
+
+/// Diagnostic snapshot of a channel's static-residential IP drift recovery state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftRecoveryStatus {
+    pub active: bool,
+    pub attempt: u32,
+    pub next_retry_at_unix: Option<u64>,
+    pub last_sample_error: Option<String>,
+    pub last_recheck_error: Option<String>,
+    pub generation: u64,
+    pub expected_ip: Option<String>,
+}
+
+/// Outcome of a single retry step evaluated by `DriftRecoveryPlan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriftRecoveryStepOutcome {
+    /// Recovery task was already inactive or superseded by a newer generation (switch/pause/stop).
+    Cancelled,
+    /// Original static IP returned AND full `evaluate_exit_policy` recheck passed.
+    Recovered { exit_ip: String, country: String },
+    /// Probe failed, IP still drifted, or full policy recheck failed -> remain tripped and wait.
+    RetryScheduled {
+        attempt: u32,
+        delay_secs: u64,
+        next_retry_at_unix: u64,
+    },
+    /// Exit shifted into a restricted/high-risk region -> cancel auto-recovery immediately.
+    AbortedNonRecoverable { reason: String },
+}
+
+/// Pure wait-and-recover state machine for static-residential IP drift (Claude-Cage v0.2.9 PR #2063).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftRecoveryPlan {
+    pub active: bool,
+    pub attempt: u32,
+    pub next_retry_at_unix: u64,
+    pub last_sample_error: Option<String>,
+    pub last_recheck_error: Option<String>,
+    pub generation: u64,
+    pub expected_ip: String,
+    pub expected_country: Option<String>,
+}
+
+impl DriftRecoveryPlan {
+    pub fn start(
+        expected_ip: String,
+        expected_country: Option<String>,
+        generation: u64,
+        now_unix: u64,
+        initial_sample_error: String,
+    ) -> Self {
+        let initial_delay = drift_recovery_backoff_for_attempt(0);
+        Self {
+            active: true,
+            attempt: 0,
+            next_retry_at_unix: now_unix.saturating_add(initial_delay),
+            last_sample_error: Some(initial_sample_error),
+            last_recheck_error: None,
+            generation,
+            expected_ip,
+            expected_country,
+        }
+    }
+
+    /// Cancels any pending recovery retry when switching nodes, pausing, or stopping the channel,
+    /// advancing `generation` while preserving recent sample/recheck errors for diagnostics.
+    pub fn cancel(&mut self, next_generation: u64) {
+        self.active = false;
+        self.generation = next_generation;
+    }
+
+    pub fn status(&self) -> DriftRecoveryStatus {
+        DriftRecoveryStatus {
+            active: self.active,
+            attempt: self.attempt,
+            next_retry_at_unix: self.active.then_some(self.next_retry_at_unix),
+            last_sample_error: self.last_sample_error.clone(),
+            last_recheck_error: self.last_recheck_error.clone(),
+            generation: self.generation,
+            expected_ip: Some(self.expected_ip.clone()),
+        }
+    }
+
+    /// Evaluates one recovery sample against `expected_generation` and the full exit policy gate.
+    pub fn evaluate_retry(
+        &mut self,
+        expected_generation: u64,
+        obs: Result<&ExitObservation, &str>,
+        now_unix: u64,
+    ) -> DriftRecoveryStepOutcome {
+        if !self.active || self.generation != expected_generation {
+            return DriftRecoveryStepOutcome::Cancelled;
+        }
+
+        let exit_obs = match obs {
+            Ok(o) => o,
+            Err(sample_err) => {
+                self.last_sample_error = Some(sample_err.to_string());
+                self.attempt = self.attempt.saturating_add(1);
+                let delay = drift_recovery_backoff_for_attempt(self.attempt);
+                self.next_retry_at_unix = now_unix.saturating_add(delay);
+                return DriftRecoveryStepOutcome::RetryScheduled {
+                    attempt: self.attempt,
+                    delay_secs: delay,
+                    next_retry_at_unix: self.next_retry_at_unix,
+                };
+            }
+        };
+
+        let observed_country = exit_obs.country_code.trim().to_ascii_uppercase();
+        if UNSUPPORTED_EXIT_COUNTRIES.contains(&observed_country.as_str()) {
+            let reason = evaluate_exit_policy(
+                Some(&self.expected_ip),
+                self.expected_country.as_deref(),
+                Ok(exit_obs),
+            )
+            .err()
+            .unwrap_or_else(|| {
+                format!(
+                    "复检期间出口落在受限地区（{}），已终止自动恢复（代码 env.region_blocked）",
+                    observed_country
+                )
+            });
+            self.last_recheck_error = Some(reason.clone());
+            self.active = false;
+            return DriftRecoveryStepOutcome::AbortedNonRecoverable { reason };
+        }
+
+        let observed_ip = exit_obs.ip.trim();
+        let expected_ip = self.expected_ip.trim();
+        if observed_ip != expected_ip {
+            self.last_sample_error = Some(format!(
+                "固定住宅出口 IP 尚未恢复（锁定 {}，实测 {}）（代码 env.ip_mismatch）",
+                expected_ip, observed_ip
+            ));
+            self.attempt = self.attempt.saturating_add(1);
+            let delay = drift_recovery_backoff_for_attempt(self.attempt);
+            self.next_retry_at_unix = now_unix.saturating_add(delay);
+            return DriftRecoveryStepOutcome::RetryScheduled {
+                attempt: self.attempt,
+                delay_secs: delay,
+                next_retry_at_unix: self.next_retry_at_unix,
+            };
+        }
+
+        // Original IP returned -> MUST pass complete `evaluate_exit_policy` recheck before releasing!
+        match evaluate_exit_policy(
+            Some(expected_ip),
+            self.expected_country.as_deref(),
+            Ok(exit_obs),
+        ) {
+            Ok(()) => {
+                self.active = false;
+                self.last_recheck_error = None;
+                DriftRecoveryStepOutcome::Recovered {
+                    exit_ip: observed_ip.to_string(),
+                    country: observed_country,
+                }
+            }
+            Err(recheck_err) => {
+                self.last_recheck_error = Some(recheck_err);
+                self.attempt = self.attempt.saturating_add(1);
+                let delay = drift_recovery_backoff_for_attempt(self.attempt);
+                self.next_retry_at_unix = now_unix.saturating_add(delay);
+                DriftRecoveryStepOutcome::RetryScheduled {
+                    attempt: self.attempt,
+                    delay_secs: delay,
+                    next_retry_at_unix: self.next_retry_at_unix,
+                }
+            }
+        }
+    }
+}
+
+/// Strictly classifies whether a tripped channel may enter automatic static-residential IP drift
+/// recovery. Restricted regions, country drift, unverified drafts, non-residential nodes, and
+/// manually paused/stopped channels are unconditionally denied.
+pub fn classify_drift_recovery_eligibility(
+    prev_state: &ChannelGuardState,
+    manually_paused: bool,
+    lock_exit_ip: bool,
+    locked_ip: Option<&str>,
+    expected_country: Option<&str>,
+    obs: Result<&ExitObservation, &str>,
+) -> DriftRecoveryEligibility {
+    if manually_paused || matches!(prev_state, ChannelGuardState::Stopped) {
+        return DriftRecoveryEligibility::ManuallyPausedOrStopped;
+    }
+    if !prev_state.is_protected() {
+        return DriftRecoveryEligibility::NotVerifiedProtected;
+    }
+    let Some(lock_ip) = locked_ip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DriftRecoveryEligibility::NotStaticResidential;
+    };
+    if !lock_exit_ip {
+        return DriftRecoveryEligibility::NotStaticResidential;
+    }
+    let Ok(exit_obs) = obs else {
+        return DriftRecoveryEligibility::ProbeOrInvalidExit;
+    };
+
+    let observed_ip = exit_obs.ip.trim();
+    if observed_ip.is_empty() {
+        return DriftRecoveryEligibility::ProbeOrInvalidExit;
+    }
+    if let Ok(parsed_ip) = observed_ip.parse::<IpAddr>() {
+        if parsed_ip.is_loopback() || parsed_ip.is_unspecified() {
+            return DriftRecoveryEligibility::ProbeOrInvalidExit;
+        }
+    }
+
+    let country = exit_obs.country_code.trim().to_ascii_uppercase();
+    if country.len() != 2 || !country.chars().all(|c| c.is_ascii_alphabetic()) {
+        return DriftRecoveryEligibility::ProbeOrInvalidExit;
+    }
+    if UNSUPPORTED_EXIT_COUNTRIES.contains(&country.as_str()) {
+        return DriftRecoveryEligibility::RestrictedRegion;
+    }
+    if let Some(exp_c) = expected_country.map(str::trim).filter(|s| !s.is_empty()) {
+        if country != exp_c.to_ascii_uppercase() {
+            return DriftRecoveryEligibility::CountryDrift;
+        }
+    }
+
+    if observed_ip != lock_ip {
+        DriftRecoveryEligibility::Eligible
+    } else {
+        DriftRecoveryEligibility::ProbeOrInvalidExit
+    }
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
@@ -227,6 +490,44 @@ pub async fn probe_exit_via_local_port(
     parse_exit_probe_body(&text, latency_ms)
 }
 
+/// Pure policy wrapper used by `precheck_exit_before_bind` and offline tests to verify
+/// outbound connectivity, restricted-country compliance, expected country, and optional static IP.
+pub fn evaluate_precheck_exit_observation(
+    expected_country: Option<&str>,
+    locked_ip: Option<&str>,
+    probe_result: Result<ExitObservation, String>,
+) -> Result<ExitObservation, String> {
+    match probe_result {
+        Ok(obs) => {
+            evaluate_exit_policy(locked_ip, expected_country, Ok(&obs))?;
+            Ok(obs)
+        }
+        Err(err) => {
+            let reason = evaluate_exit_policy(locked_ip, expected_country, Err(&err))
+                .err()
+                .unwrap_or(err);
+            Err(reason)
+        }
+    }
+}
+
+/// Pre-bind network exit precheck (4-second hard timeout): verifies proxy reachability and
+/// region/IP compliance via `probe_exit_via_local_port` + `evaluate_exit_policy` BEFORE writing
+/// a new account-slot binding. Does not mutate channel watchdog state.
+pub async fn precheck_exit_before_bind(
+    local_proxy_port: u16,
+    expected_country: Option<&str>,
+    locked_ip: Option<&str>,
+    probe_url: &str,
+) -> Result<ExitObservation, String> {
+    if local_proxy_port == 0 {
+        return Err("绑定前出口预检失败：本地代理端口无效（代码 env.proxy_unreachable）".to_string());
+    }
+    let probe_res =
+        probe_exit_via_local_port(local_proxy_port, probe_url, PRE_OPEN_VERIFY_TIMEOUT).await;
+    evaluate_precheck_exit_observation(expected_country, locked_ip, probe_res)
+}
+
 #[derive(Debug, Clone)]
 pub struct ChannelWatchMeta {
     pub channel_id: String,
@@ -234,8 +535,12 @@ pub struct ChannelWatchMeta {
     pub lock_exit_ip: bool,
     pub locked_ip: Option<String>,
     pub expected_country: Option<String>,
+    pub bound_node_id: Option<String>,
     pub consecutive_probe_failures: u32,
     pub state: ChannelGuardState,
+    pub manually_paused: bool,
+    pub generation: u64,
+    pub drift_recovery: Option<DriftRecoveryPlan>,
 }
 
 fn redact_mihomo_diagnostic(raw: &str, secrets: &[&str]) -> String {
@@ -451,17 +756,37 @@ impl EnvShieldWatchdog {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let protected_targets: Vec<(String, u16)> = wd
+                let now_unix = current_unix_secs();
+                let (protected_targets, due_recovery_targets, has_any_recovery) = wd
                     .channels
                     .read()
                     .map(|m| {
-                        m.values()
-                            .filter(|c| c.state.is_protected() && c.local_port > 0)
-                            .map(|c| (c.channel_id.clone(), c.local_port))
-                            .collect()
+                        let mut protected = Vec::new();
+                        let mut due_recovery = Vec::new();
+                        let mut any_recovery = false;
+                        for c in m.values() {
+                            if c.local_port == 0 || c.manually_paused {
+                                continue;
+                            }
+                            if c.state.is_protected() {
+                                protected.push((c.channel_id.clone(), c.local_port));
+                            } else if let Some(ref plan) = c.drift_recovery {
+                                if plan.active && plan.generation == c.generation {
+                                    any_recovery = true;
+                                    if plan.next_retry_at_unix <= now_unix {
+                                        due_recovery.push((
+                                            c.channel_id.clone(),
+                                            c.local_port,
+                                            c.generation,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        (protected, due_recovery, any_recovery)
                     })
                     .unwrap_or_default();
-                if protected_targets.is_empty() {
+                if protected_targets.is_empty() && !has_any_recovery {
                     break;
                 }
                 for (ch_id, local_port) in protected_targets {
@@ -479,6 +804,23 @@ impl EnvShieldWatchdog {
                             let _ = wd.inspect_channel_observation(&ch_id, Err(&err_msg)).await;
                         }
                     }
+                }
+                for (ch_id, local_port, expected_gen) in due_recovery_targets {
+                    let probe_res = probe_exit_via_local_port(
+                        local_port,
+                        &probe_url,
+                        PRE_OPEN_VERIFY_TIMEOUT,
+                    )
+                    .await;
+                    let step_now = current_unix_secs();
+                    let _ = wd
+                        .attempt_drift_recovery_step(
+                            &ch_id,
+                            expected_gen,
+                            probe_res.as_ref().map_err(|s| s.as_str()),
+                            step_now,
+                        )
+                        .await;
                 }
             }
         });
@@ -507,11 +849,22 @@ impl EnvShieldWatchdog {
                 ch_map
                     .entry(lsn.channel_id.clone())
                     .and_modify(|m| {
+                        let node_changed = m.bound_node_id != lsn.bound_node_id;
+                        let policy_changed = node_changed
+                            || m.lock_exit_ip != lock_ip
+                            || m.expected_country != exp_country;
                         m.local_port = lsn.local_port;
                         m.expected_country = exp_country.clone();
                         m.lock_exit_ip = lock_ip;
-                        if !lock_ip {
+                        m.bound_node_id = lsn.bound_node_id.clone();
+                        if !lock_ip || node_changed {
                             m.locked_ip = None;
+                        }
+                        if policy_changed {
+                            m.generation = m.generation.saturating_add(1);
+                            if let Some(ref mut plan) = m.drift_recovery {
+                                plan.cancel(m.generation);
+                            }
                         }
                     })
                     .or_insert_with(|| ChannelWatchMeta {
@@ -520,6 +873,7 @@ impl EnvShieldWatchdog {
                         lock_exit_ip: lock_ip,
                         locked_ip: None,
                         expected_country: exp_country,
+                        bound_node_id: lsn.bound_node_id.clone(),
                         consecutive_probe_failures: 0,
                         state: if lsn.force_reject {
                             ChannelGuardState::TrippedReject {
@@ -528,6 +882,9 @@ impl EnvShieldWatchdog {
                         } else {
                             ChannelGuardState::Stopped
                         },
+                        manually_paused: false,
+                        generation: 1,
+                        drift_recovery: None,
                     });
             }
         }
@@ -554,6 +911,13 @@ impl EnvShieldWatchdog {
         initial_state: ChannelGuardState,
     ) {
         if let Ok(mut map) = self.channels.write() {
+            let (next_gen, mut prev_recovery) = map
+                .get(channel_id)
+                .map(|old| (old.generation.saturating_add(1), old.drift_recovery.clone()))
+                .unwrap_or((1, None));
+            if let Some(ref mut plan) = prev_recovery {
+                plan.cancel(next_gen);
+            }
             map.insert(
                 channel_id.to_string(),
                 ChannelWatchMeta {
@@ -562,8 +926,12 @@ impl EnvShieldWatchdog {
                     lock_exit_ip,
                     locked_ip,
                     expected_country,
+                    bound_node_id: None,
                     consecutive_probe_failures: 0,
                     state: initial_state,
+                    manually_paused: false,
+                    generation: next_gen,
+                    drift_recovery: prev_recovery,
                 },
             );
         }
@@ -609,6 +977,65 @@ impl EnvShieldWatchdog {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn channel_generation(&self, channel_id: &str) -> u64 {
+        self.channels
+            .read()
+            .ok()
+            .and_then(|m| m.get(channel_id).map(|c| c.generation))
+            .unwrap_or(0)
+    }
+
+    pub fn drift_recovery_status(&self, channel_id: &str) -> Option<DriftRecoveryStatus> {
+        self.channels
+            .read()
+            .ok()
+            .and_then(|m| m.get(channel_id)?.drift_recovery.as_ref().map(DriftRecoveryPlan::status))
+    }
+
+    /// Manually pauses a channel, immediately incrementing its `generation` and cancelling any
+    /// pending static-IP drift recovery while preserving recent diagnostic errors.
+    pub fn pause_channel(&self, channel_id: &str) -> u64 {
+        if let Ok(mut ch_map) = self.channels.write() {
+            if let Some(meta) = ch_map.get_mut(channel_id) {
+                meta.manually_paused = true;
+                meta.state = ChannelGuardState::Stopped;
+                meta.generation = meta.generation.saturating_add(1);
+                if let Some(ref mut plan) = meta.drift_recovery {
+                    plan.cancel(meta.generation);
+                }
+                return meta.generation;
+            }
+        }
+        0
+    }
+
+    /// Switches a channel's bound node policy, immediately incrementing `generation`, resetting
+    /// the previously locked static IP, and invalidating any pending drift-recovery task.
+    pub fn switch_channel_node(
+        &self,
+        channel_id: &str,
+        new_node_id: Option<String>,
+        lock_exit_ip: bool,
+        new_expected_country: Option<String>,
+    ) -> u64 {
+        if let Ok(mut ch_map) = self.channels.write() {
+            if let Some(meta) = ch_map.get_mut(channel_id) {
+                meta.bound_node_id = new_node_id;
+                meta.lock_exit_ip = lock_exit_ip;
+                meta.locked_ip = None;
+                meta.expected_country = new_expected_country;
+                meta.manually_paused = false;
+                meta.consecutive_probe_failures = 0;
+                meta.generation = meta.generation.saturating_add(1);
+                if let Some(ref mut plan) = meta.drift_recovery {
+                    plan.cancel(meta.generation);
+                }
+                return meta.generation;
+            }
+        }
+        0
     }
 
     fn allocate_ephemeral_loopback_port() -> Result<u16, EnvShieldError> {
@@ -794,9 +1221,106 @@ impl EnvShieldWatchdog {
         }
         if let Ok(mut ch_map) = self.channels.write() {
             for meta in ch_map.values_mut() {
+                meta.generation = meta.generation.saturating_add(1);
                 meta.state = ChannelGuardState::Stopped;
+                if let Some(ref mut plan) = meta.drift_recovery {
+                    plan.cancel(meta.generation);
+                }
             }
         }
+    }
+
+    async fn restore_channel_from_reject(&self, channel_id: &str) {
+        let snapshot_opt = if let Ok(mut rt) = self.runtime.write() {
+            for lsn in rt.listeners.iter_mut() {
+                if lsn.channel_id == channel_id {
+                    lsn.force_reject = false;
+                }
+            }
+            if rt.ctrl_port > 0 {
+                Some(rt.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(snap) = snapshot_opt else {
+            return;
+        };
+
+        if !snap.physical_iface.is_empty() {
+            if let Ok(new_yaml) = generate_mihomo_config_yaml(
+                snap.ctrl_port,
+                &snap.ctrl_secret,
+                &snap.physical_iface,
+                snap.enable_tun,
+                &snap.nodes,
+                &snap.resolved_secrets,
+                &snap.listeners,
+            ) {
+                if let Some(ref yaml_path) = snap.runtime_yaml_path {
+                    let _ = std::fs::write(yaml_path, new_yaml.as_bytes());
+                }
+                let auth_val = format!("Bearer {}", snap.ctrl_secret);
+                let configs_url =
+                    format!("http://127.0.0.1:{}/configs?force=true", snap.ctrl_port);
+                let _ = crate::crypto_util::send_json_value(
+                    self.ctrl_client
+                        .put(&configs_url)
+                        .header(reqwest::header::AUTHORIZATION, &auth_val),
+                    &json!({ "payload": new_yaml }),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Evaluates one wait-and-recover retry sample for a tripped static-residential channel.
+    /// Rejects stale generations and manually paused/stopped channels, and restores `Protected`
+    /// state ONLY after the original locked IP returns and passes the full `evaluate_exit_policy` gate.
+    pub async fn attempt_drift_recovery_step(
+        &self,
+        channel_id: &str,
+        expected_generation: u64,
+        obs: Result<&ExitObservation, &str>,
+        now_unix: u64,
+    ) -> DriftRecoveryStepOutcome {
+        let outcome = if let Ok(mut ch_map) = self.channels.write() {
+            let Some(meta) = ch_map.get_mut(channel_id) else {
+                return DriftRecoveryStepOutcome::Cancelled;
+            };
+            if meta.manually_paused
+                || meta.generation != expected_generation
+                || !matches!(meta.state, ChannelGuardState::TrippedReject { .. })
+            {
+                return DriftRecoveryStepOutcome::Cancelled;
+            }
+            let Some(ref mut plan) = meta.drift_recovery else {
+                return DriftRecoveryStepOutcome::Cancelled;
+            };
+            let step = plan.evaluate_retry(expected_generation, obs, now_unix);
+            if let DriftRecoveryStepOutcome::Recovered {
+                ref exit_ip,
+                ref country,
+            } = step
+            {
+                meta.consecutive_probe_failures = 0;
+                meta.state = ChannelGuardState::Protected {
+                    exit_ip: exit_ip.clone(),
+                    country: country.clone(),
+                };
+            }
+            step
+        } else {
+            return DriftRecoveryStepOutcome::Cancelled;
+        };
+
+        if matches!(outcome, DriftRecoveryStepOutcome::Recovered { .. }) {
+            self.restore_channel_from_reject(channel_id).await;
+        }
+        outcome
     }
 
     /// Immediately hot-switches `channel_id` to `REJECT` via Mihomo REST controller
@@ -811,8 +1335,12 @@ impl EnvShieldWatchdog {
                     lock_exit_ip: false,
                     locked_ip: None,
                     expected_country: None,
+                    bound_node_id: None,
                     consecutive_probe_failures: 0,
                     state: ChannelGuardState::Stopped,
+                    manually_paused: false,
+                    generation: 1,
+                    drift_recovery: None,
                 });
             entry.consecutive_probe_failures = 0;
             entry.state = ChannelGuardState::TrippedReject {
@@ -901,21 +1429,23 @@ impl EnvShieldWatchdog {
         channel_id: &str,
         obs: Result<&ExitObservation, &str>,
     ) -> ChannelGuardState {
-        let (lock_exit_ip, locked_ip, expected_country, prev_state) = self
-            .channels
-            .read()
-            .ok()
-            .and_then(|m| {
-                m.get(channel_id).map(|c| {
-                    (
-                        c.lock_exit_ip,
-                        c.locked_ip.clone(),
-                        c.expected_country.clone(),
-                        c.state.clone(),
-                    )
+        let (lock_exit_ip, locked_ip, expected_country, prev_state, manually_paused, observed_gen) =
+            self.channels
+                .read()
+                .ok()
+                .and_then(|m| {
+                    m.get(channel_id).map(|c| {
+                        (
+                            c.lock_exit_ip,
+                            c.locked_ip.clone(),
+                            c.expected_country.clone(),
+                            c.state.clone(),
+                            c.manually_paused,
+                            c.generation,
+                        )
+                    })
                 })
-            })
-            .unwrap_or((false, None, None, ChannelGuardState::Stopped));
+                .unwrap_or((false, None, None, ChannelGuardState::Stopped, false, 0));
 
         if let Err(err_msg) = obs {
             if prev_state.is_protected() {
@@ -966,13 +1496,44 @@ impl EnvShieldWatchdog {
                         if meta.lock_exit_ip && meta.locked_ip.is_none() {
                             meta.locked_ip = Some(valid.ip.trim().to_string());
                         }
+                        if let Some(ref mut plan) = meta.drift_recovery {
+                            plan.active = false;
+                        }
                         meta.state = next_state.clone();
                     }
                 }
                 next_state
             }
             Err(reason) => {
+                let eligibility = classify_drift_recovery_eligibility(
+                    &prev_state,
+                    manually_paused,
+                    lock_exit_ip,
+                    locked_ip.as_deref(),
+                    expected_country.as_deref(),
+                    obs,
+                );
                 self.trip_channel_to_reject(channel_id, reason.clone()).await;
+                if let Ok(mut ch_map) = self.channels.write() {
+                    if let Some(meta) = ch_map.get_mut(channel_id) {
+                        if eligibility == DriftRecoveryEligibility::Eligible
+                            && !meta.manually_paused
+                            && meta.generation == observed_gen
+                        {
+                            if let Some(ref lock_ip) = locked_ip {
+                                meta.drift_recovery = Some(DriftRecoveryPlan::start(
+                                    lock_ip.clone(),
+                                    expected_country.clone(),
+                                    meta.generation,
+                                    current_unix_secs(),
+                                    reason.clone(),
+                                ));
+                            }
+                        } else if let Some(ref mut plan) = meta.drift_recovery {
+                            plan.cancel(meta.generation);
+                        }
+                    }
+                }
                 ChannelGuardState::TrippedReject { reason }
             }
         }
@@ -1368,5 +1929,447 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "hook_slot");
         assert!(events[0].1.contains("出口漂移测试"));
+    }
+
+    #[test]
+    fn drift_recovery_backoff_follows_30_60_120_240_300_cap_and_retains_diagnostics() {
+        let ladder: Vec<u64> = (0..=6).map(drift_recovery_backoff_for_attempt).collect();
+        assert_eq!(ladder, vec![30, 60, 120, 240, 300, 300, 300]);
+
+        let mut plan = DriftRecoveryPlan::start(
+            "203.0.113.50".to_string(),
+            Some("US".to_string()),
+            1,
+            1_000,
+            "initial drift".to_string(),
+        );
+        assert!(plan.active);
+        assert_eq!(plan.attempt, 0);
+        assert_eq!(plan.next_retry_at_unix, 1_030);
+        assert_eq!(plan.last_sample_error.as_deref(), Some("initial drift"));
+
+        // 5 consecutive failed/drifted samples follow 60 -> 120 -> 240 -> 300 -> 300
+        let expected_delays = [60u64, 120, 240, 300, 300];
+        let mut now = 1_030u64;
+        for (idx, exp_delay) in expected_delays.iter().enumerate() {
+            let outcome = if idx % 2 == 0 {
+                plan.evaluate_retry(1, Err("4 秒出口连通超时"), now)
+            } else {
+                let still_drifted = ExitObservation {
+                    ip: "198.51.100.88".to_string(),
+                    country_code: "US".to_string(),
+                    latency_ms: 80,
+                };
+                plan.evaluate_retry(1, Ok(&still_drifted), now)
+            };
+            assert_eq!(
+                outcome,
+                DriftRecoveryStepOutcome::RetryScheduled {
+                    attempt: (idx as u32) + 1,
+                    delay_secs: *exp_delay,
+                    next_retry_at_unix: now + exp_delay,
+                }
+            );
+            assert!(plan.last_sample_error.is_some());
+            now += exp_delay;
+        }
+
+        // Original IP returns, BUT country fails full `evaluate_exit_policy` (US expected, SG observed)
+        let bad_country_obs = ExitObservation {
+            ip: "203.0.113.50".to_string(),
+            country_code: "SG".to_string(),
+            latency_ms: 70,
+        };
+        let recheck_fail = plan.evaluate_retry(1, Ok(&bad_country_obs), now);
+        assert!(matches!(
+            recheck_fail,
+            DriftRecoveryStepOutcome::RetryScheduled {
+                delay_secs: 300,
+                ..
+            }
+        ));
+        assert!(plan
+            .last_recheck_error
+            .as_deref()
+            .is_some_and(|e| e.contains("SG")));
+        assert!(plan.active);
+
+        // Original IP returns with compliant country -> full recheck passes -> Recovered
+        let ok_obs = ExitObservation {
+            ip: "203.0.113.50".to_string(),
+            country_code: "US".to_string(),
+            latency_ms: 55,
+        };
+        let recovered = plan.evaluate_retry(1, Ok(&ok_obs), now + 300);
+        assert_eq!(
+            recovered,
+            DriftRecoveryStepOutcome::Recovered {
+                exit_ip: "203.0.113.50".to_string(),
+                country: "US".to_string(),
+            }
+        );
+        assert!(!plan.active);
+        assert!(plan.last_recheck_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn drift_recovery_eligibility_blocks_restricted_regions_drafts_and_paused_channels() {
+        let protected = ChannelGuardState::Protected {
+            exit_ip: "203.0.113.50".to_string(),
+            country: "US".to_string(),
+        };
+        let drifted_us = ExitObservation {
+            ip: "198.51.100.77".to_string(),
+            country_code: "US".to_string(),
+            latency_ms: 40,
+        };
+        let restricted_cn = ExitObservation {
+            ip: "198.51.100.77".to_string(),
+            country_code: "CN".to_string(),
+            latency_ms: 40,
+        };
+        let country_drift_sg = ExitObservation {
+            ip: "198.51.100.77".to_string(),
+            country_code: "SG".to_string(),
+            latency_ms: 40,
+        };
+
+        // Pure static-residential IP drift in allowed expected country -> Eligible
+        assert_eq!(
+            classify_drift_recovery_eligibility(
+                &protected,
+                false,
+                true,
+                Some("203.0.113.50"),
+                Some("US"),
+                Ok(&drifted_us),
+            ),
+            DriftRecoveryEligibility::Eligible
+        );
+        // Restricted country (CN) -> DENIED
+        assert_eq!(
+            classify_drift_recovery_eligibility(
+                &protected,
+                false,
+                true,
+                Some("203.0.113.50"),
+                Some("US"),
+                Ok(&restricted_cn),
+            ),
+            DriftRecoveryEligibility::RestrictedRegion
+        );
+        // Country drift (US -> SG) -> DENIED
+        assert_eq!(
+            classify_drift_recovery_eligibility(
+                &protected,
+                false,
+                true,
+                Some("203.0.113.50"),
+                Some("US"),
+                Ok(&country_drift_sg),
+            ),
+            DriftRecoveryEligibility::CountryDrift
+        );
+        // Unverified draft (Verifying) -> DENIED
+        assert_eq!(
+            classify_drift_recovery_eligibility(
+                &ChannelGuardState::Verifying,
+                false,
+                true,
+                Some("203.0.113.50"),
+                Some("US"),
+                Ok(&drifted_us),
+            ),
+            DriftRecoveryEligibility::NotVerifiedProtected
+        );
+        // Manually paused / Stopped -> DENIED
+        assert_eq!(
+            classify_drift_recovery_eligibility(
+                &protected,
+                true,
+                true,
+                Some("203.0.113.50"),
+                Some("US"),
+                Ok(&drifted_us),
+            ),
+            DriftRecoveryEligibility::ManuallyPausedOrStopped
+        );
+        assert_eq!(
+            classify_drift_recovery_eligibility(
+                &ChannelGuardState::Stopped,
+                false,
+                true,
+                Some("203.0.113.50"),
+                Some("US"),
+                Ok(&drifted_us),
+            ),
+            DriftRecoveryEligibility::ManuallyPausedOrStopped
+        );
+        // Non-residential node -> DENIED
+        assert_eq!(
+            classify_drift_recovery_eligibility(
+                &protected,
+                false,
+                false,
+                Some("203.0.113.50"),
+                Some("US"),
+                Ok(&drifted_us),
+            ),
+            DriftRecoveryEligibility::NotStaticResidential
+        );
+
+        // Watchdog integration: restricted region trip must NOT activate auto-recovery
+        let wd = EnvShieldWatchdog::new();
+        wd.register_channel_policy_with_lock(
+            "res_slot",
+            17911,
+            true,
+            Some("203.0.113.50".to_string()),
+            Some("US".to_string()),
+            protected,
+        );
+        let state = wd
+            .inspect_channel_observation("res_slot", Ok(&restricted_cn))
+            .await;
+        assert!(matches!(state, ChannelGuardState::TrippedReject { .. }));
+        assert!(
+            wd.drift_recovery_status("res_slot")
+                .map_or(true, |st| !st.active),
+            "restricted region must never enter auto-recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn drift_recovery_recovers_after_full_recheck_and_cancels_on_switch_pause_stop() {
+        let wd = EnvShieldWatchdog::new();
+        wd.register_channel_policy_with_lock(
+            "claude_res",
+            17912,
+            true,
+            Some("203.0.113.50".to_string()),
+            Some("US".to_string()),
+            ChannelGuardState::Protected {
+                exit_ip: "203.0.113.50".to_string(),
+                country: "US".to_string(),
+            },
+        );
+
+        // 1. Pure static-IP drift enters auto-recovery while tripped
+        let drifted = ExitObservation {
+            ip: "198.51.100.77".to_string(),
+            country_code: "US".to_string(),
+            latency_ms: 50,
+        };
+        let s_trip = wd
+            .inspect_channel_observation("claude_res", Ok(&drifted))
+            .await;
+        assert!(matches!(s_trip, ChannelGuardState::TrippedReject { .. }));
+        let st1 = wd
+            .drift_recovery_status("claude_res")
+            .expect("pure IP drift must schedule recovery");
+        assert!(st1.active);
+        assert_eq!(st1.attempt, 0);
+        assert_eq!(st1.expected_ip.as_deref(), Some("203.0.113.50"));
+        let gen1 = st1.generation;
+
+        // 2. Original IP returns, but restricted country CN -> aborts recovery & preserves recheck error
+        let bad_cn = ExitObservation {
+            ip: "203.0.113.50".to_string(),
+            country_code: "CN".to_string(),
+            latency_ms: 60,
+        };
+        let step_abort = wd
+            .attempt_drift_recovery_step("claude_res", gen1, Ok(&bad_cn), 2_000)
+            .await;
+        assert!(matches!(
+            step_abort,
+            DriftRecoveryStepOutcome::AbortedNonRecoverable { .. }
+        ));
+        assert!(matches!(
+            wd.channel_state("claude_res"),
+            ChannelGuardState::TrippedReject { .. }
+        ));
+        let st_aborted = wd.drift_recovery_status("claude_res").unwrap();
+        assert!(!st_aborted.active);
+        assert!(st_aborted.last_recheck_error.is_some());
+
+        // 3. Re-arm protected -> pure IP drift -> original IP returns & full recheck passes -> Protected!
+        wd.register_channel_policy_with_lock(
+            "claude_res",
+            17912,
+            true,
+            Some("203.0.113.50".to_string()),
+            Some("US".to_string()),
+            ChannelGuardState::Protected {
+                exit_ip: "203.0.113.50".to_string(),
+                country: "US".to_string(),
+            },
+        );
+        let _ = wd
+            .inspect_channel_observation("claude_res", Ok(&drifted))
+            .await;
+        let gen2 = wd.channel_generation("claude_res");
+        let original_ok = ExitObservation {
+            ip: "203.0.113.50".to_string(),
+            country_code: "US".to_string(),
+            latency_ms: 48,
+        };
+        let step_ok = wd
+            .attempt_drift_recovery_step("claude_res", gen2, Ok(&original_ok), 2_100)
+            .await;
+        assert_eq!(
+            step_ok,
+            DriftRecoveryStepOutcome::Recovered {
+                exit_ip: "203.0.113.50".to_string(),
+                country: "US".to_string(),
+            }
+        );
+        assert_eq!(
+            wd.channel_state("claude_res"),
+            ChannelGuardState::Protected {
+                exit_ip: "203.0.113.50".to_string(),
+                country: "US".to_string(),
+            }
+        );
+
+        // 4. Switching node increments generation, cancels pending recovery, and invalidates stale retry
+        let _ = wd
+            .inspect_channel_observation("claude_res", Ok(&drifted))
+            .await;
+        let stale_gen_switch = wd.channel_generation("claude_res");
+        let new_gen_switch = wd.switch_channel_node(
+            "claude_res",
+            Some("jp_node_2".to_string()),
+            true,
+            Some("JP".to_string()),
+        );
+        assert!(new_gen_switch > stale_gen_switch);
+        let st_switched = wd.drift_recovery_status("claude_res").unwrap();
+        assert!(!st_switched.active);
+        assert!(st_switched.last_sample_error.is_some());
+        assert_eq!(
+            wd.attempt_drift_recovery_step("claude_res", stale_gen_switch, Ok(&original_ok), 2_200)
+                .await,
+            DriftRecoveryStepOutcome::Cancelled
+        );
+
+        // 5. Manual pause increments generation and cancels pending recovery
+        wd.register_channel_policy_with_lock(
+            "claude_res",
+            17912,
+            true,
+            Some("203.0.113.50".to_string()),
+            Some("US".to_string()),
+            ChannelGuardState::Protected {
+                exit_ip: "203.0.113.50".to_string(),
+                country: "US".to_string(),
+            },
+        );
+        let _ = wd
+            .inspect_channel_observation("claude_res", Ok(&drifted))
+            .await;
+        let stale_gen_pause = wd.channel_generation("claude_res");
+        let new_gen_pause = wd.pause_channel("claude_res");
+        assert!(new_gen_pause > stale_gen_pause);
+        assert_eq!(wd.channel_state("claude_res"), ChannelGuardState::Stopped);
+        assert_eq!(
+            wd.attempt_drift_recovery_step("claude_res", stale_gen_pause, Ok(&original_ok), 2_300)
+                .await,
+            DriftRecoveryStepOutcome::Cancelled
+        );
+
+        // 6. Stop channel increments generation and cancels pending recovery
+        wd.register_channel_policy_with_lock(
+            "claude_res",
+            17912,
+            true,
+            Some("203.0.113.50".to_string()),
+            Some("US".to_string()),
+            ChannelGuardState::Protected {
+                exit_ip: "203.0.113.50".to_string(),
+                country: "US".to_string(),
+            },
+        );
+        let _ = wd
+            .inspect_channel_observation("claude_res", Ok(&drifted))
+            .await;
+        let stale_gen_stop = wd.channel_generation("claude_res");
+        wd.stop().await;
+        assert!(wd.channel_generation("claude_res") > stale_gen_stop);
+        assert_eq!(
+            wd.attempt_drift_recovery_step("claude_res", stale_gen_stop, Ok(&original_ok), 2_400)
+                .await,
+            DriftRecoveryStepOutcome::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn precheck_exit_before_bind_validates_connectivity_and_region_via_local_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Port 0 fails fast without network I/O
+        let port_err = precheck_exit_before_bind(0, Some("US"), None, "http://probe.local/trace")
+            .await
+            .expect_err("port 0 must be rejected");
+        assert!(port_err.contains("env.proxy_unreachable"));
+
+        // Offline local mock HTTP forward proxy serving two requests: US (pass) then CN (reject)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let bodies = [
+                "ip=203.0.113.42\nloc=US\n",
+                "ip=203.0.113.42\nloc=CN\n",
+            ];
+            for body in bodies {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let ok_obs = precheck_exit_before_bind(
+            proxy_port,
+            Some("US"),
+            Some("203.0.113.42"),
+            "http://probe.local/cdn-cgi/trace",
+        )
+        .await
+        .expect("compliant US exit must pass pre-bind check");
+        assert_eq!(ok_obs.ip, "203.0.113.42");
+        assert_eq!(ok_obs.country_code, "US");
+
+        let blocked_err = precheck_exit_before_bind(
+            proxy_port,
+            Some("US"),
+            None,
+            "http://probe.local/cdn-cgi/trace",
+        )
+        .await
+        .expect_err("restricted CN exit must be rejected before bind");
+        assert!(blocked_err.contains("CN"));
+
+        // Pure helper rejects locked-IP mismatch and probe timeout offline
+        let mismatch = evaluate_precheck_exit_observation(
+            Some("US"),
+            Some("203.0.113.42"),
+            Ok(ExitObservation {
+                ip: "198.51.100.9".to_string(),
+                country_code: "US".to_string(),
+                latency_ms: 20,
+            }),
+        )
+        .expect_err("locked IP mismatch must fail");
+        assert!(mismatch.contains("203.0.113.42"));
+
+        srv.abort();
     }
 }

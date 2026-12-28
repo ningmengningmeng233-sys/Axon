@@ -1,9 +1,29 @@
 use crate::config::ProxyMode;
 use crate::log_vault::LogVault;
 use crate::AppError;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+
+/// Known structured diagnostic error codes preserved ONLY when enclosed inside an explicit
+/// `（代码 <known_code>）` or `(code <known_code>)` wrapper (adapted from Claude-Cage v0.2.9 PR #2067).
+pub const KNOWN_DIAGNOSTIC_ERROR_CODES: &[&str] = &[
+    "env.drift_tripped",
+    "env.region_blocked",
+    "env.ip_mismatch",
+    "env.proxy_unreachable",
+    "share.unmounted",
+    "updater.sig_invalid",
+    "updater.network",
+    "gateway.unauthorized",
+    "tunnel.disconnected",
+];
+
+pub fn is_known_diagnostic_error_code(code: &str) -> bool {
+    KNOWN_DIAGNOSTIC_ERROR_CODES.contains(&code.trim())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseCheckResult {
@@ -185,7 +205,164 @@ fn reveal_in_finder(path: &Path) -> Result<(), AppError> {
     }
 }
 
-pub fn scrub_user_paths(input: &str) -> String {
+fn code_wrapper_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:（\s*代码[\s:：]+([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)\s*）|\(\s*code[\s:]+([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)\s*\))",
+        )
+        .expect("valid diagnostic code wrapper regex")
+    })
+}
+
+fn url_authority_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/'"<>(){}）]+)"#)
+            .expect("valid URL authority redaction regex")
+    })
+}
+
+fn dotted_host_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)+)(:\d{1,5})?\b")
+            .expect("valid dotted host redaction regex")
+    })
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if authority.contains('@') {
+        return false;
+    }
+    let clean = authority.trim();
+    if let Some(rest) = clean.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    }
+    let host = clean.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn is_semver_like(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return false;
+    }
+    let first = parts[0].trim_start_matches(['v', 'V']);
+    !first.is_empty()
+        && first.chars().all(|c| c.is_ascii_digit())
+        && parts[1..]
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_known_local_file_ext(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "jsonl"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "txt"
+            | "log"
+            | "md"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "msi"
+            | "dmg"
+            | "pkg"
+            | "app"
+            | "bin"
+            | "enc"
+            | "lhsnap"
+            | "bak"
+            | "css"
+            | "html"
+            | "svg"
+            | "png"
+            | "webp"
+            | "ico"
+            | "flag"
+            | "lock"
+            | "sha256"
+            | "idx"
+            | "cache"
+            | "part"
+            | "old"
+            | "cmd"
+            | "ps1"
+            | "sh"
+            | "bat"
+    )
+}
+
+fn should_preserve_dotted_token(
+    host: &str,
+    has_port: bool,
+    preceded_by_path_sep: bool,
+) -> bool {
+    if host == "127.0.0.1" {
+        return true;
+    }
+    if !has_port && is_semver_like(host) {
+        return true;
+    }
+    if let Some((_, last_seg)) = host.rsplit_once('.') {
+        let ext_lower = last_seg.to_ascii_lowercase();
+        if is_known_local_file_ext(&ext_lower) && (!has_port || preceded_by_path_sep) {
+            return true;
+        }
+    }
+    false
+}
+
+fn redact_urls_and_hosts_in_chunk(chunk: &str) -> String {
+    let after_url = url_authority_re()
+        .replace_all(chunk, |caps: &regex::Captures<'_>| {
+            let scheme = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let authority = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if is_loopback_authority(authority) {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{}[REDACTED_HOST]", scheme)
+            }
+        })
+        .into_owned();
+
+    dotted_host_re()
+        .replace_all(&after_url, |caps: &regex::Captures<'_>| {
+            let whole = caps.get(0).expect("full dotted host match");
+            let host = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let has_port = caps.get(2).is_some();
+            let preceded_by_path_sep = whole.start() > 0
+                && matches!(after_url.as_bytes()[whole.start() - 1], b'/' | b'\\');
+            if should_preserve_dotted_token(host, has_port, preceded_by_path_sep) {
+                whole.as_str().to_string()
+            } else {
+                "[REDACTED_HOST]".to_string()
+            }
+        })
+        .into_owned()
+}
+
+/// Redacts secrets, OS user paths, URLs, private hostnames/ports, and underscore-suffixed hosts
+/// while strictly whitelisting known structured diagnostic error codes enclosed in
+/// `（代码 <known_code>）` or `(code <known_code>)`.
+pub fn sanitize_diagnostic_text(input: &str) -> String {
     let mut out = LogVault::redact(input);
     for env_key in ["USERNAME", "USER"] {
         if let Ok(uname) = std::env::var(env_key) {
@@ -196,7 +373,41 @@ pub fn scrub_user_paths(input: &str) -> String {
             }
         }
     }
-    out
+
+    let mut protected_spans: Vec<(usize, usize)> = Vec::new();
+    for caps in code_wrapper_re().captures_iter(&out) {
+        let code_opt = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str());
+        if let (Some(full), Some(code)) = (caps.get(0), code_opt) {
+            if is_known_diagnostic_error_code(code) {
+                protected_spans.push((full.start(), full.end()));
+            }
+        }
+    }
+
+    if protected_spans.is_empty() {
+        return redact_urls_and_hosts_in_chunk(&out);
+    }
+
+    let mut result = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    for (start, end) in protected_spans {
+        if start > cursor {
+            result.push_str(&redact_urls_and_hosts_in_chunk(&out[cursor..start]));
+        }
+        result.push_str(&out[start..end]);
+        cursor = end;
+    }
+    if cursor < out.len() {
+        result.push_str(&redact_urls_and_hosts_in_chunk(&out[cursor..]));
+    }
+    result
+}
+
+pub fn scrub_user_paths(input: &str) -> String {
+    sanitize_diagnostic_text(input)
 }
 
 pub fn build_redacted_diagnostics(
@@ -448,7 +659,7 @@ mod tests {
                 source: "portable".into(),
                 installed_version: Some("4.23.1".into()),
                 pinned_version: "4.27.1".into(),
-                pinned_tag: "token-monitor-fe1a432f".into(),
+                pinned_tag: crate::monitor::tokscale::PINNED_TOKSCALE_TAG.into(),
                 status: "outdated".into(),
                 sha256_verified: false,
                 can_upgrade: true,
@@ -488,5 +699,53 @@ mod tests {
         assert!(!content.contains("super_secret_999"));
         assert!(!content.contains("tok_very_secret_abc123456"));
         assert!(!content.contains("sk-proj-1234567890abcdef123456"));
+    }
+
+    #[test]
+    fn sanitize_diagnostic_preserves_known_error_codes_and_redacts_adversarial_hosts_and_tokens() {
+        let sample = concat!(
+            "通道已自动熔断（代码 env.drift_tripped），挂载点异常（代码 share.unmounted），",
+            "英文标记 (code updater.sig_invalid) / (code: tunnel.disconnected)。\n",
+            "对抗 URL: https://share.unmounted.internal:8443/path?token=top_secret_q1\n",
+            "对抗域名与端口: share.unmounted.internal:8443 env.drift_tripped:443 proxy.private.corp\n",
+            "对抗下划线主机名: share.unmounted_prod env.drift_tripped_edge\n",
+            "对抗伪造括号: （代码 share.unmounted_prod） (code share.unmounted.internal)\n",
+            "敏感凭据: Authorization: Bearer secret_bearer_xyz987654\n",
+            "保留项: 127.0.0.1:3927 v2.4.0 src/lib.rs:42:7 config.json"
+        );
+
+        let sanitized = sanitize_diagnostic_text(sample);
+
+        // Known structured error codes in explicit wrappers MUST be preserved
+        assert!(sanitized.contains("（代码 env.drift_tripped）"));
+        assert!(sanitized.contains("（代码 share.unmounted）"));
+        assert!(sanitized.contains("(code updater.sig_invalid)"));
+        assert!(sanitized.contains("(code: tunnel.disconnected)"));
+
+        // Adversarial URL, domains, host:port, underscore-suffixed hostnames, and tokens MUST be redacted
+        for leaked in [
+            "share.unmounted.internal",
+            "8443",
+            "share.unmounted_prod",
+            "env.drift_tripped_edge",
+            "env.drift_tripped:443",
+            "proxy.private.corp",
+            "top_secret_q1",
+            "secret_bearer_xyz987654",
+        ] {
+            assert!(
+                !sanitized.contains(leaked),
+                "sanitized output leaked `{}`:\n{}",
+                leaked,
+                sanitized
+            );
+        }
+        assert!(sanitized.contains("https://[REDACTED_HOST]/path"));
+
+        // Safe local diagnostic details stay readable
+        assert!(sanitized.contains("127.0.0.1:3927"));
+        assert!(sanitized.contains("v2.4.0"));
+        assert!(sanitized.contains("src/lib.rs:42:7"));
+        assert!(sanitized.contains("config.json"));
     }
 }

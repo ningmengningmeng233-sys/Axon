@@ -240,7 +240,7 @@ pub async fn run_host_env_diagnostic_with_browser(
             passed: false,
             severity: "block",
             summary: format!(
-                "看门狗记录为保护态，但专属端口 127.0.0.1:{} 当前无法建立 TCP 连接",
+                "看门狗记录为保护态，但专属端口 127.0.0.1:{} 当前无法建立 TCP 连接（代码 env.proxy_unreachable）",
                 local_proxy_port
             ),
             fix_hint: Some("请点击「启动通道」重新拉起隔离代理内核".to_string()),
@@ -250,7 +250,10 @@ pub async fn run_host_env_diagnostic_with_browser(
             title: "专属槽位通道真实保护态".to_string(),
             passed: false,
             severity: "block",
-            summary: format!("专属通道处于断网熔断拒绝态：{}", reason),
+            summary: format!(
+                "专属通道处于断网熔断拒绝态（代码 env.drift_tripped）：{}",
+                crate::diagnostics::sanitize_diagnostic_text(reason)
+            ),
             fix_hint: Some("请检查节点出口地区或更换节点后重新点击「启动通道」".to_string()),
         },
         ChannelGuardState::Verifying => EnvCheckItem {
@@ -295,7 +298,10 @@ pub async fn run_host_env_diagnostic_with_browser(
             title: "隔离客户端与时区胶囊就绪度".to_string(),
             passed: false,
             severity: "block",
-            summary: format!("目标地区（{}）属于受限风控区，胶囊无法放行", cc_upper),
+            summary: format!(
+                "目标地区（{}）属于受限风控区，胶囊无法放行（代码 env.region_blocked）",
+                cc_upper
+            ),
             fix_hint: Some(
                 "请切换至美国（US）、日本（JP）、新加坡（SG）或英国（GB）等支持地区的节点"
                     .to_string(),
@@ -349,6 +355,25 @@ pub async fn run_host_env_diagnostic_with_browser(
     });
 
     items
+}
+
+/// Sanitizes diagnostic check items for export, preserving whitelisted structured error codes
+/// inside `（代码 <known_code>）` / `(code <known_code>)` while redacting URLs, private hosts, and tokens.
+pub fn sanitize_env_diagnostic_items(items: &[EnvCheckItem]) -> Vec<EnvCheckItem> {
+    items
+        .iter()
+        .map(|item| EnvCheckItem {
+            id: item.id,
+            title: item.title.clone(),
+            passed: item.passed,
+            severity: item.severity,
+            summary: crate::diagnostics::sanitize_diagnostic_text(&item.summary),
+            fix_hint: item
+                .fix_hint
+                .as_deref()
+                .map(crate::diagnostics::sanitize_diagnostic_text),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -456,5 +481,39 @@ mod tests {
             .any(|i| i.id == "capsule_tz_locale" && !i.passed && i.severity == "block"));
 
         drop(tcp_listener);
+    }
+
+    #[tokio::test]
+    async fn env_diagnostic_preserves_structured_codes_while_redacting_urls_and_tokens() {
+        let blackhole_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole_sock.local_addr().unwrap();
+        let cap_cn = capsule_for_country("CN", None);
+        let tripped = ChannelGuardState::TrippedReject {
+            reason: "上游 https://share.unmounted.internal:8443/path 异常（代码 share.unmounted） Bearer tok_secret_leak_999".to_string(),
+        };
+        let checks = run_host_env_diagnostic_with_browser(
+            17999,
+            &tripped,
+            &cap_cn,
+            blackhole_addr,
+            Some(PathBuf::from("chrome.exe")),
+        )
+        .await;
+        let sanitized = sanitize_env_diagnostic_items(&checks);
+
+        let port_item = sanitized
+            .iter()
+            .find(|i| i.id == "dedicated_port_reachability")
+            .unwrap();
+        assert!(port_item.summary.contains("（代码 env.drift_tripped）"));
+        assert!(port_item.summary.contains("（代码 share.unmounted）"));
+        assert!(!port_item.summary.contains("share.unmounted.internal"));
+        assert!(!port_item.summary.contains("tok_secret_leak_999"));
+
+        let tz_item = sanitized
+            .iter()
+            .find(|i| i.id == "capsule_tz_locale")
+            .unwrap();
+        assert!(tz_item.summary.contains("（代码 env.region_blocked）"));
     }
 }
