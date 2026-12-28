@@ -3333,6 +3333,8 @@ d['新版本启动失败且自动回滚未成功，请按顶部提示手动恢�
 d['HTTP/2 兼容防断流'] = 'HTTP/2 anti-drop mode';
 d['外部扩展（如 MCP-SuperAssistant-G）可直接填写上方 /mcp 网址，无需额外配置。'] = 'External extensions (e.g. MCP-SuperAssistant-G) can use the /mcp URL above directly.';
 d['前往下载新版'] = 'Download update';
+d['智枢免费开源 · 禁商用倒卖（付费购得请退款）'] = 'Free & open-source · Non-commercial (request refund if sold)';
+d['开源主页'] = 'GitHub';
 export const EN_DICT: Readonly<Record<string, string>> = d;
 const pList: LocalePattern[] = raw.slice(cut + 2).split('\n').map((l): LocalePattern => {
   const t = l.indexOf('\t');

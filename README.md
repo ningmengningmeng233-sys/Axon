@@ -8,7 +8,8 @@
 <br />
 
 <p>
-  <a href="https://github.com/ningmengningmeng233-sys/Axon/releases"><img src="https://img.shields.io/badge/Version-v2.3.0-10b981?style=for-the-badge" alt="Version v2.3.0" /></a>
+  <a href="https://github.com/ningmengningmeng233-sys/Axon/releases"><img src="https://img.shields.io/badge/Version-v2.4.0-10b981?style=for-the-badge" alt="Version v2.4.0" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0%20免费非商用-f59e0b?style=for-the-badge" alt="License MITNC-1.0 Non-Commercial" /></a>
   <img src="https://img.shields.io/badge/Windows-≤6MiB%20绿色便携版-0ea5e9?style=for-the-badge&logo=windows&logoColor=white" alt="Windows Portable <= 6 MiB" />
   <img src="https://img.shields.io/badge/macOS-通用版%20(M1~M4%20%2B%20Intel)-6366f1?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal" />
   <img src="https://img.shields.io/badge/Idle%20CPU-&lt;%200.5%25-14b8a6?style=for-the-badge" alt="Idle CPU < 0.5%" />
@@ -36,7 +37,7 @@
 
 想让 **Muse、Gemini 网页版或云端 AI** 安全操作你本地的一个文件夹，又担心 AI 乱删文件、乱跑命令？出门想通过微信让家里的电脑干活，却怕电源休眠或临时线路断线卡住？想一眼看清电脑上 **DSH 各渠道与 Z Code 还剩多少额度、今天花了多少钱**，又不想折腾黑框命令行？
 
-**智枢（Axon）v2.3.0** 是 **中文用户的 AI 额度总管 + 本地安全连接器**，支持 Windows 与 macOS 双平台。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 6 MiB 以内的轻量桌面应用里。
+**智枢（Axon）v2.4.0** 是 **中文用户的 AI 额度总管 + 本地安全连接器**，支持 Windows 与 macOS 双平台。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 6 MiB 以内的轻量桌面应用里。
 
 ---
 
@@ -135,9 +136,14 @@
 
 ---
 
-## 使用声明与本地构建
+## 免费开源与非商用声明（防倒卖）
 
-- 本软件为「智枢（Axon）」桌面发行版本，请勿反编译、拆包修改、改名换壳或二次商业分发；切勿将自己电脑运行时生成的 `data/config.json` 与 `data/secrets.enc` 发给他人。
+- **完全免费，切勿付费购买**：智枢（Axon）为免费开源软件，官方唯一免费发布渠道为 **[GitHub Releases](https://github.com/ningmengningmeng233-sys/Axon/releases)**。如果你是在闲鱼、淘宝、小红书或其他第三方渠道**付费购得**本软件，说明遭遇了违规倒卖，请立即申请退款并举报。
+- **许可协议（`MITNC-1.0` 非商用许可）**：本项目根目录代码与发行包采用 **[MIT Non-Commercial License (MITNC-1.0)](./LICENSE)**，欢迎个人学习、日常使用、修改与免费分享；未经作者书面许可，**严禁任何形式的商业售卖、付费打包、改名换皮或二次收费分发**。
+- **第三方开源组件**：`THIRD_PARTY_NOTICES.md` 与 `gemini-extension/LICENSE` 所列第三方开源组件继续严格遵循各自原始开源协议（MIT / Apache-2.0 / GPL-3.0 独立外部进程）。
+- **个人数据安全**：切勿将自己电脑运行时生成的 `data/config.json` 与 `data/secrets.enc` 发给他人。
+
+## 本地构建与打包校验
 
 <details>
 <summary><strong>展开查看研发环境构建与打包校验命令（供维护人员使用）</strong></summary>

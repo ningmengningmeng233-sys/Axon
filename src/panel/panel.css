@@ -980,4 +980,9 @@ html[data-theme="light"] .ze{background:var(--surface-popover)}
 .ob-card:hover,.ob-card:focus-visible{border-color:var(--ac44);background:var(--as);outline:none;transform:translateY(-1px)}
 .ob-card-title{font-size:13px;font-weight:700;color:var(--z)}
 .ob-card-desc{font-size:12px;color:var(--j);line-height:1.4}
-.ob-foot{display:flex;justify-content:flex-end}
+.ob-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.free-notice{font-size:12px;line-height:1.4;color:var(--muted);opacity:.86}
+.free-notice a{color:inherit;text-decoration:underline;text-underline-offset:2px}
+.free-notice a:hover{color:var(--accent)}
+.drawer-foot{flex-wrap:wrap}
+.drawer-foot .free-notice{flex:1 0 100%}

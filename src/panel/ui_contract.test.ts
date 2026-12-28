@@ -1107,6 +1107,10 @@ test('M2 remote config banners, URL guard, P0-11 background rev, and Ed25519 sig
   assert.match(indexHtml, /id="version-update-banner"/);
   assert.doesNotMatch(indexHtml, /id="onboarding-strip"/);
   assert.match(indexHtml, /<title>智枢<\/title>/);
+  assert.match(indexHtml, /智枢免费开源 · 禁商用倒卖（付费购得请退款）/);
+  assert.match(indexHtml, /id="sidebar-link-repo"/);
+  assert.match(indexHtml, /id="link-repo"/);
+  assert.match(readFileSync(new URL('LICENSE', root), 'utf8'), /MIT Non-Commercial License \(MITNC-1\.0\)/);
   assert.match(dashboardHtml, /智枢 · 使用仪表板/);
   assert.match(ballHtml, /智枢 · 悬浮球/);
   assert.match(brandGuardSrc, /智枢完整性校验失败/);

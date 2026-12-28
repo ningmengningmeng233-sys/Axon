@@ -772,6 +772,12 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   for (const id of ['link-quit', 'sidebar-link-quit']) {
     onClick(id, (e) => { e.preventDefault(); void ipc.quitApp(); });
   }
+  for (const id of ['link-repo', 'sidebar-link-repo']) {
+    onClick(id, (e) => {
+      e.preventDefault();
+      void ipc.openExternalUrl('https://github.com/ningmengningmeng233-sys/Axon').catch(fail);
+    });
+  }
 
   ctx.unlisteners.push(
     attachSlidingIndicator(byId('period-tabs'), '.period-pill', 'active'),

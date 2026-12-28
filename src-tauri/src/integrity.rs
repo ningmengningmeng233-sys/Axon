@@ -79,6 +79,10 @@ pub(crate) fn verify_embedded_bundle_integrity(app: &AppHandle) -> Result<(), St
     let resolver = app.asset_resolver();
     let checks: &[(&str, Vec<u8>)] = &[
         ("index.html", unmask_anchor(&xor_anchor!("智枢"))),
+        (
+            "index.html",
+            unmask_anchor(&xor_anchor!("智枢免费开源 · 禁商用倒卖")),
+        ),
         ("dashboard.html", unmask_anchor(&xor_anchor!("智枢 · 使用仪表板"))),
         ("ball.html", unmask_anchor(&xor_anchor!("智枢 · 悬浮球"))),
         ("a/s-core.js", unmask_anchor(&xor_anchor!("智枢完整性校验失败"))),
@@ -125,6 +129,15 @@ mod bundle_integrity_tests {
         let doc = "<title>智枢</title><span>智枢 · Axon</span>".as_bytes();
         assert!(contains_subslice(doc, &plain));
         assert!(!contains_subslice("<span>假冒产品</span>".as_bytes(), &plain));
+
+        let notice_sealed = xor_anchor!("智枢免费开源 · 禁商用倒卖");
+        assert_ne!(notice_sealed.as_slice(), "智枢免费开源 · 禁商用倒卖".as_bytes());
+        let notice_plain = unmask_anchor(&notice_sealed);
+        assert_eq!(notice_plain.as_slice(), "智枢免费开源 · 禁商用倒卖".as_bytes());
+        let ok_html = "<div class=\"free-notice\"><span>智枢免费开源 · 禁商用倒卖（付费购得请退款）</span></div>".as_bytes();
+        let tampered_html = "<div class=\"free-notice\"><span>某某旗舰付费版</span></div>".as_bytes();
+        assert!(contains_subslice(ok_html, &notice_plain));
+        assert!(!contains_subslice(tampered_html, &notice_plain));
     }
 
     #[test]
