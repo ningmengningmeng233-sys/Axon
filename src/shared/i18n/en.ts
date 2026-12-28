@@ -3347,6 +3347,15 @@ Object.assign(d, {
   '添加中转站套餐': 'Add Relay Plan',
   '更新与语言设置': 'Updates & Language',
   '未检测到梦境换肤 Prism，请先安装或指定程序': 'Prism not detected; install or pick path first',
+  '梦境换肤': 'DreamSkin',
+  '多软件动态壁纸、液态玻璃与护眼换肤工作台': 'Multi-app wallpaper, glass & eye-care studio',
+  'AGY Lab 接入': 'AGY Lab Connect',
+  '一键接入网页额度到 AGY Lab 并核对客户端版本': 'Connect WebQuota to AGY Lab & check version',
+  '运行中 · 17420': 'Running · 17420',
+  '按需启动': 'On demand',
+  '可一键接入': 'Ready to link',
+  '一键接入': 'Quick link',
+  '10 项能力': '10 Tools',
 });
 export const EN_DICT: Readonly<Record<string, string>> = d;
 const pList: LocalePattern[] = raw.slice(cut + 2).split('\n').map((l): LocalePattern => {

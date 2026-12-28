@@ -155,6 +155,8 @@ export function getToolboxCmdkPlaceholder(): string {
 export function getToolboxCmdkKeywords(): Record<string, string> {
   return IS_PUBLIC_DIST
     ? {
+        dreamskin: 'dreamskin prism 换肤 壁纸 动态 玻璃 17420',
+        'agy-lab': 'agy lab antigravity 接入 客户端 版本 模型',
         'local-gateways': 'gateway 代理 端口 本地服务',
         webquota: 'webquota 网页额度 账号池',
         'env-shield': 'env shield 环境隔离 可信网络',
@@ -165,6 +167,8 @@ export function getToolboxCmdkKeywords(): Record<string, string> {
         'orb-rules': 'orb rules 规矩 ignore 窗口',
       }
     : {
+        dreamskin: 'dreamskin prism 换肤 壁纸 动态 玻璃 17420',
+        'agy-lab': 'agy lab antigravity 接入 客户端 版本 模型',
         'local-gateways': 'gateway 代理 端口 18080 3425',
         webquota: 'webquota',
         'env-shield': 'env shield 可信网络',

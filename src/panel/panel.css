@@ -942,6 +942,7 @@ html[data-theme="light"] .ze{background:var(--surface-popover)}
 :is(.tb-pill,.tb-health-pill):is(.is-ok,.is-warn,.is-info){border-color:color-mix(in srgb,var(--st) 38%,transparent);background:color-mix(in srgb,var(--st) 11%,transparent)}
 :is(.tb-pill,.tb-mini-st):is(.is-ok,.is-warn) .tb-dot{box-shadow:0 0 6px currentColor}
 .es-card.is-spotlight{border-color:color-mix(in srgb,var(--accent) 76%,transparent)!important;box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 28%,transparent),0 10px 26px color-mix(in srgb,var(--accent) 18%,transparent)!important}
+.zo.is-spotlight{border-color:color-mix(in srgb,var(--accent) 76%,transparent)!important;box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 28%,transparent),0 10px 26px color-mix(in srgb,var(--accent) 18%,transparent)!important}
 @keyframes lgCmdkIn{from{opacity:0;transform:translateY(-8px) scale(.97)}to{opacity:1;transform:none}}
 .cmdk-hl{position:absolute;left:6px;right:6px;top:0;height:var(--h,44px);border-radius:10px;background:var(--ux-accent-soft);box-shadow:inset 3px 0 0 var(--ux-accent);transform:translateY(var(--y,0));transition:transform .34s var(--ux-spring),height .22s var(--ux-ease),opacity .16s;pointer-events:none}
 .cmdk-item.is-active{color:var(--z)}

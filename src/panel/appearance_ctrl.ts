@@ -482,13 +482,16 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     }
   }
 
+  let openingDreamSkin = false;
   const openDreamSkinPrism = (): void => {
     settingsCtrl.closeMenus();
+    if (openingDreamSkin) return;
     if (!isTauriRuntime()) {
       toast('未检测到梦境换肤 Prism，请先安装或指定程序');
       routerCtrl.openHub('apps');
       return;
     }
+    openingDreamSkin = true;
     void ipc.hubServiceAction('dreamskin-prism', 'start_local').then((r) => {
       if (r.ok) {
         void ipc.openExternalUrl(r.url || 'http://127.0.0.1:17420').catch(fail);
@@ -499,6 +502,8 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     }).catch(() => {
       toast('未检测到梦境换肤 Prism，请先安装或指定程序');
       routerCtrl.openHub('apps');
+    }).finally(() => {
+      openingDreamSkin = false;
     });
   };
 

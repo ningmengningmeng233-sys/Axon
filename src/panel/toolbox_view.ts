@@ -14,6 +14,8 @@ import {
 } from '../shared/ipc.ts';
 
 export type ToolboxCardId =
+  | 'dreamskin'
+  | 'agy-lab'
   | 'local-gateways'
   | 'webquota'
   | 'env-shield'
@@ -56,6 +58,8 @@ export interface ToolboxStateInput {
 }
 
 export interface ToolboxActions {
+  onOpenDreamSkin?: () => void;
+  onOpenAgyLab?: () => void;
   onOpenLocalGateways: () => void;
   onOpenWebQuota: () => void;
   onOpenEnvShield: () => void;
@@ -126,6 +130,8 @@ export function pulseCmdkKeycaps(target?: HTMLElement | null): void {
 }
 
 const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, string, ToolboxTint]> = [
+  ['dreamskin', 'sparkle', '梦境换肤 Prism', '梦境换肤', '多软件动态壁纸、液态玻璃与护眼换肤工作台', 'violet'],
+  ['agy-lab', 'apps', 'AGY Lab 接入', 'AGY Lab', '一键接入网页额度到 AGY Lab 并核对客户端版本', 'emerald'],
   ['local-gateways', 'apps', '本地网关', '本地网关', getLocalGatewaysCardDesc(), 'sky'],
   ['webquota', 'gemini', '网页额度中继', '网页额度', '将浏览器 Gemini 网页额度转为本地 API 供 IDE 调用', 'emerald'],
   ['env-shield', 'shield', '环境隔离与沙盒', '环境隔离', '为各 AI 账号分配独立网络出口与隔离浏览器环境', 'teal'],
@@ -139,6 +145,12 @@ const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, st
 export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
   const gw = (i.hubSnap?.services ?? []).filter((s) => s.profile.kind !== 'builtin_mcp' && s.local_online);
   const gwSt: [string, ToolboxTone] = formatLocalGatewaysBadge(gw);
+  const ds = i.hubSnap?.services.find((s) => s.profile.id === 'dreamskin-prism');
+  const dsSt: [string, ToolboxTone] = ds?.local_online
+    ? ['运行中 · 17420', 'ok']
+    : ds?.detected_path
+      ? ['一键打开', 'info']
+      : ['按需启动', 'idle'];
 
   const wq = i.webQuota;
   const wqAcc = wq ? wq.accounts.filter((a) => a.health !== 'disabled').length : 0;
@@ -177,7 +189,14 @@ export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
           ? ['需检查', 'warn']
           : ['待配对', 'idle'];
 
+  const agySt: [string, ToolboxTone] =
+    wq && (wq.stage === 'running' || wq.stage === 'reusing_external')
+      ? ['可一键接入', 'ok']
+      : ['一键接入', 'info'];
+
   const pairs: Record<ToolboxCardId, readonly [string, ToolboxTone]> = {
+    dreamskin: dsSt,
+    'agy-lab': agySt,
     'local-gateways': gwSt,
     webquota: wqSt,
     'env-shield': esSt,
@@ -230,21 +249,25 @@ export function buildToolboxHealth(
 }
 
 export const fireToolboxCard = (id: ToolboxCardId, a: ToolboxActions): void =>
-  (id === 'local-gateways'
-    ? a.onOpenLocalGateways
-    : id === 'webquota'
-      ? a.onOpenWebQuota
-      : id === 'env-shield'
-        ? a.onOpenEnvShield
-        : id === 'hub-wizard'
-          ? a.onOpenHubWizard
-          : id === 'fingerprint'
-            ? a.onOpenFingerprint
-            : id === 'watchdog'
-              ? a.onToggleWatchdog
-              : id === 'undo-sessions'
-                ? a.onOpenSessions
-                : a.onOpenOrbRules)();
+  (id === 'dreamskin'
+    ? (a.onOpenDreamSkin ?? a.onOpenLocalGateways)
+    : id === 'agy-lab'
+      ? (a.onOpenAgyLab ?? a.onOpenWebQuota)
+      : id === 'local-gateways'
+        ? a.onOpenLocalGateways
+        : id === 'webquota'
+          ? a.onOpenWebQuota
+          : id === 'env-shield'
+            ? a.onOpenEnvShield
+            : id === 'hub-wizard'
+              ? a.onOpenHubWizard
+              : id === 'fingerprint'
+                ? a.onOpenFingerprint
+                : id === 'watchdog'
+                  ? a.onToggleWatchdog
+                  : id === 'undo-sessions'
+                    ? a.onOpenSessions
+                    : a.onOpenOrbRules)();
 
 const defHealth = (items: ReadonlyArray<ToolboxItemState>): ToolboxHealthSummary => {
   const ok = items.filter((x) => x.tone === 'ok').length;

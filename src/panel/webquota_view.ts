@@ -693,8 +693,8 @@ export function createWebQuotaView(
         legacyRestoreArmed = false;
       });
 
-    const mkTargetCard = (target: WebQuotaAntigravityTarget, title: string, desc: string, primary: boolean) =>
-      D('zo',
+    const mkTargetCard = (target: WebQuotaAntigravityTarget, title: string, desc: string, primary: boolean) => {
+      const box = D('zo',
         mk('div', 'qi', title),
         mk('div', 'qu', desc),
         mkRow(
@@ -702,6 +702,9 @@ export function createWebQuotaView(
           mkBtn(CB, '移除本次接入', () => handlePreviewRevert(target, title), busy()),
         ),
       );
+      box.dataset.wqTarget = target;
+      return box;
+    };
 
     card.append(D('j5',
       mkTargetCard('lab', 'AGY Lab', '按模型能力自动同步上下文与识图，首次请在客户端粘贴本地密钥加密保存。', true),

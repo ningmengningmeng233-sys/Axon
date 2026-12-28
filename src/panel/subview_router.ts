@@ -186,10 +186,10 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     } catch {}
   };
 
-  const openEnvShieldSpotlight = () => {
+  const openWebQuotaSpotlight = (selector: string) => {
     switchPanelView('webquota');
     const spotlight = () => {
-      const card = byId('panel-webquota-view')?.querySelector<HTMLElement>('.es-card');
+      const card = byId('panel-webquota-view')?.querySelector<HTMLElement>(selector);
       if (!card) return;
       card.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
       card.classList.remove('is-spotlight');
@@ -201,7 +201,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
         envShieldSpotlightTimer = null;
       }, 1650);
     };
-    window.requestAnimationFrame(() => window.setTimeout(spotlight, 60));
+    void ensureWebQuotaView().then(() => window.requestAnimationFrame(() => window.setTimeout(spotlight, 60)));
   };
 
   const getToolboxInput = (): ToolboxStateInput => {
@@ -221,9 +221,11 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   };
 
   const getToolboxActions = () => ({
+    onOpenDreamSkin: () => appearanceCtrl.openDreamSkin(),
+    onOpenAgyLab: () => openWebQuotaSpotlight('[data-wq-target="lab"]'),
     onOpenLocalGateways: () => openHubWizard('apps'),
     onOpenWebQuota: () => switchPanelView('webquota'),
-    onOpenEnvShield: () => openEnvShieldSpotlight(),
+    onOpenEnvShield: () => openWebQuotaSpotlight('.es-card'),
     onOpenHubWizard: () => openHubWizard('home'),
     onOpenFingerprint: () => openDashboard('fingerprint'),
     onToggleWatchdog: () => toggleWatchdogInline(),

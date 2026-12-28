@@ -3812,11 +3812,13 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
   const idleItems = buildToolboxItems(idleInput);
   assert.deepEqual(
     idleItems.map((i) => i.id),
-    ['local-gateways', 'webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'watchdog', 'undo-sessions', 'orb-rules'],
+    ['dreamskin', 'agy-lab', 'local-gateways', 'webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'watchdog', 'undo-sessions', 'orb-rules'],
   );
   assert.deepEqual(
     idleItems.map((i) => [i.status, i.tone]),
     [
+      ['按需启动', 'idle'],
+      ['一键接入', 'info'],
       ['未启动', 'idle'],
       ['未启用', 'idle'],
       ['按需开启', 'idle'],
@@ -3841,15 +3843,19 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       ],
     } as never,
   });
-  assert.deepEqual([harkOnly[0].status, harkOnly[0].tone], ['hark 在线', 'ok']);
+  assert.deepEqual([harkOnly[2].status, harkOnly[2].tone], ['hark 在线', 'ok']);
 
   const otherGwOnly = buildToolboxItems({
     ...idleInput,
     hubSnap: {
-      services: [{ profile: { id: 'c1-proxy', kind: 'local_http' }, local_online: true }],
+      services: [
+        { profile: { id: 'c1-proxy', kind: 'local_http' }, local_online: true },
+        { profile: { id: 'dreamskin-prism', kind: 'local_http' }, local_online: false, detected_path: 'C:/prism/main.mjs' },
+      ],
     } as never,
   });
-  assert.deepEqual([otherGwOnly[0].status, otherGwOnly[0].tone], ['1 项在线', 'ok']);
+  assert.deepEqual([otherGwOnly[0].status, otherGwOnly[0].tone], ['一键打开', 'info']);
+  assert.deepEqual([otherGwOnly[2].status, otherGwOnly[2].tone], ['1 项在线', 'ok']);
 
   const liveInput = {
     appSnap: {
@@ -3901,6 +3907,8 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
   assert.deepEqual(
     liveItems.map((i) => [i.status, i.tone]),
     [
+      ['按需启动', 'idle'],
+      ['可一键接入', 'ok'],
       ['hark 等 2 项在线', 'ok'],
       ['运行中 · 2 账号', 'ok'],
       ['保护中', 'ok'],
@@ -3912,7 +3920,7 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
     ],
   );
   const liveHealth = buildToolboxHealth(liveInput, liveItems);
-  assert.equal(liveHealth.label, '6 项在线 · 状态良好');
+  assert.equal(liveHealth.label, '7 项在线 · 状态良好');
   assert.equal(liveHealth.tone, 'ok');
 
   const warnInput = {
@@ -3954,12 +3962,12 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
     appearanceLabel: '烟熏玻璃',
   };
   const warnItems = buildToolboxItems(warnInput);
-  assert.equal(warnItems[1].tone, 'warn');
-  assert.equal(warnItems[2].status, '需留意');
-  assert.equal(warnItems[2].tone, 'warn');
-  assert.equal(warnItems[3].status, '已断开');
-  assert.deepEqual([warnItems[5].status, warnItems[5].tone], ['已关闭', 'idle']);
-  assert.equal(warnItems[6].status, '2 处可还原');
+  assert.equal(warnItems[3].tone, 'warn');
+  assert.equal(warnItems[4].status, '需留意');
+  assert.equal(warnItems[4].tone, 'warn');
+  assert.equal(warnItems[5].status, '已断开');
+  assert.deepEqual([warnItems[7].status, warnItems[7].tone], ['已关闭', 'idle']);
+  assert.equal(warnItems[8].status, '2 处可还原');
 
   const warnHealth = buildToolboxHealth(warnInput, warnItems);
   assert.equal(warnHealth.tone, 'warn');
@@ -3990,6 +3998,8 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
     railList.append(preWizard);
     const hits: string[] = [];
     const actions = {
+      onOpenDreamSkin: () => hits.push('dreamskin'),
+      onOpenAgyLab: () => hits.push('agy-lab'),
       onOpenLocalGateways: () => hits.push('local-gateways'),
       onOpenWebQuota: () => hits.push('webquota'),
       onOpenEnvShield: () => hits.push('env-shield'),
@@ -4008,11 +4018,13 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       false,
       liveHealth,
     );
-    assert.equal(railList.children.length, 8);
-    assert.equal(railList.children[3], preWizard, 'rail must adopt existing #btn-open-hub-wizard node at index 3');
-    assert.equal(railMeta.textContent, '6 项在线 · 状态良好');
+    assert.equal(railList.children.length, 10);
+    assert.equal(railList.children[5], preWizard, 'rail must adopt existing #btn-open-hub-wizard node at index 5');
+    assert.equal(railMeta.textContent, '7 项在线 · 状态良好');
     for (const child of railList.children) child.dispatch('click');
     assert.deepEqual(hits, [
+      'dreamskin',
+      'agy-lab',
       'local-gateways',
       'webquota',
       'env-shield',
