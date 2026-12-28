@@ -105,6 +105,7 @@ export interface HomeCustomPlansController {
   openExternalSafe: (url: string) => Promise<void>;
   loadCustomPlans: () => Promise<void>;
   renderCustomPlansHost: (credsWrap: HTMLElement) => void;
+  openCreateForm: () => void;
   pruneBrowserPushCache: (planId: string) => void;
 }
 
@@ -371,6 +372,7 @@ export function createHomeCustomPlansController(
   const renderCustomPlansHost = (credsWrap: HTMLElement) => {
     if (!cpListEl) {
       const sec = mk('div', 'settings-item');
+      sec.id = 'custom-plans-section';
       sec.dataset.searchItem = 'monitor';
       const head = mk('div', 'row-between');
       cpTBtn = domBtn('micro-btn', '+ 添加套餐', () => { if (!cpBusy) { resetCp(!cpOpen); cpRender(true); } });
@@ -419,11 +421,17 @@ export function createHomeCustomPlansController(
     cpRender(false);
   };
 
+  const openCreateForm = () => {
+    if (cpBusy) return;
+    resetCp(true);
+    cpRender(true, 'url');
+  };
+
   const pruneBrowserPushCache = (planId: string) => {
     if (cpCache) {
       cpCache = cpCache.filter((x) => !(x.plan.id === planId && x.plan.mode === 'browser_push'));
     }
   };
 
-  return { openExternalSafe, loadCustomPlans, renderCustomPlansHost, pruneBrowserPushCache };
+  return { openExternalSafe, loadCustomPlans, renderCustomPlansHost, openCreateForm, pruneBrowserPushCache };
 }

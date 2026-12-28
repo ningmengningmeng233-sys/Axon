@@ -503,3 +503,145 @@ fn default_hub_services_includes_dreamskin_prism_local_only_without_guide_url() 
     assert_eq!(ds.guide_url, None);
     assert!(!ds.pinned_in_menu);
 }
+
+#[test]
+fn legacy_config_without_dreamskin_prism_migrates_only_when_detected() {
+    let legacy_json = r#"{
+        "port": 3927,
+        "hub_services": [
+            {
+                "id": "muse-mcp",
+                "name": "Muse / 云电脑连接",
+                "kind": "builtin_mcp",
+                "port": 0,
+                "exposure": "funnel",
+                "tailscale_port": 443,
+                "description": "legacy",
+                "pinned_in_menu": true
+            }
+        ]
+    }"#;
+    let mut cfg: AppConfig = serde_json::from_slice(legacy_json.as_bytes()).unwrap();
+    assert!(cfg.hub_removed_builtin_ids.is_empty());
+    assert!(!cfg.hub_services.iter().any(|s| s.id == "dreamskin-prism"));
+
+    // 未检测到本机安装时不误补
+    assert!(!super::persist::migrate_builtin_hub_services(&mut cfg, false));
+    assert!(!cfg.hub_services.iter().any(|s| s.id == "dreamskin-prism"));
+
+    // 检测到本机安装时自动补齐
+    assert!(super::persist::migrate_builtin_hub_services(&mut cfg, true));
+    let added = cfg
+        .hub_services
+        .iter()
+        .find(|s| s.id == "dreamskin-prism")
+        .expect("dreamskin-prism should be appended");
+    assert_eq!(added, &super::model::dreamskin_prism_profile());
+
+    // 重复调用保持幂等，不产生重复条目
+    assert!(!super::persist::migrate_builtin_hub_services(&mut cfg, true));
+    assert_eq!(
+        cfg.hub_services
+            .iter()
+            .filter(|s| s.id == "dreamskin-prism")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn dreamskin_prism_tombstone_prevents_resurrection_and_roundtrips_json() {
+    let json = serde_json::json!({
+        "port": 3927,
+        "hub_services": [
+            {
+                "id": "muse-mcp",
+                "name": "Muse / 云电脑连接",
+                "kind": "builtin_mcp",
+                "port": 0,
+                "exposure": "funnel",
+                "tailscale_port": 443,
+                "description": "legacy",
+                "pinned_in_menu": true
+            }
+        ],
+        "hub_removed_builtin_ids": ["dreamskin-prism"]
+    });
+    let mut cfg: AppConfig = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(
+        cfg.hub_removed_builtin_ids,
+        vec!["dreamskin-prism".to_string()]
+    );
+    assert!(!super::persist::migrate_builtin_hub_services(&mut cfg, true));
+    assert!(!cfg.hub_services.iter().any(|s| s.id == "dreamskin-prism"));
+
+    // 序列化往返保持墓碑字段；load_or_default 命中墓碑时不复活也不触发补齐
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    cfg.save(&cfg_path).unwrap();
+    let loaded = AppConfig::load_or_default(&cfg_path).unwrap();
+    assert_eq!(
+        loaded.hub_removed_builtin_ids,
+        vec!["dreamskin-prism".to_string()]
+    );
+    assert!(!loaded.hub_services.iter().any(|s| s.id == "dreamskin-prism"));
+}
+
+#[test]
+fn sync_hub_removed_builtin_ids_tracks_builtins_dedups_and_clears_on_readd() {
+    let mut prev = default_hub_services();
+    prev.push(HubServiceProfile {
+        id: "custom-local-tool".to_string(),
+        name: "自定义工具".to_string(),
+        kind: "local_http".to_string(),
+        port: 19999,
+        launch_path: None,
+        launch_args: Vec::new(),
+        exposure: "none".to_string(),
+        tailscale_port: 0,
+        description: "user custom".to_string(),
+        guide_url: None,
+        pinned_in_menu: false,
+    });
+    let next: Vec<HubServiceProfile> = prev
+        .iter()
+        .filter(|s| {
+            !matches!(
+                s.id.as_str(),
+                "dreamskin-prism"
+                    | "antigravity-usage-monitor"
+                    | "muse-mcp"
+                    | "custom-local-tool"
+            )
+        })
+        .cloned()
+        .collect();
+
+    let mut removed = Vec::new();
+    super::model::sync_hub_removed_builtin_ids(&prev, &next, &mut removed);
+    assert!(removed.iter().any(|id| id == "dreamskin-prism"));
+    assert!(removed.iter().any(|id| id == "antigravity-usage-monitor"));
+    assert!(!removed.iter().any(|id| id == "muse-mcp"));
+    assert!(!removed.iter().any(|id| id == "custom-local-tool"));
+
+    // 重复保存相同差异必须去重
+    let count_after_first = removed.len();
+    super::model::sync_hub_removed_builtin_ids(&prev, &next, &mut removed);
+    assert_eq!(removed.len(), count_after_first);
+
+    // 后续无关保存不得丢失已有墓碑
+    super::model::sync_hub_removed_builtin_ids(&next, &next, &mut removed);
+    assert!(removed.iter().any(|id| id == "dreamskin-prism"));
+    assert!(removed.iter().any(|id| id == "antigravity-usage-monitor"));
+
+    // 重新添加 dreamskin-prism 须清除其墓碑，同时保留其它墓碑
+    let mut readded = next.clone();
+    readded.push(super::model::dreamskin_prism_profile());
+    super::model::sync_hub_removed_builtin_ids(&next, &readded, &mut removed);
+    assert!(!removed.iter().any(|id| id == "dreamskin-prism"));
+    assert!(removed.iter().any(|id| id == "antigravity-usage-monitor"));
+
+    // 再次移除会重新写入墓碑
+    super::model::sync_hub_removed_builtin_ids(&readded, &next, &mut removed);
+    assert!(removed.iter().any(|id| id == "dreamskin-prism"));
+}

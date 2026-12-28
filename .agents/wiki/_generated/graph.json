@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T23:02:57.075Z",
+  "generatedAt": "2026-12-28T10:15:20.198Z",
   "parser": "typescript-5.9.3",
   "totalFiles": 63,
   "importedBy": {
@@ -1247,6 +1247,8 @@
       "components": [],
       "hooks": [],
       "exports": [
+        "WHATS_NEW_SEEN_KEY",
+        "openWhatsNewCard",
         "syncUpdatePolicyUi",
         "triggerManualUpdateCheck",
         "disposeUpdaterUi",

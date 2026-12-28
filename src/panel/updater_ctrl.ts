@@ -8,7 +8,18 @@ import {
   type UpdateStatusDto,
 } from '../shared/ipc.ts';
 import { byId, domBtn, domEl as mk, evOn } from '../shared/format.ts';
-import { appStore, DISMISSED_VER_KEY, selectById, toast } from './ctx.ts';
+import {
+  appearanceCtrl,
+  appStore,
+  DISMISSED_VER_KEY,
+  homeCtrl,
+  routerCtrl,
+  selectById,
+  settingsCtrl,
+  toast,
+} from './ctx.ts';
+
+export const WHATS_NEW_SEEN_KEY = 'axon.whatsNewSeen';
 
 const normPolicy = (val: UpdatePolicy | string | null | undefined): UpdatePolicy =>
   val === 'auto' || val === 'notify' || val === 'off' ? val : 'notify';
@@ -38,6 +49,83 @@ const saveDismissedVer = (ver: string): void => {
     // Ignore storage errors in restricted webviews/tests.
   }
 };
+
+const readWhatsNewSeen = (): string | null => {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(WHATS_NEW_SEEN_KEY) : null;
+  } catch {
+    return null;
+  }
+};
+
+const saveWhatsNewSeen = (ver: string): void => {
+  try {
+    if (typeof localStorage !== 'undefined' && ver) localStorage.setItem(WHATS_NEW_SEEN_KEY, ver);
+  } catch {
+    // Ignore storage errors in restricted webviews/tests.
+  }
+};
+
+function resolveCurrentVersion(): string {
+  if (typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim()) return __APP_VERSION__.trim();
+  const fromStatus = st.lastStatus?.current_version?.trim();
+  if (fromStatus) return fromStatus;
+  if (typeof document !== 'undefined') {
+    const raw = byId('ver-label')?.textContent ?? '';
+    const m = raw.match(/(?:^|\bv|\s)(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function renderWhatsNewCard(force = false): void {
+  if (typeof document === 'undefined') return;
+  const host = byId('whats-new-card');
+  if (!host) return;
+  const ver = resolveCurrentVersion();
+  if (!force) {
+    if (!ver || readWhatsNewSeen() === ver) {
+      host.hidden = true;
+      return;
+    }
+    const obModal = byId('onboarding-modal');
+    if (obModal && obModal.hidden === false) {
+      host.hidden = true;
+      return;
+    }
+  }
+  const head = mk('div', 'module-head');
+  const left = mk('div', 'module-title-left');
+  left.append(mk('span', 'micro-label', '新版功能速达'));
+  if (ver) left.append(mk('span', 'module-meta', fmtVer(ver)));
+  const dismissBtn = domBtn('mini-link', '知道了', () => {
+    if (ver) saveWhatsNewSeen(ver);
+    host.hidden = true;
+  });
+  dismissBtn.id = 'btn-whats-new-dismiss';
+  head.append(left, dismissBtn);
+
+  const actions = mk('div', 'whats-new-actions');
+  const items: ReadonlyArray<readonly [string, string, () => void]> = [
+    ['dreamskin', '梦境换肤 Prism', () => appearanceCtrl.openDreamSkin()],
+    ['custom-plan', '添加中转站套餐', () => homeCtrl.openCustomPlanForm()],
+    ['webquota', '网页额度中继', () => routerCtrl.goView('webquota')],
+    ['fingerprint', '模型验真测速', () => routerCtrl.openDashboard('fingerprint')],
+    ['general', '更新与语言设置', () => settingsCtrl.openSetGroup('general')],
+  ];
+  for (const [id, label, run] of items) {
+    const btn = domBtn('whats-new-btn', label, run);
+    btn.dataset.whatsNewAct = id;
+    actions.append(btn);
+  }
+  host.replaceChildren(head, actions);
+  host.hidden = false;
+}
+
+export function openWhatsNewCard(): void {
+  renderWhatsNewCard(true);
+  byId('whats-new-card')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+}
 
 const st = {
   initialized: false,
@@ -242,6 +330,7 @@ export function syncUpdatePolicyUi(policy?: UpdatePolicy): void {
   if (st.initialized && !st.bootChecked && policy !== undefined && isTauriRuntime()) {
     st.bootChecked = true;
     if (next !== 'off') void runUpdateCheck(false);
+    queueMicrotask(() => renderWhatsNewCard(false));
   }
 }
 
@@ -250,11 +339,16 @@ export async function triggerManualUpdateCheck(): Promise<void> {
 }
 
 let unlistenUpdateStatus: (() => void) | null = null;
+let onboardingObserver: MutationObserver | null = null;
 
 export function disposeUpdaterUi(): void {
   if (unlistenUpdateStatus) {
     unlistenUpdateStatus();
     unlistenUpdateStatus = null;
+  }
+  if (onboardingObserver) {
+    onboardingObserver.disconnect();
+    onboardingObserver = null;
   }
   st.subscribed = false;
 }
@@ -284,6 +378,17 @@ export function initUpdaterUi(): void {
       if (e.key === 'Escape' && host.dataset.state === 'available') host.hidden = true;
     });
   }
+  const obModal = byId('onboarding-modal');
+  if (obModal && typeof MutationObserver !== 'undefined' && !onboardingObserver) {
+    onboardingObserver = new MutationObserver(() => {
+      if (obModal.hidden === false) {
+        const card = byId('whats-new-card');
+        if (card) card.hidden = true;
+      }
+    });
+    onboardingObserver.observe(obModal, { attributes: true, attributeFilter: ['hidden'] });
+  }
   const snap = appStore.get();
   if (snap) syncUpdatePolicyUi(normPolicy(snap.config.update_policy ?? snap.update_policy));
+  if (!isTauriRuntime() || snap) renderWhatsNewCard(false);
 }

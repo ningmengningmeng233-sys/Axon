@@ -68,6 +68,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   let pendingHub401 = false;
   let enginesCenter: EnginesCenterController | null = null;
   let enginesCenterPromise: Promise<EnginesCenterController | null> | null = null;
+  let enginesAutoScanned = false;
   let webquotaReqSeq = 0;
   let hubSnapReqSeq = 0;
   let watchdogBusy = false;
@@ -95,8 +96,10 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   const ensureEnginesCenter = (forceRefresh = false) => {
     const host = byId('engine-center-host');
     if (!host) return;
+    const shouldForce = forceRefresh || (!enginesAutoScanned && !enginesCenter?.getSnapshot());
+    if (shouldForce) enginesAutoScanned = true;
     if (enginesCenter) {
-      void enginesCenter.refresh(forceRefresh);
+      void enginesCenter.refresh(shouldForce);
       return;
     }
     if (!enginesCenterPromise) {
@@ -116,7 +119,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
           return null;
         });
     }
-    void enginesCenterPromise.then((ctrl) => ctrl?.refresh(forceRefresh));
+    void enginesCenterPromise.then((ctrl) => ctrl?.refresh(shouldForce));
   };
 
   const ensureHubWizard = (): Promise<HubWizardController> => {
@@ -489,6 +492,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     window.scrollTo?.(0, 0);
   };
 
+  onClick('btn-quick-fingerprint', () => openDashboard('fingerprint'));
   onClick('btn-clients-dashboard', () => switchPanelView('tools'));
   onClick('btn-heatmap-compare', openTrendsWithContext);
   onClick('btn-sessions-dashboard', () => { bridgeCtrl.syncBridge(); switchPanelView('sessions'); });
@@ -548,6 +552,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     openTrends: openTrendsWithContext,
     renderSub: renderActiveSubview,
     goView: switchPanelView,
+    openDashboard,
     openHub: openHubWizard,
     closeHub: () => { hubWizard?.close(); },
     isHubOpen: () => Boolean(hubWizard?.isOpen()),

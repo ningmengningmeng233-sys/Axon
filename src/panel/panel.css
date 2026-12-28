@@ -893,8 +893,7 @@ html[data-theme="light"] .ze{background:var(--surface-popover)}
 .wq-btn-primary{background:var(--i);border-color:transparent;color:var(--lg-accent-ink,var(--z))}
 .wq-test-result{border:var(--bh)}
 .cmdk-fk{font-family:inherit}
-.wq-home-card.is-collapsed{padding-block:5px;opacity:.72;transition:opacity .18s var(--ux-ease),border-color .18s var(--ux-ease)}
-.wq-home-card.is-collapsed:focus-within{opacity:1}
+.wq-home-card.is-collapsed{padding-block:5px;transition:border-color .18s var(--ux-ease)}
 .wq-home-card .wq-btn-primary{background:var(--as);color:var(--accent);border-color:var(--ac44)}
 .wq-status-pill.is-ok{--c:var(--ok)}
 .wq-status-pill.is-warn{--c:var(--v)}
@@ -952,7 +951,7 @@ html[data-theme="light"] .ze{background:var(--surface-popover)}
 .eng-pill.is-ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 38%,transparent);background:color-mix(in srgb,var(--ok) 11%,transparent)}
 .eng-pill.is-warn{color:var(--o);border-color:color-mix(in srgb,var(--o) 38%,transparent);background:color-mix(in srgb,var(--o) 11%,transparent)}
 .cp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
-@media (hover:hover){.wq-home-card.is-collapsed:hover{opacity:1}.wq-home-card .wq-btn-primary:hover:not(:disabled){background:color-mix(in srgb,var(--i) 22%,transparent);color:var(--i);border-color:color-mix(in srgb,var(--i) 62%,transparent)}.wq-btn-primary:hover:not(:disabled){background:color-mix(in srgb,var(--i) 88%,var(--z));color:var(--lg-accent-ink,var(--z));border-color:transparent}.jj:hover:not(:disabled){background:color-mix(in srgb,var(--err) 14%,transparent);border-color:var(--err)}.zp:hover{background:var(--ch);border-color:var(--i);color:var(--i)}.tb-cmdk-btn:hover .tb-keytop{color:var(--z);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ux-accent) 44%,var(--ux-line-2)),var(--s1)}.tb-card:hover,.tb-mini-card:hover{transform:translateY(-1px);border-color:color-mix(in srgb,var(--c,var(--i)) 45%,var(--btn-bh));background:color-mix(in srgb,var(--c,var(--i)) 8%,var(--surface-elevated,var(--ch)));box-shadow:var(--s1),0 6px 16px color-mix(in srgb,var(--shadow) 32%,transparent)}.eng-row:hover{border-color:var(--ls);background:var(--ch)}}
+@media (hover:hover){.wq-home-card .wq-btn-primary:hover:not(:disabled){background:color-mix(in srgb,var(--i) 22%,transparent);color:var(--i);border-color:color-mix(in srgb,var(--i) 62%,transparent)}.wq-btn-primary:hover:not(:disabled){background:color-mix(in srgb,var(--i) 88%,var(--z));color:var(--lg-accent-ink,var(--z));border-color:transparent}.jj:hover:not(:disabled){background:color-mix(in srgb,var(--err) 14%,transparent);border-color:var(--err)}.zp:hover{background:var(--ch);border-color:var(--i);color:var(--i)}.tb-cmdk-btn:hover .tb-keytop{color:var(--z);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ux-accent) 44%,var(--ux-line-2)),var(--s1)}.tb-card:hover,.tb-mini-card:hover{transform:translateY(-1px);border-color:color-mix(in srgb,var(--c,var(--i)) 45%,var(--btn-bh));background:color-mix(in srgb,var(--c,var(--i)) 8%,var(--surface-elevated,var(--ch)));box-shadow:var(--s1),0 6px 16px color-mix(in srgb,var(--shadow) 32%,transparent)}.eng-row:hover{border-color:var(--ls);background:var(--ch)}}
 .cp-adv summary{cursor:pointer;font-size:12px;color:var(--j);user-select:none}
 .cp-adv textarea{margin-top:4px}
 .update-banner{gap:8px;align-items:center}
@@ -986,3 +985,9 @@ html[data-theme="light"] .ze{background:var(--surface-popover)}
 .free-notice a:hover{color:var(--accent)}
 .drawer-foot{flex-wrap:wrap}
 .drawer-foot .free-notice{flex:1 0 100%}
+.whats-new-card{border:var(--b1);border-radius:12px;padding:9px 11px;background:var(--cb);gap:8px}
+.whats-new-card[hidden]{display:none}
+.whats-new-actions{display:flex;flex-wrap:wrap;gap:6px}
+.whats-new-btn{display:inline-flex;align-items:center;min-height:28px;padding:3px 10px;border:var(--b1);border-radius:var(--lg-r-sm);background:var(--sn);color:var(--z);font-size:12px;font-weight:600;cursor:pointer;transition:background-color .15s var(--ux-ease),border-color .15s var(--ux-ease),color .15s var(--ux-ease)}
+@media (hover:hover){.whats-new-btn:hover{background:var(--as);border-color:var(--ac44);color:var(--i)}}
+@media (min-width:860px){#home-modules-flow>#whats-new-card{grid-column:1 / -1}}

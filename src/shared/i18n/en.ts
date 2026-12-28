@@ -2779,7 +2779,7 @@ SSE ^8;}~B	Run SSE streaming speed test
 主推配合 Muse ^4^O：选?5=Z，把~<的!u粘进 Muse 就行	advised with Muse / Cloud AI: pick a tunnel route below and paste the generated URL
 选「&6 (5~15s^p/「%G (15~35s^p，!F~s~t」看三栏&5	Choose Quick (5-15s) or Deep (15-35s) and click Verify for a 3-column audit
 ~p在%t^F或磁盘映像中~+。请把~K移到~u，Mac 也可移到「@V;m」	Running from a temporary folder or disk image. move Axon to Desktop
-&M~[&YHTTP #+@a^d~R，~:~s&N或转!3~j~H^r	Monitor local HTTP gateways and custom ports with 1-click start/stop and secure mobile access
+&M~[&YHTTP #+@a^d~R（含梦境换肤 Prism），~:~s&N或转!3~j~H^r	Monitor local HTTP gateways, custom ports & Prism with 1-click start/stop and secure mobile access
 3. API ~k点!H「~5#O后~W；~9;|!H#G={名^X	3. Paste Local Key copied above and enter any available model ID
 ~S已~>，但还![^j到?l%BGoogle ~V。请~{@z#D2&0	Engine running, waiting for Google account sync~dcomplete Step 2
 ~e已经插上~j;-但~j弹出=m^n=A」还没~q。点完^n再点&y~y	Phone detected over USB, awaiting "Allow USB Debugging" confirmation on phone screen
@@ -2821,7 +2821,7 @@ SSE ^8;}~B	Run SSE streaming speed test
 Tailscale @|^>~h~c^C~y~0	Tailscale is not read?yopen the Tailscale app to check login
 3. ~k~W!H~5=m=-&H^X@6!x	3. Paste the Local Key copied above to start chatting
 !1~c即连与掉线?I，^t波动!{接回	Auto-connect on launch and auto-reconnect on drop are both enabled
-&M^Q~7%N#+@a^d&N及~j^r	Manage local gateways, custom ports, and secure phone QR access in one place
+&M^Q~7%N网关、梦境换肤 Prism 与@a^d&N及~j^r	Manage local gateways, Prism, custom ports, and secure phone QR access in one place
 *2?I未~f，家里宽带闪断后不!{@g	Auto-reconnect is off~dbrief network drops will not recover auto
 @R进程#r^H退出*9按退避&R!/性#8	Gateway exited repeatedly and is cooling down with backoff
 &I~t^h后~2留档，;Y&u~2^i?n	Auto-saved on first pass for future drift & downgrade detection
@@ -3335,6 +3335,19 @@ d['外部扩展（如 MCP-SuperAssistant-G）可直接填写上方 /mcp 网址�
 d['前往下载新版'] = 'Download update';
 d['智枢免费开源 · 禁商用倒卖（付费购得请退款）'] = 'Free & open-source · Non-commercial (request refund if sold)';
 d['开源主页'] = 'GitHub';
+Object.assign(d, {
+  '一键打开': 'Open',
+  '去开启 ›': 'Enable ›',
+  '新版功能': "What's New",
+  '新版功能速达': "What's New",
+  '梦境换肤 Prism 工作台 ›': 'Prism Theme Studio ›',
+  '跨端动态壁纸工作台': 'Wallpaper Studio',
+  '浏览器 Gemini 会员转本地 API': 'Browser Gemini to Local API',
+  '模型验真测速': 'Verify & Speed',
+  '添加中转站套餐': 'Add Relay Plan',
+  '更新与语言设置': 'Updates & Language',
+  '未检测到梦境换肤 Prism，请先安装或指定程序': 'Prism not detected; install or pick path first',
+});
 export const EN_DICT: Readonly<Record<string, string>> = d;
 const pList: LocalePattern[] = raw.slice(cut + 2).split('\n').map((l): LocalePattern => {
   const t = l.indexOf('\t');

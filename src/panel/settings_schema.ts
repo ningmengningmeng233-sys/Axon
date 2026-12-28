@@ -91,6 +91,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
       ['raw', rowItem('appearance', '强调色 颜色 accent', '自定义强调色', `<div class="inline-field"><input id="input-accent-color" type="color" value="#b7ead4" />${mb('btn-reset-accent', '重置')}</div>`)],
       ['raw', rowItem('appearance', '背景图 壁纸 图片', '自定义玻璃背景图', `<div class="inline-field"><label class="micro-btn upload-label" for="input-bg-image">选图</label><input id="input-bg-image" type="file" accept="image/*" hidden />${mb('btn-clear-bg-image', '清除', ' hidden')}</div>`)],
       ['rng', 'slider-bg-opacity', '背景图透明度', '背景图 透明度', 0, 100, 1, 28, 'val-bg-opacity', '28%', 'bg-opacity-row', true],
+      ['raw', rowItem('appearance', '梦境 换肤 Prism 动态 壁纸 工作台 dreamskin', '梦境换肤 Prism（跨端动态壁纸工作台）', mb('btn-open-dreamskin', '一键打开'))],
     ],
   },
   {

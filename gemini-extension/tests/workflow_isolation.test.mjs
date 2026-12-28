@@ -17,7 +17,9 @@ import {
   getWorkflowState,
 } from "../src/client.js";
 import {
+  ENHANCEMENTS_COLLAPSED_KEY,
   ENHANCEMENTS_STORAGE_KEY,
+  createEnhancementsController,
   normalizeEnhancementsConfig,
   readEnhancementsConfig,
   writeEnhancementsConfig,
@@ -41,6 +43,8 @@ class TestElement {
   constructor(tagName) {
     this.tagName = String(tagName).toUpperCase();
     this.attrs = new Map();
+    this.dataset = {};
+    this.hidden = false;
     this.children = [];
     this.parentElement = null;
     this._text = "";
@@ -886,5 +890,114 @@ test("panel_enhancements storage defaults off and panel split files all stay <= 
   for (const full of panelFiles) {
     const lines = fs.readFileSync(full, "utf8").split(/\r?\n/).length;
     assert.ok(lines <= 900, `${path.basename(full)} exceeds 900 lines (${lines})`);
+  }
+});
+
+test("panel_enhancements defaults expanded with switches off and persists manual collapse state", async () => {
+  const { body, restore } = createIsolationDomEnv({ emptyBody: true });
+
+  const mountAnchor = (targetBody) => {
+    const anchor = new TestElement("section");
+    anchor.id = "plan-sync-card";
+    anchor.insertAdjacentElement = (position, el) => {
+      assert.equal(position, "afterend");
+      const idx = targetBody.children.indexOf(anchor);
+      if (el.parentElement) el.remove();
+      el.parentElement = targetBody;
+      targetBody.children.splice(idx + 1, 0, el);
+      return el;
+    };
+    targetBody.append(anchor);
+    return anchor;
+  };
+
+  const resetDom = (targetBody) => {
+    targetBody.replaceChildren();
+    mountAnchor(targetBody);
+  };
+
+  try {
+    // 1. Fresh open: expanded by default, both switches remain false
+    resetDom(body);
+    const state = {
+      enhancementsConfig: { projectDockEnabled: false, autoTaskModeEnabled: false },
+    };
+    const ctrl1 = createEnhancementsController({ state, showToast: () => {} });
+    ctrl1.setupEnhancementsControls();
+    await new Promise((r) => setTimeout(r, 5));
+
+    const card1 = globalThis.document.getElementById("axon-enhancements-card");
+    const body1 = globalThis.document.getElementById("axon-enhancements-body");
+    const trigger1 = globalThis.document.getElementById("axon-enhancements-collapse");
+    const label1 = globalThis.document.getElementById("axon-enhancements-collapse-label");
+    const dock1 = globalThis.document.getElementById("axon-enh-project-dock");
+    const task1 = globalThis.document.getElementById("axon-enh-auto-task");
+    assert.ok(card1 && body1 && trigger1 && label1 && dock1 && task1);
+    assert.equal(card1.dataset.collapsed, "false");
+    assert.equal(body1.hidden, false);
+    assert.equal(trigger1.getAttribute("aria-expanded"), "true");
+    assert.equal(dock1.checked, false);
+    assert.equal(task1.checked, false);
+    assert.equal(globalThis.localStorage.getItem(ENHANCEMENTS_COLLAPSED_KEY), null);
+
+    // 2. Manual collapse writes '1'
+    trigger1.click();
+    assert.equal(card1.dataset.collapsed, "true");
+    assert.equal(body1.hidden, true);
+    assert.equal(trigger1.getAttribute("aria-expanded"), "false");
+    assert.equal(globalThis.localStorage.getItem(ENHANCEMENTS_COLLAPSED_KEY), "1");
+
+    // 3. Reload keeps collapsed state while switches stay false
+    resetDom(body);
+    const ctrl2 = createEnhancementsController({ state, showToast: () => {} });
+    ctrl2.setupEnhancementsControls();
+    await new Promise((r) => setTimeout(r, 5));
+
+    const card2 = globalThis.document.getElementById("axon-enhancements-card");
+    const body2 = globalThis.document.getElementById("axon-enhancements-body");
+    const trigger2 = globalThis.document.getElementById("axon-enhancements-collapse");
+    const label2 = globalThis.document.getElementById("axon-enhancements-collapse-label");
+    assert.equal(card2.dataset.collapsed, "true");
+    assert.equal(body2.hidden, true);
+    assert.equal(trigger2.getAttribute("aria-expanded"), "false");
+    assert.equal(globalThis.document.getElementById("axon-enh-project-dock").checked, false);
+    assert.equal(globalThis.document.getElementById("axon-enh-auto-task").checked, false);
+
+    // 4. Re-expand via collapse label writes '0' and survives reload
+    label2.click();
+    assert.equal(card2.dataset.collapsed, "false");
+    assert.equal(body2.hidden, false);
+    assert.equal(trigger2.getAttribute("aria-expanded"), "true");
+    assert.equal(globalThis.localStorage.getItem(ENHANCEMENTS_COLLAPSED_KEY), "0");
+
+    resetDom(body);
+    const ctrl3 = createEnhancementsController({ state, showToast: () => {} });
+    ctrl3.setupEnhancementsControls();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(globalThis.document.getElementById("axon-enhancements-card").dataset.collapsed, "false");
+    assert.equal(globalThis.document.getElementById("axon-enhancements-body").hidden, false);
+
+    // 5. Restricted localStorage falls back safely to expanded without throwing
+    globalThis.localStorage = {
+      getItem() {
+        throw new Error("SecurityError");
+      },
+      setItem() {
+        throw new Error("SecurityError");
+      },
+    };
+    resetDom(body);
+    const ctrl4 = createEnhancementsController({ state, showToast: () => {} });
+    ctrl4.setupEnhancementsControls();
+    await new Promise((r) => setTimeout(r, 5));
+    const card4 = globalThis.document.getElementById("axon-enhancements-card");
+    const body4 = globalThis.document.getElementById("axon-enhancements-body");
+    assert.equal(card4.dataset.collapsed, "false");
+    assert.equal(body4.hidden, false);
+    globalThis.document.getElementById("axon-enhancements-collapse").click();
+    assert.equal(card4.dataset.collapsed, "true");
+    assert.equal(body4.hidden, true);
+  } finally {
+    restore();
   }
 });

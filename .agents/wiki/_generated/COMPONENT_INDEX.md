@@ -38,7 +38,7 @@ _当前未检测到导出的 `use*` Hooks。_
 | `disposeHomeTrendLite`, `renderHomeTrendLite` | 2 | `src/panel/home_trend_lite.ts` |
 | `readyCloudEndpoint`, `isCloudEndpointPublic`, `WECHAT_MUSE_BRIDGE_PROMPT`, `evaluateWechatAwayReadiness`, `EXTRA_GATEWAY_PRESETS`, `mergeHubPresets` (+1) | 2 | `src/panel/hub_wizard.ts` |
 | `initSubviewRouter` | 2 | `src/panel/subview_router.ts` |
-| `syncUpdatePolicyUi`, `triggerManualUpdateCheck`, `disposeUpdaterUi`, `initUpdaterUi` | 2 | `src/panel/updater_ctrl.ts` |
+| `WHATS_NEW_SEEN_KEY`, `openWhatsNewCard`, `syncUpdatePolicyUi`, `triggerManualUpdateCheck`, `disposeUpdaterUi`, `initUpdaterUi` | 2 | `src/panel/updater_ctrl.ts` |
 | `installPrismPointerFx` | 2 | `src/shared/prism_fx.ts` |
 | `SETTINGS_GROUPS`, `renderSettingsSections` | 1 | `src/panel/settings_schema.ts` |
 | `isTauriRuntime`, `listenEvent`, `createEmptyMonitorSnapshot`, `createEmptyWebQuotaStatus`, `ipc`, `envShieldSnapshot` (+6) | 1 | `src/shared/ipc/client.ts` |

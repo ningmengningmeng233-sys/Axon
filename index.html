@@ -151,6 +151,7 @@
     <div class="panel-workspace">
       <div class="panel-main-col">
         <div id="home-modules-flow" class="view-stage">
+      <section id="whats-new-card" class="home-card whats-new-card" hidden></section>
       <!-- 卡 1: 总览与 ¥/$ 费用含周期秒切 -->
       <section class="home-card" data-module-id="overview">
         <div class="card-toolbar">
@@ -200,6 +201,7 @@
             <span id="limits-meta" class="module-meta">—</span>
           </div>
           <div class="module-head-actions">
+            <button id="btn-add-custom-plan" class="micro-btn" type="button" title="添加中转站套餐">+ 添加套餐</button>
             <button id="btn-refresh-limits" class="micro-btn" type="button" title="刷新套餐额度">刷新额度</button>
             <button id="btn-config-limits" class="mini-link" type="button">配置 ›</button>
           </div>
@@ -312,9 +314,9 @@
         </div>
       </div>
       <div class="footer-quick-pills">
+        <button class="quick-pill" type="button" data-panel-view="webquota">网页额度</button>
+        <button id="btn-quick-fingerprint" class="quick-pill" type="button">模型验真</button>
         <button class="quick-pill" type="button" data-panel-view="tools">软件</button>
-        <button class="quick-pill" type="button" data-panel-view="projects">项目</button>
-        <button class="quick-pill" type="button" data-panel-view="trends">趋势</button>
         <button class="quick-pill" type="button" data-panel-view="toolbox">工具箱</button>
       </div>
       <div class="footer-actions">
@@ -344,8 +346,9 @@
             <button class="settings-nav-item" type="button" data-settings-nav="labs">实验室 / 高级</button>
           </div>
           <div class="settings-sidebar-foot">
-            <span id="sidebar-ver-label" class="sidebar-ver-label">智枢 v2.4.0</span>
+            <span id="sidebar-ver-label" class="sidebar-ver-label">智枢 v2.4.1</span>
             <span class="foot-links">
+              <a id="sidebar-link-whats-new" href="#">新版功能</a> ·
               <a id="sidebar-link-open-log" href="#">日志</a> ·
               <a id="sidebar-link-reset-token" href="#">重置连接密码</a> ·
               <a id="sidebar-link-quit" href="#">退出</a>
@@ -357,8 +360,9 @@
         <div id="settings-search-empty" class="empty-quiet" hidden>未找到匹配的设置项，换个关键词试试</div>
         <div id="settings-sections-host" style="display:contents"></div>
         <div class="drawer-foot">
-          <span id="ver-label">智枢 v2.4.0</span>
+          <span id="ver-label">智枢 v2.4.1</span>
           <span class="foot-links">
+            <a id="link-whats-new" href="#">新版功能</a> ·
             <a id="link-open-log" href="#">日志</a> ·
             <a id="link-reset-token" href="#">重置连接密码</a> ·
             <a id="link-quit" href="#">退出</a>

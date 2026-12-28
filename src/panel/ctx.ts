@@ -13,6 +13,7 @@ import type {
   AppStateSnapshot,
   CheckpointSummary,
   CurrencyCode,
+  DashboardTab,
   EnvShieldSnapshotDto,
   ExportFormat,
   HomeModulePref,
@@ -441,6 +442,7 @@ export interface AppearanceCtrl {
   syncBallToggle: (show: boolean) => void;
   syncWinBehav: (behavior: WindowBehavior) => void;
   pickOrbImg: () => void;
+  openDreamSkin: () => void;
   disposeLook: () => void;
 }
 const defaultAppearanceCtrl = (): AppearanceCtrl => ({
@@ -452,6 +454,7 @@ const defaultAppearanceCtrl = (): AppearanceCtrl => ({
   syncBallToggle: noop,
   syncWinBehav: noop,
   pickOrbImg: noop,
+  openDreamSkin: noop,
   disposeLook: noop,
 });
 export const appearanceCtrl: AppearanceCtrl = defaultAppearanceCtrl();
@@ -468,6 +471,7 @@ export interface HomeCtrl {
   renderCli: () => void;
   renderSess: () => void;
   renderCreds: () => void;
+  openCustomPlanForm: () => void;
   renderMon: (snap: MonitorSnapshot) => void;
   applyCur: (next: CurrencyCode) => void;
   refreshMon: (force?: boolean) => Promise<void>;
@@ -487,6 +491,7 @@ const defaultHomeCtrl = (): HomeCtrl => ({
   renderCli: noop,
   renderSess: noop,
   renderCreds: noop,
+  openCustomPlanForm: noop,
   renderMon: noop,
   applyCur: noop,
   refreshMon: noopAsync,
@@ -532,6 +537,7 @@ export interface RouterCtrl {
   openTrends: () => void;
   renderSub: () => void;
   goView: (view: ActivePanelView) => void;
+  openDashboard: (tab?: DashboardTab, modelHint?: string) => void;
   openHub: (tab?: HubTabId) => void;
   closeHub: () => void;
   isHubOpen: () => boolean;
@@ -556,6 +562,7 @@ const defaultRouterCtrl = (): RouterCtrl => ({
   openTrends: noop,
   renderSub: noop,
   goView: noop,
+  openDashboard: noop,
   openHub: noop,
   closeHub: noop,
   isHubOpen: () => false,

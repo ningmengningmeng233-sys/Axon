@@ -512,8 +512,8 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
         let scale = panel.scale_factor().unwrap_or(1.0);
         let min_w = (240.0 * scale).round() as i32;
         let min_h = (140.0 * scale).round() as i32;
-        let def_w = (360.0 * scale).round() as i32;
-        let def_h = (616.0 * scale).round() as i32;
+        let def_w = (420.0 * scale).round() as i32;
+        let def_h = (640.0 * scale).round() as i32;
         let cur_w = pr.right - pr.left;
         let cur_h = pr.bottom - pr.top;
         let needs_heal = cur_w < min_w || cur_h < min_h;
@@ -648,8 +648,8 @@ pub fn present_panel_window_with_behavior(
                     if cur_w < min_w || cur_h < min_h || cur_w > work_w || cur_h > work_h {
                         let (def_w_log, def_h_log) =
                             crate::platform::comfortable_logical_size_for_zoom(
-                                360,
-                                616,
+                                420,
+                                640,
                                 zoom_clamped,
                             );
                         let target_w = ((def_w_log as f64) * scale).round() as i32;

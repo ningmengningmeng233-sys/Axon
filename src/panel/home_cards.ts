@@ -174,6 +174,16 @@ export function initHomeCards(ctx: PanelCtx): void {
   onClick('btn-refresh-limits', () => {
     if (isTauriRuntime()) limitsCtrl.refreshAllLimits('套餐额度已刷新', '刷新额度失败');
   });
+  const openAddCustomPlan = () => {
+    settingsCtrl.openSetGroup('monitor');
+    credsFormCtrl.renderLimitCredsList();
+    customPlansCtrl.openCreateForm();
+    window.setTimeout(() => {
+      byId('custom-plans-section')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }, 90);
+  };
+
+  onClick('btn-add-custom-plan', openAddCustomPlan);
   onClick('btn-config-limits', () => settingsCtrl.openSetGroup('monitor'));
 
   document.querySelectorAll<HTMLButtonElement>('.period-pill[data-period]').forEach((btn) => {
@@ -231,6 +241,7 @@ export function initHomeCards(ctx: PanelCtx): void {
     renderCli: renderer.renderClientsCard,
     renderSess: sessionsCtrl.renderSessionsCard,
     renderCreds: credsFormCtrl.renderLimitCredsList,
+    openCustomPlanForm: openAddCustomPlan,
     renderMon: renderMonitorSnapshot,
     applyCur: applyCurrency,
     refreshMon: refreshMonitor,

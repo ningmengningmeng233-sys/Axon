@@ -8,7 +8,7 @@
 <br />
 
 <p>
-  <a href="https://github.com/ningmengningmeng233-sys/Axon/releases"><img src="https://img.shields.io/badge/Version-v2.4.0-10b981?style=for-the-badge" alt="Version v2.4.0" /></a>
+  <a href="https://github.com/ningmengningmeng233-sys/Axon/releases"><img src="https://img.shields.io/badge/Version-v2.4.1-10b981?style=for-the-badge" alt="Version v2.4.1" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0%20免费非商用-f59e0b?style=for-the-badge" alt="License MITNC-1.0 Non-Commercial" /></a>
   <img src="https://img.shields.io/badge/Windows-≤6MiB%20绿色便携版-0ea5e9?style=for-the-badge&logo=windows&logoColor=white" alt="Windows Portable <= 6 MiB" />
   <img src="https://img.shields.io/badge/macOS-通用版%20(M1~M4%20%2B%20Intel)-6366f1?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal" />
@@ -37,7 +37,7 @@
 
 想让 **Muse、Gemini 网页版或云端 AI** 安全操作你本地的一个文件夹，又担心 AI 乱删文件、乱跑命令？出门想通过微信让家里的电脑干活，却怕电源休眠或临时线路断线卡住？想一眼看清电脑上 **DSH 各渠道与 Z Code 还剩多少额度、今天花了多少钱**，又不想折腾黑框命令行？
 
-**智枢（Axon）v2.4.0** 是 **中文用户的 AI 额度总管 + 本地安全连接器**，支持 Windows 与 macOS 双平台。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 6 MiB 以内的轻量桌面应用里。
+**智枢（Axon）v2.4.1** 是 **中文用户的 AI 额度总管 + 本地安全连接器**，支持 Windows 与 macOS 双平台。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 6 MiB 以内的轻量桌面应用里。
 
 ---
 

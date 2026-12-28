@@ -10,9 +10,9 @@
    - 禁止：前端将 `workspace://changed` 事件载荷当作对象解构，或直接向用户呈现 16 位 hex 的 SHA-256 `workspace_id`。
    - 必须：明确 `workspace://changed` 载荷仅为 `string` 类型的 `workspace_id`；展示时必须通过 `resolveWorkspaceLabel` 结合 `config.active_workspace` 与 `recent_workspaces` 映射为人类可读的工作区目录名。
 
-3. **[Tauri/Window] 多窗口配置变更必须同步更新冒烟契约与窗口记忆**：
-   - 禁止：仅修改 `tauri.conf.json` 的窗口列表或最小尺寸，漏掉 Rust 端集成测试契约。
-   - 必须：增删改窗口属性或品牌标题（`智枢` / `智枢 · ...`，严禁残留「试验版」）时同步更新 `src-tauri/tests/skeleton_smoke.rs` 与 `brand_guard.ts` 校验锚点；可拉伸窗口接入 `Moved`/`Resized` 500ms 节流持久化 `panel_bounds`，呼出时优先恢复并钳制在显示器工作区内，避免无条件重置。
+3. **[Tauri/Window] 多窗口配置/默认尺寸变更必须同步冒烟契约、平台缩放基准与钳制断言**：
+   - 禁止：仅修改 `tauri.conf.json` 的窗口列表、默认尺寸或最小尺寸，漏掉 Rust 端集成测试契约、`platform/` 硬编码缩放基准常量或缩放钳制单测。
+   - 必须：增删改窗口属性或品牌标题（`智枢` / `智枢 · ...`，严禁残留「试验版」）时同步更新 `src-tauri/tests/skeleton_smoke.rs` 与 `brand_guard.ts` 校验锚点；修改默认窗口尺寸时必须同步对齐 `src-tauri/src/platform/mod.rs` 的 `ZoomWindowKind`、`src-tauri/src/platform/win/popup.rs` 的默认自愈与缩放回退常量，以及 `platform/mod.rs` / `platform/win/mod.rs` 对应基准与工作区钳制断言（保留最小硬底与用户已保存 `panel_bounds`）；可拉伸窗口接入 `Moved`/`Resized` 500ms 节流持久化 `panel_bounds`，呼出时优先恢复并钳制在显示器工作区内，避免无条件重置。
 
 4. **[Rust/Build] Windows 大规模集成测试并发链接防页面文件溢出**：
    - 禁止：在 Windows 环境无约束并发链接 12+ 个大型 Tauri 集成测试二进制导致触发 `os error 1455`（页面文件不足）。

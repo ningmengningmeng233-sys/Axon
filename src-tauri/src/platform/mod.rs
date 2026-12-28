@@ -35,7 +35,7 @@ impl ZoomWindowKind {
     /// Returns `(base_comfort_w, base_comfort_h, hard_min_w, hard_min_h)` in logical pixels.
     pub fn base_dims(self) -> Option<(i32, i32, i32, i32)> {
         match self {
-            Self::Main => Some((360, 616, 240, 140)),
+            Self::Main => Some((420, 640, 240, 140)),
             Self::Approve => Some((436, 428, 380, 320)),
             Self::Other => None,
         }
@@ -1502,10 +1502,10 @@ mod tests {
 
     #[test]
     fn comfortable_logical_size_covers_75_100_125_150_for_main_and_approve() {
-        assert_eq!(comfortable_logical_size_for_zoom(360, 616, 75), (360, 616));
-        assert_eq!(comfortable_logical_size_for_zoom(360, 616, 100), (360, 616));
-        assert_eq!(comfortable_logical_size_for_zoom(360, 616, 125), (450, 770));
-        assert_eq!(comfortable_logical_size_for_zoom(360, 616, 150), (540, 924));
+        assert_eq!(comfortable_logical_size_for_zoom(420, 640, 75), (420, 640));
+        assert_eq!(comfortable_logical_size_for_zoom(420, 640, 100), (420, 640));
+        assert_eq!(comfortable_logical_size_for_zoom(420, 640, 125), (525, 800));
+        assert_eq!(comfortable_logical_size_for_zoom(420, 640, 150), (630, 960));
 
         assert_eq!(comfortable_logical_size_for_zoom(436, 428, 75), (436, 428));
         assert_eq!(comfortable_logical_size_for_zoom(436, 428, 100), (436, 428));
@@ -1519,31 +1519,32 @@ mod tests {
         let t0 = WindowZoomTrack::default();
 
         // Main: 100% -> 125% -> 150% -> 125% -> 100% -> 75%
-        let r100 = compute_zoom_adjusted_rect(ZoomWindowKind::Main, (100, 100, 360, 616), work_1080p, 1.0, 100, false, false, t0);
-        assert_eq!(r100.rect, (100, 100, 360, 616));
+        let r100 = compute_zoom_adjusted_rect(ZoomWindowKind::Main, (100, 100, 420, 640), work_1080p, 1.0, 100, false, false, t0);
+        assert_eq!(r100.rect, (100, 100, 420, 640));
         assert!(!r100.changed);
 
         let r125 = compute_zoom_adjusted_rect(ZoomWindowKind::Main, r100.rect, work_1080p, 1.0, 125, false, false, r100.next_track);
-        assert_eq!(r125.rect, (100, 100, 450, 770));
+        assert_eq!(r125.rect, (100, 100, 525, 800));
         assert!(r125.changed);
-        assert_eq!(r125.next_track.pre_zoom_w, Some(360));
-        assert_eq!(r125.next_track.pre_zoom_h, Some(616));
+        assert_eq!(r125.next_track.pre_zoom_w, Some(420));
+        assert_eq!(r125.next_track.pre_zoom_h, Some(640));
 
         let r150 = compute_zoom_adjusted_rect(ZoomWindowKind::Main, r125.rect, work_1080p, 1.0, 150, false, false, r125.next_track);
-        assert_eq!(r150.rect, (100, 100, 540, 924));
-        assert_eq!(r150.next_track.pre_zoom_w, Some(360));
-        assert_eq!(r150.next_track.pre_zoom_h, Some(616));
+        // 起点 y=100 + 高 960 = 1060 > 工作区底边 1040，钳制到 y=80
+        assert_eq!(r150.rect, (100, 80, 630, 960));
+        assert_eq!(r150.next_track.pre_zoom_w, Some(420));
+        assert_eq!(r150.next_track.pre_zoom_h, Some(640));
 
         let back125 = compute_zoom_adjusted_rect(ZoomWindowKind::Main, r150.rect, work_1080p, 1.0, 125, false, false, r150.next_track);
-        assert_eq!(back125.rect, (100, 100, 450, 770));
+        assert_eq!(back125.rect, (100, 80, 525, 800));
 
         let back100 = compute_zoom_adjusted_rect(ZoomWindowKind::Main, back125.rect, work_1080p, 1.0, 100, false, false, back125.next_track);
-        assert_eq!(back100.rect, (100, 100, 360, 616));
+        assert_eq!(back100.rect, (100, 80, 420, 640));
         assert_eq!(back100.next_track.pre_zoom_w, None);
         assert_eq!(back100.next_track.applied_w, None);
 
         let r75 = compute_zoom_adjusted_rect(ZoomWindowKind::Main, back100.rect, work_1080p, 1.0, 75, false, false, back100.next_track);
-        assert_eq!(r75.rect, (100, 100, 360, 616));
+        assert_eq!(r75.rect, (100, 80, 420, 640));
 
         // Approve: 436x428 -> 654x642 at 150%, then back to 436x428 at 100%
         let a150 = compute_zoom_adjusted_rect(ZoomWindowKind::Approve, (500, 200, 436, 428), work_1080p, 1.0, 150, false, true, WindowZoomTrack::default());
@@ -1565,8 +1566,8 @@ mod tests {
             false,
             WindowZoomTrack::default(),
         );
-        // Width 800 > 540 stays 800; height 500 < 924 expands to 924
-        assert_eq!(r150.rect, (200, 80, 800, 924));
+        // Width 800 > 630 stays 800; height 500 < 960 expands to 960
+        assert_eq!(r150.rect, (200, 80, 800, 960));
         assert_eq!(r150.next_track.pre_zoom_w, None);
         assert_eq!(r150.next_track.pre_zoom_h, Some(500));
 
@@ -1608,10 +1609,10 @@ mod tests {
         // User manually shrunk main to mini-card while ui_zoom=125; non-zoom appearance updates must not force-expand
         let track_125 = WindowZoomTrack {
             last_ui_zoom: 125,
-            pre_zoom_w: Some(360),
-            pre_zoom_h: Some(616),
-            applied_w: Some(450),
-            applied_h: Some(770),
+            pre_zoom_w: Some(420),
+            pre_zoom_h: Some(640),
+            applied_w: Some(525),
+            applied_h: Some(800),
         };
         let same_zoom = compute_zoom_adjusted_rect(
             ZoomWindowKind::Main,
@@ -1639,8 +1640,8 @@ mod tests {
 
         for (_name, work, scale) in scenarios {
             for zoom in [75u8, 100, 125, 150] {
-                let init_w = (360.0 * scale).round() as i32;
-                let init_h = (616.0 * scale).round() as i32;
+                let init_w = (420.0 * scale).round() as i32;
+                let init_h = (640.0 * scale).round() as i32;
                 // Place near bottom-right corner to verify position shifts inward on expansion
                 let init_rect = (work.2 - init_w, work.3 - init_h.min(work.3 - work.1), init_w, init_h.min(work.3 - work.1));
 
@@ -1708,7 +1709,7 @@ mod tests {
         let work = (0, 0, 1920, 1020);
         let adj = compute_zoom_adjusted_rect(
             ZoomWindowKind::Main,
-            (100, 50, 540, 924),
+            (100, 50, 630, 960),
             work,
             1.5,
             150,
@@ -1716,14 +1717,14 @@ mod tests {
             true,
             WindowZoomTrack::default(),
         );
-        assert_eq!(adj.rect, (100, 0, 810, 1020));
-        // Saving bounds while zoomed restores pre-zoom physical baseline (360*1.5=540, 616*1.5=924)
-        let saved = normalize_bounds_with_zoom_track([100, 0, 810, 1020], 1.5, adj.next_track);
-        assert_eq!(saved, [100, 0, 540, 924]);
+        assert_eq!(adj.rect, (100, 0, 945, 1020));
+        // Saving bounds while zoomed restores pre-zoom physical baseline (420*1.5=630, 640*1.5=960)
+        let saved = normalize_bounds_with_zoom_track([100, 0, 945, 1020], 1.5, adj.next_track);
+        assert_eq!(saved, [100, 0, 630, 960]);
 
-        // If user manually widened width to 960 physical px while keeping auto-expanded height, keep width 960
-        let manual_saved = normalize_bounds_with_zoom_track([100, 0, 960, 1020], 1.5, adj.next_track);
-        assert_eq!(manual_saved, [100, 0, 960, 924]);
+        // If user manually widened width to 1100 physical px while keeping auto-expanded height, keep width 1100
+        let manual_saved = normalize_bounds_with_zoom_track([100, 0, 1100, 1020], 1.5, adj.next_track);
+        assert_eq!(manual_saved, [100, 0, 1100, 960]);
     }
 
     #[test]
@@ -1732,7 +1733,7 @@ mod tests {
         let work = (0, 0, 1920, 1020);
         let boot = compute_zoom_adjusted_rect(
             ZoomWindowKind::Main,
-            (100, 50, 810, 1020),
+            (100, 50, 945, 1020),
             work,
             1.5,
             150,
@@ -1740,7 +1741,7 @@ mod tests {
             true,
             WindowZoomTrack::default(),
         );
-        // Switching down from 150% -> 100% still recovers baseline 360x616 logical (540x924 physical)
+        // Switching down from 150% -> 100% still recovers baseline 420x640 logical (630x960 physical)
         let back = compute_zoom_adjusted_rect(
             ZoomWindowKind::Main,
             boot.rect,
@@ -1751,6 +1752,6 @@ mod tests {
             false,
             boot.next_track,
         );
-        assert_eq!(back.rect, (100, 0, 540, 924));
+        assert_eq!(back.rect, (100, 0, 630, 960));
     }
 }

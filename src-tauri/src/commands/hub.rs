@@ -184,6 +184,11 @@ pub fn save_hub_services(
         }
     }
     state.update_config(|cfg| {
+        crate::config::model::sync_hub_removed_builtin_ids(
+            &cfg.hub_services,
+            &clean,
+            &mut cfg.hub_removed_builtin_ids,
+        );
         cfg.hub_services = clean.clone();
     })?;
     crate::hub::invalidate_hub_env_cache();

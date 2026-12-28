@@ -1,8 +1,8 @@
 //! 配置加载、原子写盘、背景图校验/持久化、历史配置迁移与旧版只读导入。
 
 use super::model::{
-    default_ball_menu_shortcuts, default_toggle_panel_shortcut, AppConfig, BallMenuShortcut,
-    TunnelKind,
+    default_ball_menu_shortcuts, default_toggle_panel_shortcut, dreamskin_prism_profile, AppConfig,
+    BallMenuShortcut, TunnelKind,
 };
 use super::paths::AppDataPaths;
 use crate::crypto_util::sha256_bytes;
@@ -172,6 +172,25 @@ pub fn migrate_ball_menu_shortcuts(items: &mut Vec<BallMenuShortcut>) -> bool {
     changed
 }
 
+const DREAMSKIN_PRISM_ID: &str = "dreamskin-prism";
+
+fn needs_dreamskin_prism_migration(cfg: &AppConfig) -> bool {
+    !cfg.hub_services.iter().any(|s| s.id == DREAMSKIN_PRISM_ID)
+        && !cfg
+            .hub_removed_builtin_ids
+            .iter()
+            .any(|id| id == DREAMSKIN_PRISM_ID)
+}
+
+/// 当本机检测到梦境换肤 Prism、配置中缺失且未记录主动移除墓碑时，自动补入默认条目。
+pub(crate) fn migrate_builtin_hub_services(cfg: &mut AppConfig, dreamskin_detected: bool) -> bool {
+    if !dreamskin_detected || !needs_dreamskin_prism_migration(cfg) {
+        return false;
+    }
+    cfg.hub_services.push(dreamskin_prism_profile());
+    true
+}
+
 impl AppConfig {
     pub fn load_or_default(path: &Path) -> Result<Self, AppError> {
         if !path.exists() {
@@ -188,6 +207,14 @@ impl AppConfig {
                 if !cfg.monitor.cred_scan_default_migrated {
                     cfg.monitor.cred_scan_default_migrated = true;
                     migrated = true;
+                }
+                if needs_dreamskin_prism_migration(&cfg) {
+                    let detected =
+                        crate::hub::services::detect_service_executable(DREAMSKIN_PRISM_ID)
+                            .is_some();
+                    if migrate_builtin_hub_services(&mut cfg, detected) {
+                        migrated = true;
+                    }
                 }
                 if migrated {
                     if let Err(err) = cfg.save(path) {

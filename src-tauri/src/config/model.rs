@@ -230,6 +230,8 @@ pub struct AppConfig {
     pub ball_menu_shortcuts: Vec<BallMenuShortcut>,
     #[serde(default = "default_hub_services")]
     pub hub_services: Vec<HubServiceProfile>,
+    #[serde(default)]
+    pub hub_removed_builtin_ids: Vec<String>,
     #[serde(default = "default_true")]
     pub keep_awake_on_tunnel: bool,
     #[serde(default)]
@@ -335,6 +337,28 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
     services
 }
 
+/// 根据保存前后的服务列表同步内置服务移除墓碑（仅追踪 `default_hub_services()` 中非 `builtin_mcp` 的条目）。
+pub(crate) fn sync_hub_removed_builtin_ids(
+    prev_services: &[HubServiceProfile],
+    next_services: &[HubServiceProfile],
+    removed_ids: &mut Vec<String>,
+) {
+    let builtin_ids: Vec<String> = default_hub_services()
+        .into_iter()
+        .filter(|s| s.kind != "builtin_mcp")
+        .map(|s| s.id)
+        .collect();
+    removed_ids.retain(|id| !next_services.iter().any(|s| s.id == *id));
+    for prev in prev_services {
+        if builtin_ids.iter().any(|b| b == &prev.id)
+            && !next_services.iter().any(|s| s.id == prev.id)
+            && !removed_ids.iter().any(|r| r == &prev.id)
+        {
+            removed_ids.push(prev.id.clone());
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BallMenuShortcut {
     pub id: String,
@@ -417,6 +441,7 @@ impl Default for AppConfig {
             ball_size: default_ball_size(),
             ball_menu_shortcuts: default_ball_menu_shortcuts(),
             hub_services: default_hub_services(),
+            hub_removed_builtin_ids: Vec::new(),
             keep_awake_on_tunnel: true,
             lan_gate_pin: None,
             remote_config_url: None,

@@ -1,5 +1,5 @@
 import { renderSettingsSections } from './settings_schema.ts';
-import { syncUpdatePolicyUi, triggerManualUpdateCheck } from './updater_ctrl.ts';
+import { openWhatsNewCard, syncUpdatePolicyUi, triggerManualUpdateCheck } from './updater_ctrl.ts';
 import { getLocale, normalizeLocale, setLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import {
@@ -324,8 +324,13 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       if (!isSearching) {
         const gid = group.dataset.settingsGroup ?? '';
         if (gid) {
-          if (expanded) narrowExpandedGroups.add(gid);
-          else narrowExpandedGroups.delete(gid);
+          if (expanded) {
+            narrowExpandedGroups.add(gid);
+            if (gid === 'general') routerCtrl.ensureEng(false);
+            else if (gid === 'monitor') homeCtrl.renderCreds();
+          } else {
+            narrowExpandedGroups.delete(gid);
+          }
         }
       }
     });
@@ -758,6 +763,14 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       setHid('oauth-pin-badge', false);
     }).catch(fail);
   });
+  for (const id of ['link-whats-new', 'sidebar-link-whats-new']) {
+    onClick(id, (e) => {
+      e.preventDefault();
+      closeSettingsDrawer();
+      routerCtrl.goView('home');
+      openWhatsNewCard();
+    });
+  }
   for (const id of ['link-open-log', 'sidebar-link-open-log']) {
     onClick(id, (e) => { e.preventDefault(); void ipc.openPathInExplorer('logs').catch(fail); });
   }

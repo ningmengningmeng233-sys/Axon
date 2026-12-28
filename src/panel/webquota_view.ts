@@ -280,9 +280,9 @@ export function renderWebQuotaHomeCard(
       createIconBadge('gemini', 14, 'wq-brand-ico'),
       mk('span', 'micro-label', '网页额度'),
       mkPill(badgeInfo.tone, badgeInfo.text),
-      ...(isCollapsed ? [mk('span', 'module-meta', '不计入上方用量')] : []),
+      ...(isCollapsed ? [mk('span', 'module-meta', '浏览器 Gemini 会员转本地 API')] : []),
     ),
-    D('module-head-actions', mkBtn('mini-link', isCollapsed ? '开启 ›' : '管理 ›', (ev) => {
+    D('module-head-actions', mkBtn('mini-link', isCollapsed ? '去开启 ›' : '管理 ›', (ev) => {
       ev.stopPropagation();
       if (isCollapsed) options.onEnableAndOpen();
       else options.onOpenManage();

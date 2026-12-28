@@ -47,8 +47,8 @@ fn skeleton_conf_windows_assets_and_error_contract() {
         .unwrap();
     assert_eq!(main_win["decorations"], false);
     assert_eq!(main_win["transparent"], true);
-    assert_eq!(main_win["width"], 360);
-    assert_eq!(main_win["height"], 616);
+    assert_eq!(main_win["width"], 420);
+    assert_eq!(main_win["height"], 640);
     assert_eq!(main_win["minWidth"], 240);
     assert_eq!(main_win["minHeight"], 140);
 

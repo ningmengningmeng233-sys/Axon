@@ -248,11 +248,11 @@ mod tests {
 
     #[test]
     fn panel_health_check_allows_visible_non_iconic_when_tray_stole_focus() {
-        assert!(is_panel_healthy_state(true, false, 360, 616));
-        assert!(!is_panel_healthy_state(false, false, 360, 616));
-        assert!(!is_panel_healthy_state(true, true, 360, 616));
-        assert!(!is_panel_healthy_state(true, false, 150, 616));
-        assert!(!is_panel_healthy_state(true, false, 360, 100));
+        assert!(is_panel_healthy_state(true, false, 420, 640));
+        assert!(!is_panel_healthy_state(false, false, 420, 640));
+        assert!(!is_panel_healthy_state(true, true, 420, 640));
+        assert!(!is_panel_healthy_state(true, false, 150, 640));
+        assert!(!is_panel_healthy_state(true, false, 420, 100));
     }
 
     #[test]
@@ -315,7 +315,7 @@ mod tests {
         let target_scale = dpi_to_scale_factor(144, 1.0);
         let adj = compute_zoom_adjusted_rect(
             ZoomWindowKind::Main,
-            (1920, 40, 540, 924),
+            (1920, 40, 630, 960),
             (1920, 0, 3840, 1040),
             target_scale,
             100,
@@ -323,7 +323,7 @@ mod tests {
             true,
             Default::default(),
         );
-        assert_eq!(adj.rect, (1920, 40, 540, 924));
+        assert_eq!(adj.rect, (1920, 40, 630, 960));
         assert_eq!(adj.next_track.last_ui_zoom, 100);
     }
 

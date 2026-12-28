@@ -482,6 +482,26 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     }
   }
 
+  const openDreamSkinPrism = (): void => {
+    settingsCtrl.closeMenus();
+    if (!isTauriRuntime()) {
+      toast('未检测到梦境换肤 Prism，请先安装或指定程序');
+      routerCtrl.openHub('apps');
+      return;
+    }
+    void ipc.hubServiceAction('dreamskin-prism', 'start_local').then((r) => {
+      if (r.ok) {
+        void ipc.openExternalUrl(r.url || 'http://127.0.0.1:17420').catch(fail);
+      } else {
+        toast('未检测到梦境换肤 Prism，请先安装或指定程序');
+        routerCtrl.openHub('apps');
+      }
+    }).catch(() => {
+      toast('未检测到梦境换肤 Prism，请先安装或指定程序');
+      routerCtrl.openHub('apps');
+    });
+  };
+
   if (skinPickerPopover) {
     for (const preset of THEME_PRESETS) {
       const item = mkBtn('skin-option');
@@ -568,6 +588,15 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
       });
     });
     skinPickerPopover.append(skinBallToggleBtn);
+
+    skinPickerPopover.append(mk('div', 'skin-menu-divider'));
+    const dreamBtn = mkBtn('skin-ball-toggle', '梦境换肤 Prism 工作台 ›');
+    dreamBtn.id = 'btn-skin-menu-dreamskin';
+    evOn(dreamBtn, 'click', (ev) => {
+      ev.stopPropagation();
+      openDreamSkinPrism();
+    });
+    skinPickerPopover.append(dreamBtn);
   }
 
   evOn(btnSkinPicker, 'click', (ev) => {
@@ -677,6 +706,8 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
       .catch(failMsg('处理背景图失败'));
   });
 
+  onClick('btn-open-dreamskin', openDreamSkinPrism);
+
   onClick('btn-clear-bg-image', () => {
     if (inputBgImage) inputBgImage.value = '';
     clearBackgroundCache();
@@ -708,6 +739,7 @@ export function initAppearanceCtrl(ctx: PanelCtx): void {
     syncBallToggle: syncSkinBallToggle,
     syncWinBehav: syncWindowBehaviorUi,
     pickOrbImg: triggerCustomOrbImagePicker,
+    openDreamSkin: openDreamSkinPrism,
     disposeLook: () => {
       disposePreviewOrb();
       disposeGlisse();

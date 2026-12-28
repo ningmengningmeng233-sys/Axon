@@ -1621,7 +1621,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.match(indexHtml, /<title>智枢<\/title>/);
   assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
   assert.match(indexHtml, /data-glisse-backdrop/);
-  assert.match(indexHtml, /v2\.4\.0/);
+  assert.match(indexHtml, /v2\.4\.1/);
   assert.match(panelMain, /installBrandGuard\(\{\s*brandSelector:\s*'\.brand-mark',\s*expectedTokens:\s*\['智枢'\]\s*\}\)/);
   assert.match(panelMain, /initGlisseGlass/);
   assert.match(panelMain, /revokeCommandPrefix/);
@@ -2864,7 +2864,7 @@ test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, pan
   assert.equal(getVendorColor('muse'), '#0866ff');
 });
 
-test('M-REL / n1 contracts: v2.4.0 version alignment, MiB size units, and release bundle hygiene', () => {
+test('M-REL / n1 contracts: v2.4.1 version alignment, MiB size units, and release bundle hygiene', () => {
   const root = new URL('../../', import.meta.url);
   const pkgRaw = readFileSync(new URL('package.json', root), 'utf8');
   const tauriConfRaw = readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8');
@@ -2875,13 +2875,13 @@ test('M-REL / n1 contracts: v2.4.0 version alignment, MiB size units, and releas
   const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
   const bundleGate = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
 
-  assert.match(pkgRaw, /"version"\s*:\s*"2\.4\.0"/);
-  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.4\.0)"/);
-  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.4\.0"|true)/m);
-  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.4\.0/);
+  assert.match(pkgRaw, /"version"\s*:\s*"2\.4\.1"/);
+  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.4\.1)"/);
+  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.4\.1"|true)/m);
+  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.4\.1/);
   assert.doesNotMatch(panelMain, /v2\.1\.0/);
-  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.4\.0</);
-  assert.match(indexHtml, /id="ver-label">智枢 v2\.4\.0</);
+  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.4\.1</);
+  assert.match(indexHtml, /id="ver-label">智枢 v2\.4\.1</);
   assert.doesNotMatch(indexHtml, /v2\.1\.0/);
 
   assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*6\s*\*\s*1024\s*\*\s*1024/);
@@ -5490,4 +5490,124 @@ test('Wave2 Stage1: Positioning B copy, 3-choice onboarding profiles, legacy zer
   assert.match(mainSrc, /initOnboarding\(\)/);
   assert.ok(onboardingSrc.split(/\r?\n/).length <= 260, 'onboarding.ts must stay <= 260 lines');
   assert.doesNotMatch(onboardingSrc, /\bany\b|@ts-ignore/);
+});
+
+test('v2.4.1 discoverability contracts: DreamSkin entry, add-plan shortcut, footer pills, webquota clarity, auto engine scan & whats-new card', async () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
+  const appearanceSrc = readFileSync(new URL('./appearance_ctrl.ts', import.meta.url), 'utf8');
+  const subviewSrc = readFileSync(new URL('./subview_router.ts', import.meta.url), 'utf8');
+  const updaterSrc = readFileSync(new URL('./updater_ctrl.ts', import.meta.url), 'utf8');
+  const hubWizardSrc = readFileSync(new URL('./hub_wizard.ts', import.meta.url), 'utf8');
+  const channelSrc = readFileSync(new URL('../shared/channel.ts', import.meta.url), 'utf8');
+
+  // 1. DreamSkin Prism entries in skin menu & appearance settings
+  const { renderSettingsSections } = await import('./settings_schema.ts');
+  const hostStub = { firstElementChild: null, innerHTML: '' };
+  renderSettingsSections(hostStub as unknown as HTMLElement);
+  assert.match(hostStub.innerHTML, /id="btn-open-dreamskin"[^>]*>一键打开</);
+  assert.match(hostStub.innerHTML, /梦境换肤 Prism（跨端动态壁纸工作台）/);
+  assert.match(appearanceSrc, /btn-skin-menu-dreamskin/);
+  assert.match(appearanceSrc, /梦境换肤 Prism 工作台 ›/);
+  assert.match(appearanceSrc, /hubServiceAction\('dreamskin-prism',\s*'start_local'\)/);
+  assert.match(appearanceSrc, /onClick\('btn-open-dreamskin',\s*openDreamSkinPrism\)/);
+
+  // 2. Home + 添加套餐 shortcut & footer quick pills
+  assert.match(indexHtml, /id="card-limits"[\s\S]*?id="btn-add-custom-plan"[^>]*>\+ 添加套餐</);
+  assert.match(
+    indexHtml,
+    /class="footer-quick-pills"[\s\S]*?data-panel-view="webquota"[\s\S]*?id="btn-quick-fingerprint"[\s\S]*?data-panel-view="tools"[\s\S]*?data-panel-view="toolbox"/,
+  );
+  assert.match(subviewSrc, /onClick\('btn-quick-fingerprint',\s*\(\)\s*=>\s*openDashboard\('fingerprint'\)\)/);
+
+  // 3. Collapsed webquota card clarity (no opacity:.72) + preserved collapsed structure
+  const collapsedRule = panelCss.match(/\.wq-home-card\.is-collapsed\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.doesNotMatch(collapsedRule, /opacity:\s*\.72/);
+  const { renderWebQuotaHomeCard } = await import('./webquota_view.ts');
+  await withDomEnv({}, () => {
+    const card = new FakeDomNode('SECTION');
+    renderWebQuotaHomeCard(card as unknown as HTMLElement, null, {
+      onOpenManage: () => {},
+      onEnableAndOpen: () => {},
+    });
+    assert.equal(card.classList.contains('is-collapsed'), true);
+    assert.equal(card.querySelector('.wq-home-stats'), null);
+    assert.match(card.textContent, /浏览器 Gemini 会员转本地 API/);
+    assert.match(card.textContent, /去开启 ›/);
+  });
+
+  // 4. Hub wizard & channel subtitle mention Prism without leaking private gateways in public branch
+  assert.match(hubWizardSrc, /统一查看本机 HTTP 网关与自定义端口状态（含梦境换肤 Prism）/);
+  assert.match(hubWizardSrc, /统一查看 hark、pak、cmdc、C1、Magpie 等本机端口红绿灯（含梦境换肤 Prism）/);
+  assert.match(channelSrc, /统一管理本机常用网关、梦境换肤 Prism 与自定义端口启停及手机访问。/);
+  assert.match(channelSrc, /统一看 hark \/ pak \/ cmdc \/ C1 \/ Magpie 与梦境换肤 Prism 启停及手机访问。/);
+
+  // 5. Engines center auto-scan on first open
+  assert.match(subviewSrc, /enginesAutoScanned/);
+
+  // 6. #whats-new-card: no data-module-id, no hardcoded vX.Y.Z, both settings footer links, single-show & onboarding guard
+  assert.match(indexHtml, /<section id="whats-new-card" class="home-card whats-new-card" hidden><\/section>\s*<!-- 卡 1:/);
+  assert.doesNotMatch(indexHtml, /id="whats-new-card"[^>]*data-module-id=/);
+  assert.match(indexHtml, /id="sidebar-link-whats-new"[^>]*>新版功能</);
+  assert.match(indexHtml, /id="link-whats-new"[^>]*>新版功能</);
+  assert.doesNotMatch(updaterSrc, /['"`][^'"`\r\n]*\bv\d+\.\d+\.\d+\b[^'"`\r\n]*['"`]/);
+
+  const { initUpdaterUi, openWhatsNewCard, WHATS_NEW_SEEN_KEY } = await import('./updater_ctrl.ts');
+  const store = new Map<string, string>();
+  const card = new FakeDomNode('SECTION');
+  card.hidden = true;
+  const verLabel = new FakeDomNode('SPAN');
+  verLabel.textContent = '智枢 v2.4.0';
+  const obModal = new FakeDomNode('DIV');
+  obModal.hidden = true;
+  const byIdMap = new Map<string, FakeDomNode>([
+    ['whats-new-card', card],
+    ['ver-label', verLabel],
+    ['onboarding-modal', obModal],
+  ]);
+
+  await withDomEnv({}, ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const prevLocal = globals.localStorage;
+    try {
+      globals.localStorage = {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+      };
+      (doc as unknown as { getElementById: (id: string) => FakeDomNode | null }).getElementById = (id: string) =>
+        byIdMap.get(id) ?? null;
+
+      // When onboarding modal is open, whats-new card stays hidden
+      obModal.hidden = false;
+      initUpdaterUi();
+      assert.equal(card.hidden, true);
+
+      // When onboarding modal is hidden and version unseen, card shows with 5 action buttons
+      obModal.hidden = true;
+      initUpdaterUi();
+      assert.equal(card.hidden, false);
+      const actionBtns = card.querySelectorAll('.whats-new-btn');
+      assert.equal(actionBtns.length, 5);
+
+      // Dismiss writes axon.whatsNewSeen and hides card
+      const dismissBtn = card.querySelector('.mini-link');
+      assert.ok(dismissBtn);
+      dismissBtn.dispatch('click');
+      assert.equal(card.hidden, true);
+      assert.equal(store.get(WHATS_NEW_SEEN_KEY), '2.4.0');
+
+      // Re-init after seen stays hidden
+      initUpdaterUi();
+      assert.equal(card.hidden, true);
+
+      // Explicit openWhatsNewCard re-opens card on demand
+      openWhatsNewCard();
+      assert.equal(card.hidden, false);
+    } finally {
+      if (prevLocal === undefined) delete globals.localStorage;
+      else globals.localStorage = prevLocal;
+    }
+  });
 });

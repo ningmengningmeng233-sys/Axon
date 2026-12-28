@@ -127,8 +127,8 @@ export function getExtraGatewayPresets(): readonly HubServiceProfile[] {
 
 export function getHubAppsCardSubtitle(): string {
   return IS_PUBLIC_DIST
-    ? '统一管理本机常用网关与自定义端口启停及手机访问。'
-    : '统一看 hark / pak / cmdc / C1 / Magpie 启停与手机访问。';
+    ? '统一管理本机常用网关、梦境换肤 Prism 与自定义端口启停及手机访问。'
+    : '统一看 hark / pak / cmdc / C1 / Magpie 与梦境换肤 Prism 启停及手机访问。';
 }
 
 export function getLocalGatewaysCardDesc(): string {

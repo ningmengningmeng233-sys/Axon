@@ -5,6 +5,21 @@ import { getLang } from "../i18n.js";
 import { $ } from "./panel_helpers.js";
 
 export const ENHANCEMENTS_STORAGE_KEY = "axon_ext_enhancements_v1";
+export const ENHANCEMENTS_COLLAPSED_KEY = "axon_enhancements_collapsed";
+
+function readEnhancementsCollapsed() {
+  try {
+    return globalThis.localStorage?.getItem(ENHANCEMENTS_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeEnhancementsCollapsed(collapsed) {
+  try {
+    globalThis.localStorage?.setItem(ENHANCEMENTS_COLLAPSED_KEY, collapsed ? "1" : "0");
+  } catch {}
+}
 
 export function normalizeEnhancementsConfig(raw) {
   return {
@@ -74,7 +89,7 @@ export async function writeEnhancementsConfig(next, ext = globalThis.browser ?? 
 }
 
 export function createEnhancementsController({ state, showToast }) {
-  let collapsed = true;
+  let collapsed = readEnhancementsCollapsed();
   let busy = false;
   let mounted = false;
 
@@ -144,6 +159,7 @@ export function createEnhancementsController({ state, showToast }) {
 
     const toggleCollapse = () => {
       collapsed = !collapsed;
+      writeEnhancementsCollapsed(collapsed);
       renderEnhancementsCard();
     };
     trigger.addEventListener("click", toggleCollapse);
@@ -234,6 +250,7 @@ export function createEnhancementsController({ state, showToast }) {
   }
 
   function setupEnhancementsControls() {
+    collapsed = readEnhancementsCollapsed();
     renderEnhancementsCard();
     refreshEnhancementsConfig().catch(() => null);
   }

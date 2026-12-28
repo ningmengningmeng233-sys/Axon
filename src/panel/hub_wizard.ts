@@ -938,8 +938,8 @@ export function initHubWizard(opts: {
         'p',
         'yd',
         IS_PUBLIC_DIST
-          ? '统一查看本机 HTTP 网关与自定义端口状态，支持一键启停或转发给手机安全访问。'
-          : '统一查看 hark、pak、cmdc、C1、Magpie 等本机端口红绿灯，支持一键启停或转发给手机访问。',
+          ? '统一查看本机 HTTP 网关与自定义端口状态（含梦境换肤 Prism），支持一键启停或转发给手机安全访问。'
+          : '统一查看 hark、pak、cmdc、C1、Magpie 等本机端口红绿灯（含梦境换肤 Prism），支持一键启停或转发给手机访问。',
       ),
     );
 
