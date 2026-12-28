@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const F_AI_BOUNDARY_RE = /f:[\\/]ai(?:[^a-z0-9_]|$)/i;
+export const NINGMENG_EMAIL_RE = /ningmeng[a-z0-9._-]*@/i;
 
 /**
  * Single Source of Truth (SSOT) binary privacy rules for public / external builds.
@@ -30,7 +31,7 @@ export const PRIVACY_SCAN_RULES = Object.freeze([
   Object.freeze({ name: 'magpie-windows-amd64', needle: 'magpie-windows-amd64', publicOnly: true }),
   Object.freeze({ name: 'haoran168', needle: 'haoran168', publicOnly: true }),
   Object.freeze({ name: 'dafeiyu', needle: 'dafeiyu', publicOnly: true }),
-  Object.freeze({ name: 'ningmeng', needle: 'ningmeng', publicOnly: true }),
+  Object.freeze({ name: 'ningmeng_email', re: NINGMENG_EMAIL_RE, publicOnly: true }),
 ]);
 
 const GENERIC_CI_USERS_RE = /^(root|user|admin|runner|runneradmin|defaultaccount|guest)$/i;

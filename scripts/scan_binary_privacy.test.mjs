@@ -62,9 +62,16 @@ test('scanBufferPrivacy table-driven matrix across ASCII, UTF-16LE even/odd offs
   const cases = [
     {
       name: 'clean binary buffer has 0 hits',
-      buf: makeAsciiBuf('Axon v2.3.0 /s/src-tauri/src/main.rs /h/.cargo/registry'),
+      buf: makeAsciiBuf('Axon v2.4.0 https://github.com/ningmengningmeng233-sys/Axon/releases/latest /s/src-tauri/src/main.rs'),
       expectOk: true,
       expectNeedles: [],
+    },
+    {
+      name: 'personal ningmeng email still blocked across ASCII and UTF-16LE',
+      buf: makeUtf16OddBuf('contact=ningmeng233@example.com'),
+      expectOk: false,
+      expectNeedles: ['ningmeng_email'],
+      expectEncoding: 'utf16le-odd',
     },
     {
       name: 'empty and 1-byte buffers have 0 hits without out-of-bounds error',
