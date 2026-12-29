@@ -271,6 +271,16 @@ impl AppRuntimeState {
             "mcp_server",
             &format!("MCP Streamable HTTP server bound on 127.0.0.1:{}", bound_port),
         );
+        if preferred != 0 && bound_port != preferred {
+            self.log_vault.emit_log(
+                "WARN",
+                "mcp_server",
+                &format!(
+                    "首选 MCP 端口 127.0.0.1:{} 已被占用，已顺延至 127.0.0.1:{}（如使用 Tailscale 443，请先释放原端口占用进程）",
+                    preferred, bound_port
+                ),
+            );
+        }
         Ok(bound_port)
     }
 

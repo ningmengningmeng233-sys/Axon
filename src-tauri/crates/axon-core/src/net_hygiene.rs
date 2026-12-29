@@ -33,16 +33,67 @@ fn ensure_winsock_initialized() -> std::io::Result<()> {
 pub fn bind_exclusive_v4(ip: [u8; 4], port: u16) -> std::io::Result<TcpListener> {
     #[cfg(windows)]
     {
+        use std::ffi::c_void;
         use std::os::windows::io::FromRawSocket;
+        use windows::Win32::Foundation::{
+            SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+        };
         use windows::Win32::Networking::WinSock::{
-            bind, closesocket, getsockname, listen, setsockopt, socket, WSAGetLastError, AF_INET,
-            IN_ADDR, IN_ADDR_0, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR,
-            SOCK_STREAM, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, WSAEACCES, WSAEADDRINUSE,
+            bind, closesocket, getsockname, listen, setsockopt, WSAGetLastError, WSASocketW,
+            AF_INET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR,
+            SOCK_STREAM, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, WSAEACCES, WSAEADDRINUSE, WSAEINVAL,
+            WSAEPROTOTYPE, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
         };
 
         ensure_winsock_initialized()?;
-        let sock: SOCKET = unsafe { socket(AF_INET.0 as i32, SOCK_STREAM, IPPROTO_TCP.0) }
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        // Use WSASocketW with WSA_FLAG_NO_HANDLE_INHERIT so detached child processes
+        // spawned by Axon (e.g. DreamSkin Prism / local tools) never inherit listening
+        // sockets and hold zombie ports across Axon restarts.
+        let sock: SOCKET = match unsafe {
+            WSASocketW(
+                AF_INET.0 as i32,
+                SOCK_STREAM.0 as i32,
+                IPPROTO_TCP.0,
+                None,
+                0,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+            )
+        } {
+            Ok(s) => s,
+            Err(_) => {
+                let err = unsafe { WSAGetLastError() };
+                if err == WSAEPROTOTYPE || err == WSAEINVAL {
+                    unsafe {
+                        WSASocketW(
+                            AF_INET.0 as i32,
+                            SOCK_STREAM.0 as i32,
+                            IPPROTO_TCP.0,
+                            None,
+                            0,
+                            WSA_FLAG_OVERLAPPED,
+                        )
+                    }
+                    .map_err(|_| std::io::Error::from_raw_os_error(unsafe { WSAGetLastError().0 }))?
+                } else {
+                    return Err(std::io::Error::from_raw_os_error(err.0));
+                }
+            }
+        };
+        if unsafe {
+            SetHandleInformation(
+                HANDLE(sock.0 as *mut c_void),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAGS(0),
+            )
+        }
+        .is_err()
+        {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = closesocket(sock);
+            }
+            return Err(err);
+        }
 
         let exclusive: i32 = 1;
         let opt_bytes = exclusive.to_ne_bytes();
@@ -276,6 +327,52 @@ mod tests {
         let second = bind_exclusive_v4([127, 0, 0, 1], port);
         assert!(second.is_err(), "duplicate bind on same exclusive port must fail");
         assert_eq!(second.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_bind_v4_marks_socket_non_inheritable_across_child_process() {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawSocket;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let first = bind_exclusive_v4([127, 0, 0, 1], 0).expect("first exclusive bind");
+        let port = first.local_addr().unwrap().port();
+        let mut flags: u32 = 0;
+        unsafe {
+            GetHandleInformation(HANDLE(first.as_raw_socket() as *mut c_void), &mut flags)
+                .expect("GetHandleInformation");
+        }
+        assert_eq!(
+            flags & HANDLE_FLAG_INHERIT.0,
+            0,
+            "listening socket must not have HANDLE_FLAG_INHERIT set"
+        );
+
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn helper child");
+
+        // Drop the parent listener while the child is still alive; if the socket handle leaked
+        // into the child, rebinding the exact same port would fail with AddrInUse.
+        drop(first);
+        let rebind = bind_exclusive_v4([127, 0, 0, 1], port);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            rebind.is_ok(),
+            "rebind after parent drop while child stays alive must succeed: {:?}",
+            rebind.err()
+        );
     }
 
     #[test]
