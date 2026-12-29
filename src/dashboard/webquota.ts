@@ -188,7 +188,11 @@ export function createDashboardWebQuotaSection(
       body += snap.accounts.length
         ? snap.accounts.map((a, idx) => {
             const q = quotas.find((it) => it.label === a.accountAlias || it.account_id === idx);
-            return `<div class="wq-chk wq-r"><span class="wq-r">${b04On && canToggle ? `<input type="checkbox" data-sel="${escapeXml(a.accountAlias)}"${sel.has(a.accountAlias) ? ' checked' : ''}${d}>` : ''}<b>${escapeXml(a.accountAlias)}</b>${tg(a.state === 'ready' ? 'ok' : a.state === 'stopped' ? 'muted' : 'warn', ACCS[a.state] ?? '异常')}${q ? renderDashRealQuotaHtml(q) : ''}</span><span class="wq-r"><small>${a.rolling5hUnits}/${a.rolling5hRequests}次</small>${canToggle ? bt(`data-a="${escapeXml(a.accountAlias)}" data-e="${a.state === 'stopped' ? 1 : 0}"`, a.state === 'stopped' ? '启用' : '停用') : m === 'attached' ? '<small>只读</small>' : ''}</span></div>`;
+            const isPend = a.state === 'ready' && a.lastErrorCode === 'pending_probe';
+            const stTone = a.state === 'ready' ? (isPend ? 'muted' : 'ok') : a.state === 'stopped' ? 'muted' : 'warn';
+            const stTxt = isPend ? '待测通' : (ACCS[a.state] ?? '异常');
+            const errHtml = a.lastError ? `<small title="${escapeXml(a.lastError)}">${escapeXml(a.lastError)}</small>` : '';
+            return `<div class="wq-chk wq-r"><span class="wq-r">${b04On && canToggle ? `<input type="checkbox" data-sel="${escapeXml(a.accountAlias)}"${sel.has(a.accountAlias) ? ' checked' : ''}${d}>` : ''}<b>${escapeXml(a.accountAlias)}</b>${tg(stTone, stTxt)}${errHtml}${q ? renderDashRealQuotaHtml(q) : ''}</span><span class="wq-r"><small>${a.rolling5hUnits}/${a.rolling5hRequests}次</small>${canToggle ? bt(`data-a="${escapeXml(a.accountAlias)}" data-e="${a.state === 'stopped' ? 1 : 0}"`, a.state === 'stopped' ? '启用' : '停用') : m === 'attached' ? '<small>只读</small>' : ''}</span></div>`;
           }).join('')
         : '<small>暂无账号</small>';
 

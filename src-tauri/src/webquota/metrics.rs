@@ -107,6 +107,8 @@ pub struct WebQuotaAccountRow {
     pub inflight: usize,
     pub last_error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_group: Option<AccountTierGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remain_5h_pct: Option<u8>,
@@ -246,11 +248,12 @@ pub fn map_account_state(health: &str) -> (AccountRowState, Option<String>) {
     let lower = health.trim().to_ascii_lowercase();
     match lower.as_str() {
         "ok" | "healthy" | "ready" | "enabled" => (AccountRowState::Ready, None),
+        "unknown" => (AccountRowState::Ready, Some("pending_probe".to_string())),
         "disabled" | "stopped" => (AccountRowState::Stopped, None),
         "cooldown" | "backoff" | "rate_limited" => {
             (AccountRowState::Cooldown, Some("cooldown".to_string()))
         }
-        "auth_required" | "unauthorized" | "expired" | "not_logged_in" => {
+        "dead" | "auth_required" | "unauthorized" | "expired" | "not_logged_in" => {
             (AccountRowState::AuthRequired, Some("auth_required".to_string()))
         }
         "busy" => (AccountRowState::Busy, None),
@@ -658,6 +661,7 @@ pub fn build_account_rows(
             rolling_5h_requests: bucket.map(|b| b.success_requests).unwrap_or(0),
             inflight: 0,
             last_error_code,
+            last_error: if is_cfg_disabled { None } else { acc.last_error.clone() },
             tier_group: None,
             remain_5h_pct: None,
             remain_7d_pct: None,
@@ -1594,5 +1598,19 @@ mod tests {
         assert_eq!(outcomes[1].status, BatchOutcomeStatus::Busy);
         assert_eq!(outcomes[2].status, BatchOutcomeStatus::Failed);
         assert_eq!(outcomes[3].status, BatchOutcomeStatus::Unchanged);
+    }
+
+    #[test]
+    fn map_account_state_separates_pending_unknown_from_dead_auth_failure() {
+        assert_eq!(
+            map_account_state("unknown"),
+            (AccountRowState::Ready, Some("pending_probe".to_string()))
+        );
+        assert_eq!(
+            map_account_state("dead"),
+            (AccountRowState::AuthRequired, Some("auth_required".to_string()))
+        );
+        assert_eq!(map_account_state("ok"), (AccountRowState::Ready, None));
+        assert_eq!(map_account_state("disabled"), (AccountRowState::Stopped, None));
     }
 }

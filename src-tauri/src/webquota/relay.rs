@@ -11,6 +11,7 @@ use crate::webquota::normalize::{
     detect_upstream_context_length_exceeded, enrich_models_response_body,
     is_proxy_unavailable_error, is_retryable_sse_error, is_transient_502_error,
     normalize_chat_request_body_with_media_scrub, sanitize_upstream_400_message,
+    sanitize_upstream_502_detail,
     DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
 };
 use crate::webquota::supervisor::{
@@ -1067,11 +1068,18 @@ impl RelayRuntime {
                 // Non-idempotent requests (e.g. POST /v1/chat/completions, POST /v1/images/generations)
                 // have already transmitted their body and lack guaranteed upstream deduplication;
                 // never auto-retry on 502 to prevent duplicate generation or double billing.
+                let msg = match sanitize_upstream_502_detail(&err_body) {
+                    Some(detail) => format!(
+                        "提交状态未知（上游 502）：{}（未自动重放）",
+                        detail
+                    ),
+                    None => "提交状态未知：请求已发往上游但返回 502，本次结果未确认，请检查后重试，切勿自动重放以免重复生成。".to_string(),
+                };
                 return relay_err(
                     StatusCode::BAD_GATEWAY,
                     "generation_status_unknown",
                     Some("generation_status_unknown"),
-                    "提交状态未知：请求已发往上游但返回 502，本次结果未确认，请检查后重试，切勿自动重放以免重复生成。",
+                    &msg,
                 );
             } else if is_transient_502_error(502, &err_body) {
                 if !self.transient_retry_delay.is_zero() {
@@ -2560,6 +2568,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("提交状态未知"));
+        assert!(chat_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected EOF"));
         assert_eq!(
             chat_hits.load(AtomicOrdering::SeqCst),
             1,

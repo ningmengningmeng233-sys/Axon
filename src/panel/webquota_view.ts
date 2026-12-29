@@ -598,6 +598,7 @@ export function createWebQuotaView(
       D('zd',
         mk('code', 'q3', cur.local_base_url || '尚未启动本机监听地址'),
         mkRow(copyAddrBtn, copyLocalKeyBtn, mkHoldRotateBtn('重置本地密钥', 700, '长按作废并重生成', 'local', '本地密钥已重置，请重新复制或一键更新客户端配置', !cur.enabled || busy())),
+        mk('div', 'wq-muted-meta', '供客户端配合 18084/v1 使用，无需登录 18083 底层后台'),
       ),
     );
   };
@@ -636,7 +637,10 @@ export function createWebQuotaView(
           const matchedQ = activeQuotas.find((q) => q.account_id === acc.authuser || (q.label && q.label === acc.label));
           const qWrap = matchedQ ? mk('div') : null;
           if (qWrap && matchedQ) qWrap.innerHTML = renderRealQuotaBarsHtml(matchedQ);
-          const isDisabled = acc.health === 'disabled', isOk = acc.health === 'ok' || acc.health === 'healthy';
+          const rawH = (acc.health || '').trim().toLowerCase();
+          const isDisabled = rawH === 'disabled', isOk = rawH === 'ok' || rawH === 'healthy', isDead = rawH === 'dead';
+          const pillTone = isDisabled ? 'idle' : isOk ? 'ok' : isDead ? 'err' : 'warn';
+          const pillText = isDisabled ? '已停用' : isOk ? '健康' : isDead ? '失效' : (!rawH || rawH === 'unknown') ? '待测通' : acc.health;
           const roHint = isExtStage(cur) ? '外部只读连接模式：只读展示，不支持启停' : '在网页桥扩展的账号序号列表中管理启用状态';
           const roBadge = mk('span', 'wq-ro-badge', '只读');
           roBadge.title = roHint;
@@ -644,8 +648,8 @@ export function createWebQuotaView(
           sw.type = 'checkbox'; sw.checked = !isDisabled; sw.disabled = true; sw.title = roHint;
           setAttr(sw, 'aria-label', `${acc.label || acc.authuser} 状态（只读，由网页桥扩展管理）`);
           return D('wq-account-row',
-            D('wq-account-info', mk('span', 'wq-account-name', acc.label || `账号 #${acc.authuser}`), mk('span', 'wq-account-sub', `独立沙盒序号 #${acc.authuser}`), ...(qWrap ? [qWrap] : [])),
-            D('yc', mkPill(isDisabled ? 'idle' : isOk ? 'ok' : 'warn', isDisabled ? '已停用' : isOk ? '健康' : acc.health || '待检测'), roBadge, sw),
+            D('wq-account-info', mk('span', 'wq-account-name', acc.label || `账号 #${acc.authuser}`), mk('span', 'wq-account-sub', acc.last_error ? `#${acc.authuser} · ${acc.last_error}` : `独立沙盒序号 #${acc.authuser}`), ...(qWrap ? [qWrap] : [])),
+            D('yc', mkPill(pillTone, pillText), roBadge, sw),
           );
         })));
     card.append(accList, D('yu',

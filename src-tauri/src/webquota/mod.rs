@@ -122,6 +122,8 @@ pub struct WebQuotaAccountStatus {
     pub label: String,
     pub authuser: u32,
     pub health: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1100,11 +1102,13 @@ impl WebQuotaManager {
                     if let Some(existing) = accs.iter_mut().find(|a| a.authuser == payload.authuser) {
                         existing.label = label;
                         existing.health = "ok".to_string();
+                        existing.last_error = None;
                     } else {
                         accs.push(WebQuotaAccountStatus {
                             label,
                             authuser: payload.authuser,
                             health: "ok".to_string(),
+                            last_error: None,
                         });
                     }
                 }
@@ -1162,6 +1166,9 @@ impl WebQuotaManager {
         let parsed = serde_json::from_slice::<Value>(&body_bytes).ok();
 
         if !status.is_success() {
+            if self.route_table.current_epoch() == start_epoch {
+                *self.last_live_probe_ok.write().unwrap_or_else(|p| p.into_inner()) = Some(false);
+            }
             let msg = parsed
                 .as_ref()
                 .and_then(|v| v.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()))
@@ -1171,7 +1178,7 @@ impl WebQuotaManager {
                 ok: false,
                 model,
                 latency_ms,
-                reply_preview: msg.chars().take(40).collect(),
+                reply_preview: msg.chars().take(200).collect(),
             });
         }
 
@@ -2018,10 +2025,35 @@ fn parse_accounts_status(val: &Value) -> Vec<WebQuotaAccountStatus> {
                 .unwrap_or("ok")
                 .to_string()
         };
+        let raw_err = obj
+            .get("last_error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let missing_osid = obj.get("has_osid").and_then(|v| v.as_bool()) == Some(false);
+        let last_error = if let Some(raw) = raw_err {
+            crate::webquota::normalize::sanitize_upstream_502_detail(raw.as_bytes()).or_else(|| {
+                let clean: String = crate::log_vault::LogVault::redact(raw)
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == ' ')
+                    .take(120)
+                    .collect();
+                if clean.trim().is_empty() {
+                    None
+                } else {
+                    Some(clean.trim().to_string())
+                }
+            })
+        } else if missing_osid {
+            Some("缺少 OSID（请先在浏览器打开 gemini.google.com 再同步）".to_string())
+        } else {
+            None
+        };
         out.push(WebQuotaAccountStatus {
             label,
             authuser,
             health,
+            last_error,
         });
     }
     out
@@ -2322,6 +2354,7 @@ mod tests {
             label: "user@example.com".into(),
             authuser: 0,
             health: "ready".into(),
+            last_error: None,
         }];
         *mgr.actual_web_channel.write().unwrap() = Some(true);
         *mgr.actual_auto_delete.write().unwrap() = Some(true);
@@ -2472,16 +2505,19 @@ mod tests {
                 label: "acc-0".into(),
                 authuser: 0,
                 health: "busy".into(),
+                last_error: None,
             },
             WebQuotaAccountStatus {
                 label: "acc-1".into(),
                 authuser: 1,
                 health: "disabled".into(),
+                last_error: None,
             },
             WebQuotaAccountStatus {
                 label: "acc-2".into(),
                 authuser: 2,
                 health: "ok".into(),
+                last_error: None,
             },
         ];
         *mgr.plan.write().unwrap() = Some(StackPlan::OwnGateway {
@@ -2532,9 +2568,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = WebQuotaManager::new_for_instance("inst-toggle", None, Some(tmp.path().to_path_buf()), gate);
         *mgr.accounts_cache.write().unwrap() = vec![
-            WebQuotaAccountStatus { label: "acc-ok".into(), authuser: 0, health: "ok".into() },
-            WebQuotaAccountStatus { label: "acc-409".into(), authuser: 1, health: "ok".into() },
-            WebQuotaAccountStatus { label: "acc-500".into(), authuser: 2, health: "ok".into() },
+            WebQuotaAccountStatus { label: "acc-ok".into(), authuser: 0, health: "ok".into(), last_error: None },
+            WebQuotaAccountStatus { label: "acc-409".into(), authuser: 1, health: "ok".into(), last_error: None },
+            WebQuotaAccountStatus { label: "acc-500".into(), authuser: 2, health: "ok".into(), last_error: None },
         ];
         *mgr.account_ids_cache.write().unwrap() = HashMap::from([
             ("acc-ok".into(), 10u64),

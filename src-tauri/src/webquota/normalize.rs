@@ -206,6 +206,77 @@ pub fn sanitize_upstream_400_message(body: &[u8]) -> String {
     "上游返回 HTTP 400 参数错误，请精简上下文或附件后重试。".to_string()
 }
 
+/// Extracts and redacts an actionable summary from an upstream HTTP 502 error body
+/// without ever leaking HTML pages, cookies, or auth tokens.
+pub fn sanitize_upstream_502_detail(body: &[u8]) -> Option<String> {
+    if body.is_empty()
+        || contains_ascii_ignore_case(body, b"<html")
+        || contains_ascii_ignore_case(body, b"<!doctype")
+    {
+        return None;
+    }
+    let raw_msg = if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        val.get("error")
+            .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+            .or_else(|| val.get("message").and_then(|m| m.as_str()))
+            .map(ToString::to_string)
+    } else {
+        std::str::from_utf8(body).ok().map(ToString::to_string)
+    }?;
+
+    let cleaned: String = crate::log_vault::LogVault::redact(&raw_msg)
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let short = collapse_and_trim(&cleaned, 140);
+    let lower = cleaned.to_ascii_lowercase();
+
+    if lower.contains("缺 osid") || lower.contains("missing osid") || lower.contains("osid=1") {
+        return Some(
+            "Cookie 缺少 OSID（请先在浏览器打开 gemini.google.com 聊一句，再点扩展「立即同步」）"
+                .to_string(),
+        );
+    }
+    if lower.contains("/sorry") || lower.contains("captcha") || lower.contains("http 429") {
+        return Some(format!(
+            "当前代理节点被 Google 风控拦截，请切换日本/新加坡/美国等节点后重试（{}）",
+            collapse_and_trim(&cleaned, 70)
+        ));
+    }
+    if lower.contains("accounts.google.com")
+        || lower.contains("servicelogin")
+        || lower.contains("no snlm0e")
+        || lower.contains("cookie expired")
+        || lower.contains("not signed in")
+    {
+        return Some(
+            "Google 登录态被拒（请确认浏览器已打开 gemini.google.com 且代理非香港；若 Chrome 持续失效可改用 Firefox 同步）"
+                .to_string(),
+        );
+    }
+    if lower.contains("proxyconnect")
+        || lower.contains("connectex")
+        || lower.contains("connection refused")
+        || lower.contains("context deadline exceeded")
+        || lower.contains("i/o timeout")
+        || lower.contains("timeout")
+        || lower.contains("没有任何数据")
+        || lower.contains("unexpected eof")
+    {
+        return Some(format!(
+            "通过代理连接 Google 超时或中断，请切换稳定节点或在卡片点「停用→开启」重读系统代理（{}）",
+            collapse_and_trim(&cleaned, 80)
+        ));
+    }
+    Some(short)
+}
+
 fn collapse_and_trim(text: &str, limit: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= limit {
@@ -1506,6 +1577,46 @@ mod tests {
             br#"{"error":{"code":"invalid_request","message":"attachment limit exceeded"}}"#
         )
         .is_none());
+    }
+
+    #[test]
+    fn sanitize_upstream_502_detail_classifies_and_redacts_real_causes() {
+        assert_eq!(sanitize_upstream_502_detail(b""), None);
+        assert_eq!(
+            sanitize_upstream_502_detail(b"<html><body>502 Bad Gateway</body></html>"),
+            None
+        );
+
+        let osid = sanitize_upstream_502_detail(
+            r#"{"error":{"message":"upstream error: fetch /app: HTTP 302 -> accounts.google.com/ServiceLogin (cookie 缺 OSID)"}}"#.as_bytes(),
+        )
+        .unwrap();
+        assert!(osid.contains("OSID"));
+
+        let sorry = sanitize_upstream_502_detail(
+            br#"{"error":{"message":"upstream error: fetch /app: HTTP 302 -> www.google.com/sorry/index"}}"#,
+        )
+        .unwrap();
+        assert!(sorry.contains("风控"));
+
+        let login = sanitize_upstream_502_detail(
+            br#"{"error":{"message":"upstream error: no SNlM0e in page (cookie expired or not signed in)"}}"#,
+        )
+        .unwrap();
+        assert!(login.contains("Firefox"));
+
+        let timeout = sanitize_upstream_502_detail(
+            br#"{"error":{"message":"upstream error: proxyconnect tcp 127.0.0.1:7890: context deadline exceeded"}}"#,
+        )
+        .unwrap();
+        assert!(timeout.contains("超时"));
+        assert!(timeout.contains("7890"));
+
+        let redacted = sanitize_upstream_502_detail(
+            br#"{"error":{"message":"failed with admin_token=adm_secret_999"}}"#,
+        )
+        .unwrap();
+        assert!(!redacted.contains("adm_secret_999"));
     }
 
     #[test]

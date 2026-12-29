@@ -954,6 +954,7 @@ export interface WebQuotaAccountStatus {
   label: string;
   authuser: number;
   health: string;
+  last_error?: string | null;
 }
 
 export type WebQuotaStage =
@@ -1125,6 +1126,7 @@ export interface WebQuotaAccountRow {
   rolling5hRequests: number;
   inflight: number;
   lastErrorCode: string | null;
+  lastError?: string | null;
 }
 export interface WebQuotaHourlyPoint {
   hourStartMs: number;
