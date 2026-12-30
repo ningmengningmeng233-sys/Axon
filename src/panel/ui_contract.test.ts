@@ -1621,7 +1621,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.match(indexHtml, /<title>智枢<\/title>/);
   assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
   assert.match(indexHtml, /data-glisse-backdrop/);
-  assert.match(indexHtml, /v2\.5\.0/);
+  assert.match(indexHtml, /v2\.5\.1/);
   assert.match(panelMain, /installBrandGuard\(\{\s*brandSelector:\s*'\.brand-mark',\s*expectedTokens:\s*\['智枢'\]\s*\}\)/);
   assert.match(panelMain, /initGlisseGlass/);
   assert.match(panelMain, /revokeCommandPrefix/);
@@ -2864,7 +2864,7 @@ test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, pan
   assert.equal(getVendorColor('muse'), '#0866ff');
 });
 
-test('M-REL / n1 contracts: v2.5.0 version alignment, MiB size units, and release bundle hygiene', () => {
+test('M-REL / n1 contracts: v2.5.1 version alignment, MiB size units, and release bundle hygiene', () => {
   const root = new URL('../../', import.meta.url);
   const pkgRaw = readFileSync(new URL('package.json', root), 'utf8');
   const tauriConfRaw = readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8');
@@ -2875,13 +2875,13 @@ test('M-REL / n1 contracts: v2.5.0 version alignment, MiB size units, and releas
   const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
   const bundleGate = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
 
-  assert.match(pkgRaw, /"version"\s*:\s*"2\.5\.0"/);
-  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.5\.0)"/);
-  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.5\.0"|true)/m);
-  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.5\.0/);
+  assert.match(pkgRaw, /"version"\s*:\s*"2\.5\.1"/);
+  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.5\.1)"/);
+  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.5\.1"|true)/m);
+  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.5\.1/);
   assert.doesNotMatch(panelMain, /v2\.1\.0/);
-  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.5\.0</);
-  assert.match(indexHtml, /id="ver-label">智枢 v2\.5\.0</);
+  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.5\.1</);
+  assert.match(indexHtml, /id="ver-label">智枢 v2\.5\.1</);
   assert.doesNotMatch(indexHtml, /v2\.1\.0/);
 
   assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*6\s*\*\s*1024\s*\*\s*1024/);

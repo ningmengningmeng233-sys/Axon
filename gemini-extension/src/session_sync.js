@@ -11,7 +11,17 @@ const PERIODIC_MINUTES = 10;
 const DEBOUNCE_MINUTES = 0.5;
 const CONFIG_KEY = "axon_webquota_sync_config_v1";
 const STATUS_KEY = "axon_webquota_sync_status_v1";
-const WATCHED_COOKIES = new Set(["__Secure-1PSIDTS", "__Secure-1PSID", "OSID", "SAPISID"]);
+const WATCHED_COOKIES = new Set([
+  "OSID",
+  "__Secure-1PSID",
+  "__Secure-1PSIDTS",
+  "__Secure-1PSIDCC",
+  "__Secure-3PSID",
+  "__Secure-3PSIDTS",
+  "__Secure-3PSIDCC",
+  "SAPISID",
+  "__Secure-1PAPISID",
+]);
 
 const DEFAULT_CONFIG = Object.freeze({
   enabled: false,

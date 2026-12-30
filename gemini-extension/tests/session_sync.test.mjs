@@ -51,7 +51,17 @@ test("shouldResyncOn ignores removals and unrelated names", async () => {
     false
   );
 
-  for (const name of ["__Secure-1PSIDTS", "__Secure-1PSID", "OSID", "SAPISID"]) {
+  for (const name of [
+    "OSID",
+    "__Secure-1PSID",
+    "__Secure-1PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSID",
+    "__Secure-3PSIDTS",
+    "__Secure-3PSIDCC",
+    "SAPISID",
+    "__Secure-1PAPISID",
+  ]) {
     assert.equal(
       shouldResyncOn({ removed: false, cookie: { name, domain: ".google.com" } }),
       true,

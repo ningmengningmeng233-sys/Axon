@@ -42,10 +42,36 @@ impl NativeControlBackend for AxonNativeBackend {
             .and_then(|n| n.to_str())
             .unwrap_or("workspace")
             .to_string();
+        let ws_path = active_ws
+            .path_guard
+            .canonical_root()
+            .to_string_lossy()
+            .to_string();
         let tok_snap = self.state.token_stats.snapshot();
         let plan_revocations = self.state.monitor.list_pending_plan_revocations();
         let plan_store_warning = self.state.monitor.pushed_store_warning();
         serde_json::json!({
+            "service": {
+                "state": "ready",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "registry": "ready",
+            "enforcement": "active",
+            "connections": [
+                {
+                    "id": "axon-local",
+                    "label": "智枢本机",
+                }
+            ],
+            "projects": [
+                {
+                    "id": ws_id,
+                    "name": ws_name,
+                    "path": ws_path,
+                    "tasks": [],
+                    "isDefault": true,
+                }
+            ],
             "pendingCount": self.state.approval_gate.pending_count(),
             "killSwitched": self.state.approval_gate.is_kill_switched(),
             "capabilities": {
@@ -207,6 +233,23 @@ pub(crate) async fn dispatch_axon_private_native_op(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn axon_native_backend_dashboard_data_reports_ready_service_and_active_enforcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = Arc::new(AppRuntimeState::new_for_test(&ws));
+        let backend = AxonNativeBackend::new(None, state);
+
+        let dash = crate::native_host::normalize_dashboard_data(backend.dashboard_data());
+        assert_eq!(dash["service"]["state"], "ready");
+        assert_eq!(dash["service"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(dash["enforcement"], "active");
+        assert_eq!(dash["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(dash["connections"][0]["id"], "axon-local");
+        assert_eq!(dash["projects"].as_array().unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn dispatch_axon_private_native_op_rejects_unknown_op_without_blocking() {

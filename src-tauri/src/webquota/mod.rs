@@ -2061,25 +2061,34 @@ fn parse_accounts_status(val: &Value) -> Vec<WebQuotaAccountStatus> {
 
 fn pick_fast_test_model(models: &[String]) -> String {
     if models.is_empty() {
-        return "gemini-4-neon".to_string();
+        return "gemini-3.6-flash".to_string();
     }
     let is_thinking = |m: &str| m.to_ascii_lowercase().contains("thinking");
     models
         .iter()
-        .find(|m| {
-            let l = m.to_ascii_lowercase();
-            l.contains("flash-lite") && !is_thinking(m)
+        .find(|m| m.eq_ignore_ascii_case("gemini-3.6-flash"))
+        .or_else(|| {
+            models.iter().find(|m| {
+                let l = m.to_ascii_lowercase();
+                l.contains("flash") && !l.contains("flash-lite") && !is_thinking(m)
+            })
         })
         .or_else(|| {
             models.iter().find(|m| {
                 let l = m.to_ascii_lowercase();
-                l.contains("flash") && !is_thinking(m)
+                (l.contains("helium") || l.contains("hydrogen")) && !is_thinking(m)
+            })
+        })
+        .or_else(|| {
+            models.iter().find(|m| {
+                let l = m.to_ascii_lowercase();
+                l.contains("flash-lite") && !is_thinking(m)
             })
         })
         .or_else(|| models.iter().find(|m| !is_thinking(m)))
         .or_else(|| models.first())
         .cloned()
-        .unwrap_or_else(|| "gemini-4-neon".to_string())
+        .unwrap_or_else(|| "gemini-3.6-flash".to_string())
 }
 
 #[cfg(test)]
@@ -2164,19 +2173,28 @@ mod tests {
 
     #[test]
     fn pick_fast_test_model_prefers_non_thinking_flash() {
+        let with_default_flash = vec![
+            "gemini-4-argon-thinking-medium".to_string(),
+            "gemini-4-hydrogen".to_string(),
+            "gemini-3.8-flash".to_string(),
+            "gemini-3.6-flash".to_string(),
+            "gemini-3.5-flash-lite".to_string(),
+        ];
+        assert_eq!(pick_fast_test_model(&with_default_flash), "gemini-3.6-flash");
+
         let models = vec![
             "gemini-4-argon-thinking-medium".to_string(),
             "gemini-4-hydrogen".to_string(),
             "gemini-3.8-flash".to_string(),
             "gemini-3.5-flash-lite".to_string(),
         ];
-        assert_eq!(pick_fast_test_model(&models), "gemini-3.5-flash-lite");
+        assert_eq!(pick_fast_test_model(&models), "gemini-3.8-flash");
 
-        let only_flash = vec![
-            "gemini-3.8-flash-thinking".to_string(),
-            "gemini-3.8-flash".to_string(),
+        let only_lite = vec![
+            "gemini-3.5-flash-lite-thinking".to_string(),
+            "gemini-3.5-flash-lite".to_string(),
         ];
-        assert_eq!(pick_fast_test_model(&only_flash), "gemini-3.8-flash");
+        assert_eq!(pick_fast_test_model(&only_lite), "gemini-3.5-flash-lite");
     }
 
     #[tokio::test]

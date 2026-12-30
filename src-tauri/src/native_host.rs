@@ -429,6 +429,15 @@ pub fn normalize_dashboard_data(mut data: Value) -> Value {
             .and_then(Value::as_str)
             == Some("offline");
         if !is_offline {
+            if !map.get("service").is_some_and(Value::is_object) {
+                map.insert(
+                    "service".to_string(),
+                    json!({
+                        "state": "ready",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }),
+                );
+            }
             match map.get_mut("capabilities") {
                 Some(Value::Object(caps)) => {
                     caps.entry("plan_sync_v2".to_string())

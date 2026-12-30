@@ -249,16 +249,31 @@ pub fn sanitize_upstream_502_detail(body: &[u8]) -> Option<String> {
             collapse_and_trim(&cleaned, 70)
         ));
     }
+    if lower.contains("servicerestricted") {
+        return Some(
+            "Google 账号或当前代理地区不支持 Gemini 服务（servicerestricted）：请切至美/日/新全局节点，确认网页版 gemini.google.com 能正常聊天，并避开受限 Workspace/未成年账号"
+                .to_string(),
+        );
+    }
     if lower.contains("accounts.google.com")
         || lower.contains("servicelogin")
         || lower.contains("no snlm0e")
         || lower.contains("cookie expired")
         || lower.contains("not signed in")
     {
-        return Some(
-            "Google 登录态被拒（请确认浏览器已打开 gemini.google.com 且代理非香港；若 Chrome 持续失效可改用 Firefox 同步）"
-                .to_string(),
-        );
+        let tag = if lower.contains("no snlm0e") {
+            "no SNlM0e"
+        } else if lower.contains("servicelogin") {
+            "ServiceLogin"
+        } else if lower.contains("cookie expired") {
+            "cookie expired"
+        } else {
+            "accounts.google.com"
+        };
+        return Some(format!(
+            "Google 登录态被拒（{}）：请确认代理全局非香港/台湾风控节点、浏览器 /u/N 账号序号对应且网页能聊天；若 Chrome 持续失效可改用 Firefox 同步",
+            tag
+        ));
     }
     if lower.contains("proxyconnect")
         || lower.contains("connectex")
@@ -1599,10 +1614,19 @@ mod tests {
         .unwrap();
         assert!(sorry.contains("风控"));
 
+        let restricted = sanitize_upstream_502_detail(
+            br#"{"error":{"message":"upstream error: fetch /app: HTTP 302 -> accounts.google.com/info/servicerestricted"}}"#,
+        )
+        .unwrap();
+        assert!(restricted.contains("servicerestricted"));
+        assert!(restricted.contains("不支持 Gemini"));
+        assert!(!restricted.contains("Firefox"));
+
         let login = sanitize_upstream_502_detail(
             br#"{"error":{"message":"upstream error: no SNlM0e in page (cookie expired or not signed in)"}}"#,
         )
         .unwrap();
+        assert!(login.contains("no SNlM0e"));
         assert!(login.contains("Firefox"));
 
         let timeout = sanitize_upstream_502_detail(
