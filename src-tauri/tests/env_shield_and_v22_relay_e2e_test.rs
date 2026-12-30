@@ -1,3 +1,5 @@
+#![cfg(feature = "private-ext")]
+
 use axum::{
     body::Body,
     extract::{Request, State},

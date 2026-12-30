@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "智枢 · 网页桥",
-  "version": "2.4.1",
+  "version": "2.5.0",
   "description": "连接智枢桌面端与浏览器：支持 Gemini 页内实时审批与额度中继，并自动汇聚全网 AI 套餐余额。",
   "icons": {
     "16": "icons/icon-16.png",

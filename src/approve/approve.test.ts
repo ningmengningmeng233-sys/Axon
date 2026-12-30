@@ -15,6 +15,7 @@ import {
   UNICODE_TABLE_VERSION,
   validateCommandInput,
 } from './main.ts';
+import { createDiffView, parseDiffPatch, unquoteGitPath } from '../shared/diff_view.ts';
 import type { ApprovalRequestPayload } from '../shared/ipc.ts';
 
 function makeReq(overrides: Partial<ApprovalRequestPayload> = {}): ApprovalRequestPayload {
@@ -365,4 +366,216 @@ test('Unicode 16.0.0 Cc/Cf/Zl/Zp guard, 4096B boundary, edit preservation, and s
   assert.doesNotMatch(ts, /\.innerHTML\s*=/);
   assert.doesNotMatch(ts, /#[0-9a-fA-F]{3,8}\b/);
   assert.doesNotMatch(ts, /\brgba?\s*\(/i);
+});
+
+class MiniEl {
+  tagName: string;
+  className = '';
+  textContent = '';
+  id = '';
+  title = '';
+  type = '';
+  hidden = false;
+  dataset: Record<string, string> = {};
+  attrs: Record<string, string> = {};
+  children: MiniEl[] = [];
+  listeners = new Map<string, Array<() => void>>();
+  classList = {
+    toggle: (cls: string, force?: boolean) => {
+      const set = new Set(this.className.split(/\s+/).filter(Boolean));
+      const has = set.has(cls);
+      const next = force ?? !has;
+      if (next) set.add(cls);
+      else set.delete(cls);
+      this.className = [...set].join(' ');
+      return next;
+    },
+    contains: (cls: string) => this.className.split(/\s+/).includes(cls),
+  };
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+  }
+
+  setAttribute(k: string, v: string): void {
+    this.attrs[k] = v;
+  }
+
+  getAttribute(k: string): string | null {
+    return this.attrs[k] ?? null;
+  }
+
+  addEventListener(ev: string, fn: () => void): void {
+    const arr = this.listeners.get(ev) ?? [];
+    arr.push(fn);
+    this.listeners.set(ev, arr);
+  }
+
+  click(): void {
+    for (const fn of this.listeners.get('click') ?? []) fn();
+  }
+
+  append(...nodes: MiniEl[]): void {
+    this.children.push(...nodes);
+  }
+
+  appendChild(node: MiniEl): MiniEl {
+    this.children.push(node);
+    return node;
+  }
+
+  replaceChildren(...nodes: MiniEl[]): void {
+    this.children = [...nodes];
+  }
+
+  findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
+    const out: MiniEl[] = [];
+    if (pred(this)) out.push(this);
+    for (const c of this.children) out.push(...c.findAll(pred));
+    return out;
+  }
+}
+
+test('diff_view parses multi-file git diffs, quoted UTF-8 paths, headerless hunks, and 4 UI states while keeping Unicode marker guards', () => {
+  assert.equal(unquoteGitPath('"src/\\344\\270\\255\\346\\226\\207.ts"'), 'src/中文.ts');
+
+  const multiPatch = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,3 +1,3 @@',
+    ' const a = 1;',
+    '-const b = 2;',
+    '+const b = 3;',
+    ' export { a, b };',
+    'diff --git a/src/new.ts b/src/new.ts',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/src/new.ts',
+    '@@ -0,0 +1,2 @@',
+    '+export const ok = true;',
+    '+const x = "a\u202Eb";',
+  ].join('\n');
+
+  const parsedMulti = parseDiffPatch(multiPatch);
+  assert.equal(parsedMulti.state, 'normal');
+  assert.equal(parsedMulti.files.length, 2);
+  assert.equal(parsedMulti.totalAdditions, 3);
+  assert.equal(parsedMulti.totalDeletions, 1);
+  assert.equal(parsedMulti.files[0].status, 'M');
+  assert.equal(parsedMulti.files[0].lines[1].oldNum, 1);
+  assert.equal(parsedMulti.files[0].lines[1].newNum, 1);
+  assert.equal(parsedMulti.files[0].lines[2].oldNum, 2);
+  assert.equal(parsedMulti.files[0].lines[2].newNum, undefined);
+  assert.equal(parsedMulti.files[0].lines[3].newNum, 2);
+  assert.equal(parsedMulti.files[1].status, 'A');
+  assert.equal(parsedMulti.files[1].path, 'src/new.ts');
+
+  // Headerless hunk snippet still renders line numbers and counts
+  const parsedHunk = parseDiffPatch('@@ -10,2 +10,2 @@\n-old\n+new\n ctx', 'src/single.ts');
+  assert.equal(parsedHunk.state, 'normal');
+  assert.equal(parsedHunk.files.length, 1);
+  assert.equal(parsedHunk.files[0].path, 'src/single.ts');
+  assert.equal(parsedHunk.files[0].additions, 1);
+  assert.equal(parsedHunk.files[0].deletions, 1);
+
+  // Deleted markdown rule starting with `--- ` inside a hunk stays a delete line
+  const mdPatch = [
+    'diff --git a/README.md b/README.md',
+    '--- a/README.md',
+    '+++ b/README.md',
+    '@@ -1,1 +1,1 @@',
+    '--- rule',
+    '+new line',
+  ].join('\n');
+  const parsedMd = parseDiffPatch(mdPatch);
+  assert.equal(parsedMd.files.length, 1);
+  assert.equal(parsedMd.files[0].deletions, 1);
+  assert.equal(parsedMd.files[0].additions, 1);
+
+  // Empty & malformed error fallback
+  assert.equal(parseDiffPatch('   ').state, 'empty');
+  assert.equal(parseDiffPatch('not a diff payload at all').state, 'error');
+
+  // DOM rendering check for 4 states + Unicode RLO detection + collapse/expand
+  const globals = globalThis as { document?: unknown };
+  const prevDoc = globals.document;
+  try {
+    globals.document = {
+      createElement: (tag: string) => new MiniEl(tag),
+      createTextNode: (v: string) => {
+        const node = new MiniEl('#text');
+        node.textContent = v;
+        return node;
+      },
+    };
+
+    const loadingView = createDiffView('', { state: 'loading' });
+    assert.equal(loadingView.state, 'loading');
+    assert.equal(loadingView.element.dataset.diffState, 'loading');
+    assert.equal(loadingView.element.getAttribute('aria-busy'), 'true');
+
+    const emptyView = createDiffView('');
+    assert.equal(emptyView.state, 'empty');
+    assert.equal(emptyView.element.dataset.diffState, 'empty');
+
+    let errSawMarker = false;
+    const errView = createDiffView('broken\u202Etext', {
+      renderSafeText: (target, value) => {
+        const segs = renderSafePreviewSegments(value, true);
+        target.textContent = segs.segments.map((s) => s.value).join('');
+        return segs.hasMarkers;
+      },
+      onMarkersDetected: (hit) => { errSawMarker = hit; },
+    });
+    assert.equal(errView.state, 'error');
+    assert.equal(errSawMarker, true);
+    assert.equal(errView.hasMarkers, true);
+
+    let multiSawMarker = false;
+    const normalView = createDiffView(multiPatch, {
+      defaultExpanded: false,
+      renderSafeText: (target, value) => {
+        const segs = renderSafePreviewSegments(value, true);
+        target.textContent = segs.segments.map((s) => s.value).join('');
+        return segs.hasMarkers;
+      },
+      onMarkersDetected: (hit) => { multiSawMarker = hit; },
+    });
+    assert.equal(normalView.state, 'normal');
+    assert.equal(multiSawMarker, true);
+    const rootEl = normalView.element as unknown as MiniEl;
+    const bodies = rootEl.findAll((el) => el.className === 'diff-file-body');
+    assert.equal(bodies.length, 2);
+    // File 0 has no markers -> respects defaultExpanded=false; file 1 has RLO -> MUST stay expanded!
+    assert.equal(bodies[0].hidden, true);
+    assert.equal(bodies[1].hidden, false);
+
+    // Clicking file 0 toggle expands it; collapse-all closes both
+    const toggles = rootEl.findAll((el) => el.dataset.diffAction === 'toggle-file');
+    toggles[0].click();
+    assert.equal(bodies[0].hidden, false);
+    const collapseBtn = rootEl.findAll((el) => el.dataset.diffAction === 'collapse-all')[0];
+    collapseBtn.click();
+    assert.equal(bodies[0].hidden, true);
+    assert.equal(bodies[1].hidden, true);
+  } finally {
+    if (prevDoc === undefined) delete globals.document;
+    else globals.document = prevDoc;
+  }
+
+  // Static token & hygiene assertions for diff_view.ts / diff_view.css / approve.css
+  const dvTs = readFileSync(new URL('../shared/diff_view.ts', import.meta.url), 'utf8');
+  const dvCss = readFileSync(new URL('../shared/diff_view.css', import.meta.url), 'utf8');
+  const apCss = readFileSync(new URL('./approve.css', import.meta.url), 'utf8');
+  assert.match(dvTs, /Adapted from rein1t\/agy-agent-team \(MIT\)/);
+  assert.doesNotMatch(dvTs, /\.innerHTML\s*=/);
+  assert.doesNotMatch(dvTs, /\bany\b|@ts-ignore/);
+  assert.doesNotMatch(dvCss, /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/i);
+  assert.doesNotMatch(dvCss, /backdrop-filter:\s*blur/i);
+  assert.match(apCss, /@import '\.\.\/shared\/diff_view\.css';/);
+  for (const m of dvCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)) {
+    assert.ok(Number(m[1]) >= 12, `diff_view.css font-size ${m[1]}px must be >= 12px`);
+  }
 });

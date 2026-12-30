@@ -24,6 +24,10 @@ pub const DSH_AGY_BRIDGE_REPO_URL: &str = "https://github.com/HaGemi-11233/dsh-a
 pub const AGY_LAB_PINNED_SEMVER: (u32, u32, u32) = (1, 4, 6);
 pub const AGY_LAB_PINNED_DISPLAY: &str = "1.4.6";
 pub const AGY_LAB_PINNED_TAG: &str = "v1.4.6";
+pub const AGY_AGENT_TEAM_PINNED_SEMVER: (u32, u32, u32) = (1, 4, 0);
+pub const AGY_AGENT_TEAM_PINNED_DISPLAY: &str = "1.4.0";
+pub const AGY_AGENT_TEAM_PINNED_TAG: &str = "v1.4.0";
+pub use crate::hub::services::AGY_AGENT_TEAM_REPO_URL;
 
 const MAX_ENGINE_METADATA_BYTES: u64 = 64 * 1024;
 
@@ -543,25 +547,123 @@ pub async fn inspect_agy_lab() -> EngineStatusItem {
     inspect_agy_lab_with(&agy_lab_metadata_candidates())
 }
 
+fn read_agy_agent_team_version(manifest_path: &Path) -> Option<String> {
+    let val = read_json_file_capped(manifest_path, MAX_ENGINE_METADATA_BYTES)?;
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())?;
+    if name != "agent-team" && name != "agy-agent-team" {
+        return None;
+    }
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 纯函数只读检测 `rein1t/agy-agent-team` 插件清单 `plugin.json`（绝不下载或打包 Node 产物）。
+pub fn inspect_agy_agent_team_with(manifest_candidates: &[PathBuf]) -> EngineStatusItem {
+    let mut found_file = false;
+    let mut version_opt: Option<String> = None;
+    for manifest_path in manifest_candidates {
+        if !manifest_path.is_file() {
+            continue;
+        }
+        found_file = true;
+        if let Some(ver) = read_agy_agent_team_version(manifest_path) {
+            version_opt = Some(ver);
+            break;
+        }
+    }
+
+    if !found_file {
+        return EngineStatusItem {
+            id: "agy-agent-team".into(),
+            name: "AGY Agent Team 插件".into(),
+            role: "第三方可选多代理看板生态插件（只读检测）".into(),
+            installed: false,
+            source: "missing".into(),
+            installed_version: None,
+            pinned_version: AGY_AGENT_TEAM_PINNED_DISPLAY.to_string(),
+            pinned_tag: AGY_AGENT_TEAM_PINNED_TAG.to_string(),
+            status: "not_installed".into(),
+            sha256_verified: false,
+            can_upgrade: false,
+            note: format!(
+                "未检测到 AGY Agent Team 插件（仅只读检测，零 Node 产物打包）。如需使用请前往官方开源仓库安装：{}",
+                AGY_AGENT_TEAM_REPO_URL
+            ),
+        };
+    }
+
+    let status = match version_opt.as_deref().and_then(parse_semver_tuple) {
+        Some(cur) if cur >= AGY_AGENT_TEAM_PINNED_SEMVER => "up_to_date",
+        Some(_) => "outdated",
+        None => "unknown",
+    };
+    let note = match status {
+        "up_to_date" => format!(
+            "只读检测到 AGY Agent Team {}（已达到参考版本 {}）。不触发自动下载或覆盖升级；开源仓库：{}",
+            version_opt.as_deref().unwrap_or(AGY_AGENT_TEAM_PINNED_DISPLAY),
+            AGY_AGENT_TEAM_PINNED_DISPLAY,
+            AGY_AGENT_TEAM_REPO_URL
+        ),
+        "outdated" => format!(
+            "只读检测到 AGY Agent Team {}，低于参考版本 {}。不触发自动升级，请前往官方开源仓库手动更新：{}",
+            version_opt.as_deref().unwrap_or("旧版"),
+            AGY_AGENT_TEAM_PINNED_DISPLAY,
+            AGY_AGENT_TEAM_REPO_URL
+        ),
+        _ => format!(
+            "已检测到 agent-team/plugin.json，但未能识别版本号。仅只读检测，请参考：{}",
+            AGY_AGENT_TEAM_REPO_URL
+        ),
+    };
+
+    EngineStatusItem {
+        id: "agy-agent-team".into(),
+        name: "AGY Agent Team 插件".into(),
+        role: "第三方可选多代理看板生态插件（只读检测）".into(),
+        installed: true,
+        source: "managed".into(),
+        installed_version: version_opt,
+        pinned_version: AGY_AGENT_TEAM_PINNED_DISPLAY.to_string(),
+        pinned_tag: AGY_AGENT_TEAM_PINNED_TAG.to_string(),
+        status: status.into(),
+        sha256_verified: false,
+        can_upgrade: false,
+        note,
+    }
+}
+
+/// 只读检查本机 AGY Lab 与 `~/.gemini` 插件目录中的 `agent-team/plugin.json`。
+pub async fn inspect_agy_agent_team() -> EngineStatusItem {
+    inspect_agy_agent_team_with(&crate::hub::services::agy_agent_team_manifest_candidates())
+}
+
 pub async fn inspect_engine_center(
     exe_dir: Option<&Path>,
     data_dir: Option<&Path>,
     logs_dir: Option<&Path>,
     is_portable: bool,
 ) -> EngineCenterSnapshot {
-    let (tok, private_engines, cf, dsh_bridge, agy_lab) = tokio::join!(
+    let (tok, private_engines, cf, dsh_bridge, agy_lab, agy_agent_team) = tokio::join!(
         inspect_tokscale(exe_dir, data_dir),
         crate::ext::collect_private_engines(exe_dir, data_dir),
         inspect_cloudflared(exe_dir, data_dir),
         inspect_dsh_agy_bridge(),
         inspect_agy_lab(),
+        inspect_agy_agent_team(),
     );
-    let mut engines = Vec::with_capacity(4 + private_engines.len());
+    let mut engines = Vec::with_capacity(5 + private_engines.len());
     engines.push(tok);
     engines.extend(private_engines);
     engines.push(cf);
     engines.push(dsh_bridge);
     engines.push(agy_lab);
+    engines.push(agy_agent_team);
     let outdated_count = engines.iter().filter(|e| e.status == "outdated").count();
     let last_crash = logs_dir.and_then(read_last_crash);
     EngineCenterSnapshot {
@@ -686,6 +788,10 @@ pub async fn upgrade_engine_binary(
         "agy-lab" => Err(AppError::Config(
             "AGY Lab 仅支持只读版本检测，不触发静默更新，请在官方仓库按需组件化升级".into(),
         )),
+        "agy-agent-team" => Err(AppError::Config(format!(
+            "AGY Agent Team 仅支持只读版本检测，无独立发布者验签前不自动下载安装，请参考：{}",
+            AGY_AGENT_TEAM_REPO_URL
+        ))),
         other => {
             if let Some(res) =
                 crate::ext::upgrade_private_engine(other, exe_dir, data_dir, proxy_url).await
@@ -741,10 +847,14 @@ mod tests {
                     "cloudflared",
                     "dsh-agy-bridge",
                     "agy-lab",
+                    "agy-agent-team",
                 ]
             );
         } else {
-            assert_eq!(ids, vec!["tokscale", "cloudflared", "dsh-agy-bridge", "agy-lab"]);
+            assert_eq!(
+                ids,
+                vec!["tokscale", "cloudflared", "dsh-agy-bridge", "agy-lab", "agy-agent-team"]
+            );
         }
 
         let err = upgrade_engine_binary("evil-engine", Some(tmp.path()), Some(tmp.path()), None)
@@ -761,6 +871,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(lab_err.to_string().contains("只读版本检测"));
+
+        let team_err = upgrade_engine_binary("agy-agent-team", Some(tmp.path()), Some(tmp.path()), None)
+            .await
+            .unwrap_err();
+        assert!(team_err.to_string().contains("只读版本检测"));
+        assert!(team_err.to_string().contains(AGY_AGENT_TEAM_REPO_URL));
     }
 
     #[test]
@@ -842,5 +958,43 @@ mod tests {
         assert_eq!(malformed.installed_version, None);
         assert_eq!(malformed.status, "unknown");
         assert!(!malformed.can_upgrade);
+    }
+
+    #[test]
+    fn agy_agent_team_detection_handles_missing_outdated_current_and_unrelated_name() {
+        let missing = inspect_agy_agent_team_with(&[]);
+        assert!(!missing.installed);
+        assert_eq!(missing.source, "missing");
+        assert_eq!(missing.status, "not_installed");
+        assert!(!missing.can_upgrade);
+        assert!(!missing.sha256_verified);
+        assert!(missing.note.contains(AGY_AGENT_TEAM_REPO_URL));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let unrelated = tmp.path().join("unrelated-plugin.json");
+        let valid = tmp.path().join("plugin.json");
+        fs::write(&unrelated, r#"{"name":"other-plugin","version":"9.9.9"}"#).unwrap();
+        fs::write(&valid, r#"{"name":"agent-team","version":"1.3.0"}"#).unwrap();
+
+        let outdated = inspect_agy_agent_team_with(&[unrelated.clone(), valid.clone()]);
+        assert!(outdated.installed);
+        assert_eq!(outdated.source, "managed");
+        assert_eq!(outdated.installed_version.as_deref(), Some("1.3.0"));
+        assert_eq!(outdated.status, "outdated");
+        assert!(!outdated.can_upgrade);
+        assert!(outdated.note.contains(AGY_AGENT_TEAM_REPO_URL));
+
+        fs::write(&valid, r#"{"name":"agent-team","version":"1.4.0"}"#).unwrap();
+        let current = inspect_agy_agent_team_with(&[valid]);
+        assert!(current.installed);
+        assert_eq!(current.installed_version.as_deref(), Some("1.4.0"));
+        assert_eq!(current.status, "up_to_date");
+        assert!(!current.can_upgrade);
+
+        let wrong_name = inspect_agy_agent_team_with(&[unrelated]);
+        assert!(wrong_name.installed);
+        assert_eq!(wrong_name.installed_version, None);
+        assert_eq!(wrong_name.status, "unknown");
+        assert!(!wrong_name.can_upgrade);
     }
 }

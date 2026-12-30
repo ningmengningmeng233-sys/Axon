@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-  M1["src/panel"] -->|82| M2["src/shared"]
+  M1["src/panel"] -->|84| M2["src/shared"]
   M3["src/dashboard"] -->|51| M2["src/shared"]
   M4["src/ball-menu"] -->|7| M2["src/shared"]
   M5["src/approve"] -->|6| M2["src/shared"]
@@ -19,7 +19,7 @@ flowchart LR
 | 模块目录 | 源码文件数 | 组件数 | Hooks 数 |
 | :--- | :---: | :---: | :---: |
 | `src/panel` | 24 | 0 | 0 |
-| `src/shared` | 20 | 0 | 0 |
+| `src/shared` | 23 | 0 | 0 |
 | `src/dashboard` | 12 | 0 | 0 |
 | `src/ball` | 2 | 0 | 0 |
 | `scripts` | 1 | 0 | 0 |
@@ -48,9 +48,9 @@ flowchart LR
 | `src/shared/glisse_glass.ts` | 6 | `src/approve/main.ts`, `src/ball-menu/main.ts`, `src/dashboard/main.ts` … |
 | `src/dashboard/ctx.ts` | 6 | `src/dashboard/clients_projects_view.ts`, `src/dashboard/main.ts`, `src/dashboard/overview_view.ts` … |
 | `src/shared/channel.ts` | 4 | `src/ball-menu/main.ts`, `src/panel/hub_wizard.ts`, `src/panel/subview_router.ts` … |
-| `src/shared/diff.ts` | 3 | `src/approve/main.ts`, `src/dashboard/sessions_view.ts`, `src/panel/logic.ts` |
 | `src/ball/orb_canvas.ts` | 3 | `src/ball-menu/main.ts`, `src/ball/main.ts`, `src/panel/appearance_ctrl.ts` |
 | `src/dashboard/tooltips.ts` | 3 | `src/dashboard/main.ts`, `src/dashboard/overview_view.ts`, `src/dashboard/trends_view.ts` |
+| `src/shared/diff.ts` | 3 | `src/dashboard/sessions_view.ts`, `src/panel/logic.ts`, `src/shared/diff_view.ts` |
 | `src/shared/ipc/types.ts` | 3 | `src/shared/channel.ts`, `src/shared/ipc.ts`, `src/shared/ipc/client.ts` |
 | `src/shared/prism_fx.ts` | 2 | `src/dashboard/main.ts`, `src/panel/appearance_ctrl.ts` |
 | `src/panel/home_trend_lite.ts` | 2 | `src/panel/analytics_views.ts`, `src/panel/home_cards.ts` |

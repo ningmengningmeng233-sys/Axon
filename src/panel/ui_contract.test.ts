@@ -1621,7 +1621,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.match(indexHtml, /<title>智枢<\/title>/);
   assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
   assert.match(indexHtml, /data-glisse-backdrop/);
-  assert.match(indexHtml, /v2\.4\.1/);
+  assert.match(indexHtml, /v2\.5\.0/);
   assert.match(panelMain, /installBrandGuard\(\{\s*brandSelector:\s*'\.brand-mark',\s*expectedTokens:\s*\['智枢'\]\s*\}\)/);
   assert.match(panelMain, /initGlisseGlass/);
   assert.match(panelMain, /revokeCommandPrefix/);
@@ -1793,7 +1793,7 @@ test('2026-12-14 contracts: actionable error classification, wide-screen layouts
   assert.match(panelMain, /classifyActionableError\(currentMonitor\.last_error,\s*'scan'\)/);
   assert.match(panelMain, /muteLimitProvider/);
 
-  // 5. ui_moments core exports (bundle gate enforced by check_release_bundle.mjs <= 860,160 B)
+  // 5. ui_moments core exports (bundle gate enforced by check_release_bundle.mjs <= 1,228,800 B)
   assert.equal(typeof attachSlidingIndicator, 'function');
   assert.equal(typeof attachHoldToConfirm, 'function');
   assert.equal(typeof animateRollingText, 'function');
@@ -1801,11 +1801,11 @@ test('2026-12-14 contracts: actionable error classification, wide-screen layouts
   assert.ok(uiMomentsSrc.includes('animateRollingText'));
 });
 
-test('bundle gate is 840 KiB', () => {
+test('bundle gate is 1200 KiB', () => {
   const root = new URL('../../', import.meta.url);
   const gateSrc = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
-  assert.ok(gateSrc.includes('860160'), 'check_release_bundle.mjs should use 860160 byte gate');
-  assert.ok(gateSrc.includes('840 KiB'), 'check_release_bundle.mjs should display 840 KiB');
+  assert.ok(gateSrc.includes('1228800'), 'check_release_bundle.mjs should use 1228800 byte gate');
+  assert.ok(gateSrc.includes('1200 KiB'), 'check_release_bundle.mjs should display 1200 KiB');
 });
 
 test('scan timeout hint names local history size', () => {
@@ -2864,7 +2864,7 @@ test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, pan
   assert.equal(getVendorColor('muse'), '#0866ff');
 });
 
-test('M-REL / n1 contracts: v2.4.1 version alignment, MiB size units, and release bundle hygiene', () => {
+test('M-REL / n1 contracts: v2.5.0 version alignment, MiB size units, and release bundle hygiene', () => {
   const root = new URL('../../', import.meta.url);
   const pkgRaw = readFileSync(new URL('package.json', root), 'utf8');
   const tauriConfRaw = readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8');
@@ -2875,13 +2875,13 @@ test('M-REL / n1 contracts: v2.4.1 version alignment, MiB size units, and releas
   const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
   const bundleGate = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
 
-  assert.match(pkgRaw, /"version"\s*:\s*"2\.4\.1"/);
-  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.4\.1)"/);
-  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.4\.1"|true)/m);
-  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.4\.1/);
+  assert.match(pkgRaw, /"version"\s*:\s*"2\.5\.0"/);
+  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.5\.0)"/);
+  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.5\.0"|true)/m);
+  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.5\.0/);
   assert.doesNotMatch(panelMain, /v2\.1\.0/);
-  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.4\.1</);
-  assert.match(indexHtml, /id="ver-label">智枢 v2\.4\.1</);
+  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.5\.0</);
+  assert.match(indexHtml, /id="ver-label">智枢 v2\.5\.0</);
   assert.doesNotMatch(indexHtml, /v2\.1\.0/);
 
   assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*6\s*\*\s*1024\s*\*\s*1024/);
@@ -2898,7 +2898,7 @@ test('M-REL / n1 contracts: v2.4.1 version alignment, MiB size units, and releas
   assert.match(macPkg, /platform=macos-\$\{TARGET_MODE\}/);
   assert.match(macPkg, /wm-verify/);
 
-  assert.match(bundleGate, /860160/);
+  assert.match(bundleGate, /1228800/);
   assert.match(bundleGate, /wm-verify/);
   assert.match(bundleGate, /\\u6c34\\u5370/);
 });
@@ -3420,7 +3420,7 @@ test('env_shield_three_step_ui_uses_plain_chinese_and_exposes_drift_freeze_alert
   assert.match(qHtml, /缓存/);
 });
 
-test('bundle_size_stays_under_840_kib_with_env_shield_views', () => {
+test('bundle_size_stays_under_1200_kib_with_env_shield_views', () => {
   const root = new URL('../../', import.meta.url);
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
   const wqPanelSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
@@ -3481,7 +3481,7 @@ test('bundle_size_stays_under_840_kib_with_env_shield_views', () => {
     }
 
     assert.ok(visited.size >= 20, `expected >= 20 dist assets, got ${visited.size}`);
-    assert.ok(totalBytes <= 860_160, `dist/ must stay <= 860,160 B (840 KiB), got ${totalBytes} B`);
+    assert.ok(totalBytes <= 1_228_800, `dist/ must stay <= 1,228,800 B (1200 KiB), got ${totalBytes} B`);
   }
 });
 

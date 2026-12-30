@@ -42,6 +42,12 @@ mod tray;
 mod windows;
 mod workspace;
 
+pub use crate::mcp::tools::delegate_gemini::{
+    DelegateOverviewDto, DelegateTaskState, DelegateTaskSummaryDto,
+};
+pub use crate::mcp::tools::worktree_sandbox::{
+    WorktreeActionResultDto, WorktreeMergePreviewDto, WorktreeSandboxItemDto,
+};
 pub use crate::mcp::tools::BallProgressPayload;
 pub use axon_core::crypto_util;
 pub use axon_core::AppError;

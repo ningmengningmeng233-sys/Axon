@@ -4,7 +4,7 @@ import { initWindowLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import type { AppearanceUpdatedPayload, ApprovalKind, ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
-import { parseUnifiedDiffLines } from '../shared/diff.ts';
+import { createDiffView, type DiffViewHandle } from '../shared/diff_view.ts';
 
 export const MAX_COMMAND_UTF8_BYTES = 4096;
 export const UNICODE_TABLE_VERSION = '16.0.0';
@@ -424,6 +424,7 @@ function initApproveUi(): void {
   if (!badge || !title || !aiReasonEl || !factAction || !factRisk || !detail || !diffEl) return;
 
   let cur: ApprovalRequestPayload | null = null;
+  let activeDiffView: DiffViewHandle | null = null;
   const submitGuard = createApproveSubmitGuard();
   const unlisteners: Array<() => void> = [];
   const disposeGlisse = initGlisseGlass(document);
@@ -446,6 +447,8 @@ function initApproveUi(): void {
   };
 
   const resetFormState = () => {
+    activeDiffView?.destroy();
+    activeDiffView = null;
     if (techDetails) techDetails.open = false;
     if (bodyEl) bodyEl.scrollTop = 0;
     diffEl.scrollTop = 0;
@@ -639,14 +642,14 @@ function initApproveUi(): void {
     diffEl.replaceChildren();
     diffEl.hidden = !diffRaw;
     if (diffRaw) {
-      for (const l of parseUnifiedDiffLines(diffRaw)) {
-        const d = document.createElement('div');
-        d.className = `diff-line diff-${l.kind}`;
-        if (appendMarkedText(d, l.text, true)) {
-          sawPreviewMarkers = true;
-        }
-        diffEl.appendChild(d);
-      }
+      activeDiffView = createDiffView(diffRaw, {
+        defaultPath: vm.filesPreview[0] || '改动对比',
+        renderSafeText: (target, text) => appendMarkedText(target, text, true),
+        onMarkersDetected: (hit) => {
+          if (hit) sawPreviewMarkers = true;
+        },
+      });
+      diffEl.appendChild(activeDiffView.element);
     }
     if (sawPreviewMarkers) {
       previewWarnEl.hidden = false;
@@ -703,6 +706,8 @@ function initApproveUi(): void {
 
   addEventListener('beforeunload', () => {
     removeEventListener('keydown', onKeydown);
+    activeDiffView?.destroy();
+    activeDiffView = null;
     disposeGlisse();
     for (const u of unlisteners) {
       try { u(); } catch {}

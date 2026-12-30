@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${RELEASE_VERSION:-$(node -p "const v = require('${ROOT_DIR}/package.json').version; v && v !== '2.0.0' ? v : '2.4.1'")}"
+VERSION="${RELEASE_VERSION:-$(node -p "const v = require('${ROOT_DIR}/package.json').version; v && v !== '2.0.0' ? v : '2.5.0'")}"
 TARGET_MODE="${TARGET_MODE:-universal}"
 
 if [[ -n "${APP_BUNDLE_PATH:-}" ]]; then

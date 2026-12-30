@@ -50,6 +50,7 @@ import { initSubviewRouter } from './subview_router.ts';
 import { initSettingsCtrl } from './settings_ctrl.ts';
 import { initUpdaterUi } from './updater_ctrl.ts';
 import { initOnboarding, syncOnboardingFromSnapshot } from './onboarding.ts';
+import { observeViewStageTransitions } from '../shared/motion.ts';
 
 function initPanelUi(): void {
   const shell = byId('app-shell');
@@ -82,7 +83,7 @@ function initPanelUi(): void {
     appearanceCtrl.syncBallToggle(cfg.show_ball);
     appearanceCtrl.syncBallSize(cfg.ball_size);
 
-    const appVer = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.4.1';
+    const appVer = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.5.0';
     const verText = snap.is_portable ? `智枢 v${appVer}（绿色便携）` : `智枢 v${appVer}`;
     setTxt('ver-label', verText);
     setTxt('sidebar-ver-label', verText);
@@ -140,6 +141,7 @@ function initPanelUi(): void {
   initSettingsCtrl(ctx);
   initUpdaterUi();
   initOnboarding();
+  const disposeViewMotion = observeViewStageTransitions(shell);
 
   const switchPanelView = (v: ActivePanelView) => routerCtrl.goView(v);
   onClick('cloud-conn-banner', () => switchPanelView('sessions'));
@@ -321,6 +323,7 @@ function initPanelUi(): void {
   }));
 
   evOn(window, 'beforeunload', () => {
+    disposeViewMotion();
     appearanceCtrl.disposeLook();
     homeCtrl.disposeHome();
     routerCtrl.disposeNav();

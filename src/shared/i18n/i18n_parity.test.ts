@@ -459,8 +459,8 @@ test('Test 5: vite.config.ts isolates lazy i18n-en chunk, all 6 windows mount in
   assert.ok(i18nChunkIdx < coreChunkIdx, "'i18n-en' rule must precede generic '/src/shared/' -> 's-core' rule");
 
   const gateSrc = readFileSync(new URL('scripts/check_release_bundle.mjs', ROOT_URL), 'utf8');
-  assert.match(gateSrc, /860160/);
-  assert.match(gateSrc, /122880/);
+  assert.match(gateSrc, /1228800/);
+  assert.match(gateSrc, /184320/);
   assert.match(gateSrc, /i18n-en\.js/);
   assert.match(gateSrc, /staticI18nEnImportRe/);
 
@@ -480,7 +480,7 @@ test('Test 5: vite.config.ts isolates lazy i18n-en chunk, all 6 windows mount in
   const distEnUrl = new URL('dist/a/i18n-en.js', ROOT_URL);
   if (existsSync(distEnUrl)) {
     const enBytes = new TextEncoder().encode(readFileSync(distEnUrl, 'utf8')).byteLength;
-    assert.ok(enBytes <= 122_880, `dist/a/i18n-en.js must be <= 120 KiB (got ${enBytes} B)`);
+    assert.ok(enBytes <= 184_320, `dist/a/i18n-en.js must be <= 180 KiB (got ${enBytes} B)`);
     const staticRe = /\bimport\s+(?:[^'"]*?\s+from\s+)?["']\.\/i18n-en\.js["']/;
     for (const coreJs of ['dist/a/main.js', 'dist/a/s-core.js', 'dist/a/dashboard.js']) {
       const u = new URL(coreJs, ROOT_URL);

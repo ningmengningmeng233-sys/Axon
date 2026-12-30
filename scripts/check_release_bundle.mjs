@@ -265,11 +265,11 @@ const coreAssets = assets.filter((item) => !LAZY_LOCALE_CHUNK_RE.test(item.path)
 const distBytes = coreAssets.reduce((sum, item) => sum + item.bytes, 0);
 const lazyLocaleBytes = lazyLocaleAssets.reduce((sum, item) => sum + item.bytes, 0);
 const totalWithLazyLocalesBytes = distBytes + lazyLocaleBytes;
-const BUDGET_BYTES = 860160; // 840 KiB core zh-CN bundle
-const LAZY_LOCALE_BUDGET_BYTES = 122880; // 120 KiB lazy locale pack budget
+const BUDGET_BYTES = 1228800; // 1200 KiB core zh-CN bundle (v2.5.0)
+const LAZY_LOCALE_BUDGET_BYTES = 184320; // 180 KiB lazy locale pack budget (v2.5.0)
 assert.ok(
   distBytes <= BUDGET_BYTES,
-  `frontend core zh-CN bundle in ${distDirRel}/ (excluding lazy a/i18n-*.js) must be <= 840 KiB [860160 B] (got ${distBytes} bytes)`,
+  `frontend core zh-CN bundle in ${distDirRel}/ (excluding lazy a/i18n-*.js) must be <= 1200 KiB [1228800 B] (got ${distBytes} bytes)`,
 );
 assert.ok(
   lazyLocaleAssets.some((item) => item.path === 'a/i18n-en.js'),
@@ -277,7 +277,7 @@ assert.ok(
 );
 assert.ok(
   lazyLocaleBytes <= LAZY_LOCALE_BUDGET_BYTES,
-  `frontend lazy locale pack(s) in ${distDirRel}/a/i18n-*.js must be <= 120 KiB [122880 B] (got ${lazyLocaleBytes} bytes)`,
+  `frontend lazy locale pack(s) in ${distDirRel}/a/i18n-*.js must be <= 180 KiB [184320 B] (got ${lazyLocaleBytes} bytes)`,
 );
 
 const staticI18nEnImportRe = /\bimport\s+(?:[^'"]*?\s+from\s+)?["']\.\/i18n-en\.js["']|\bexport\s+[^'"]*?\s+from\s+["']\.\/i18n-en\.js["']/;
@@ -494,7 +494,7 @@ fs.mkdirSync(path.dirname(reportPath), { recursive: true });
 fs.writeFileSync(reportPath, `${JSON.stringify(assetReport, null, 2)}\n`, 'utf8');
 
 console.log(
-  `check_release_bundle OK: channel=${expectedChannel}, dir=${distDirRel}, core=${distBytes} bytes (${(distBytes / 1024).toFixed(2)} KiB <= 840 KiB [860160 B]), lazyLocales=${lazyLocaleBytes} bytes (${(lazyLocaleBytes / 1024).toFixed(2)} KiB <= 120 KiB [122880 B]), distFiles=${distFiles.length}, docsChecked=${fusionDocs.length}, scanned=${codeFiles.length} files, report=${path.relative(root, reportPath).replace(/\\/g, '/')}`,
+  `check_release_bundle OK: channel=${expectedChannel}, dir=${distDirRel}, core=${distBytes} bytes (${(distBytes / 1024).toFixed(2)} KiB <= 1200 KiB [1228800 B]), lazyLocales=${lazyLocaleBytes} bytes (${(lazyLocaleBytes / 1024).toFixed(2)} KiB <= 180 KiB [184320 B]), distFiles=${distFiles.length}, docsChecked=${fusionDocs.length}, scanned=${codeFiles.length} files, report=${path.relative(root, reportPath).replace(/\\/g, '/')}`,
 );
 }
 

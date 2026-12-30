@@ -1009,7 +1009,44 @@ fn is_unsafe_arg_for_guard(arg: &str, path_guard: &PathGuard, strict_path: bool)
     false
 }
 
+fn is_git_branch_mutating_flag(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    let long_key = lower.split_once('=').map(|(k, _)| k).unwrap_or(lower.as_str());
+    if matches!(
+        long_key,
+        "--delete"
+            | "--move"
+            | "--copy"
+            | "--force"
+            | "--edit-description"
+            | "--set-upstream-to"
+            | "--unset-upstream"
+            | "--track"
+            | "--no-track"
+            | "--create-reflog"
+    ) {
+        return true;
+    }
+    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+        // 区分大小写检查单短标志及组合短标志（如 -D/-d/-m/-M/-c/-C/-f/-u/-t/-l 或 -vD）
+        let chars_part = arg[1..].split('=').next().unwrap_or("");
+        if chars_part.chars().any(|ch| {
+            matches!(
+                ch,
+                'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f' | 'u' | 't' | 'l'
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_unsafe_git_branch_args(args: &[String], path_guard: &PathGuard) -> bool {
+    // 先硬阻断全部写/变更标志，确保绝不因组合参数或位置误判放行只读免批。
+    if args.iter().any(|a| is_git_branch_mutating_flag(a)) {
+        return true;
+    }
     // Allowlist read-only query flags only.
     // Note: in `git branch`, `-l` is `--create-reflog` (NOT `--list`) and MUST NOT be treated as read-only.
     let has_list = args.iter().any(|a| a == "--list");
@@ -1017,19 +1054,25 @@ fn is_unsafe_git_branch_args(args: &[String], path_guard: &PathGuard) -> bool {
     while i < args.len() {
         let arg = &args[i];
         let lower = arg.to_ascii_lowercase();
+        if arg == "--" {
+            return true;
+        }
         if arg.starts_with('-') {
             if matches!(
+                arg.as_str(),
+                "-a" | "-r" | "-v" | "-vv" | "-i"
+            ) || matches!(
                 lower.as_str(),
-                "-a" | "--all"
-                    | "-r" | "--remotes"
-                    | "-v" | "-vv" | "--verbose"
+                "--all"
+                    | "--remotes"
+                    | "--verbose"
                     | "--list"
                     | "--show-current"
                     | "--merged" | "--no-merged"
                     | "--abbrev" | "--no-abbrev"
                     | "--color" | "--no-color"
                     | "--column" | "--no-column"
-                    | "-i" | "--ignore-case"
+                    | "--ignore-case"
             ) {
                 i += 1;
                 continue;
@@ -1092,7 +1135,41 @@ fn is_unsafe_git_branch_args(args: &[String], path_guard: &PathGuard) -> bool {
     false
 }
 
+fn is_git_tag_mutating_flag(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    let long_key = lower.split_once('=').map(|(k, _)| k).unwrap_or(lower.as_str());
+    if matches!(
+        long_key,
+        "--delete"
+            | "--annotate"
+            | "--sign"
+            | "--force"
+            | "--local-user"
+            | "--message"
+            | "--file"
+            | "--edit"
+            | "--cleanup"
+            | "--create-reflog"
+    ) {
+        return true;
+    }
+    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+        // 区分大小写检查单短标志及组合短标志（如 -d/-a/-s/-f/-u/-m/-F/-e 或 -af/-ds）
+        let chars_part = arg[1..].split('=').next().unwrap_or("");
+        if chars_part.chars().any(|ch| {
+            matches!(ch, 'd' | 'a' | 's' | 'f' | 'u' | 'm' | 'F' | 'e')
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_unsafe_git_tag_args(args: &[String], path_guard: &PathGuard) -> bool {
+    // 先硬阻断全部写/变更标志，确保绝不放行只读免批。
+    if args.iter().any(|a| is_git_tag_mutating_flag(a)) {
+        return true;
+    }
     // Allowlist read-only query flags only; positional tag names are only allowed with `-l`/`--list`/`-v`/`--verify`.
     let has_list_or_verify = args
         .iter()
@@ -1101,21 +1178,25 @@ fn is_unsafe_git_tag_args(args: &[String], path_guard: &PathGuard) -> bool {
     while i < args.len() {
         let arg = &args[i];
         let lower = arg.to_ascii_lowercase();
+        if arg == "--" {
+            return true;
+        }
         if arg.starts_with('-') {
-            if matches!(
-                lower.as_str(),
-                "-l" | "--list"
-                    | "-v" | "--verify"
-                    | "--merged" | "--no-merged"
-                    | "--color" | "--no-color"
-                    | "--column" | "--no-column"
-                    | "-i" | "--ignore-case"
-                    | "-n"
-            ) {
+            if matches!(arg.as_str(), "-l" | "-v" | "-i" | "-n")
+                || matches!(
+                    lower.as_str(),
+                    "--list"
+                        | "--verify"
+                        | "--merged" | "--no-merged"
+                        | "--color" | "--no-color"
+                        | "--column" | "--no-column"
+                        | "--ignore-case"
+                )
+            {
                 i += 1;
                 continue;
             }
-            if let Some(digits) = lower.strip_prefix("-n") {
+            if let Some(digits) = arg.strip_prefix("-n") {
                 if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                     i += 1;
                     continue;
@@ -1320,4 +1401,83 @@ fn split_shell_tokens(cmd: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod git_branch_tag_write_guard_tests {
+    use super::*;
+
+    #[test]
+    fn git_branch_and_tag_write_flags_are_never_classified_green() {
+        let ws = tempfile::tempdir().unwrap();
+        let guard = PathGuard::new(ws.path()).unwrap();
+
+        let branch_write_cmds = [
+            "git branch -D feat",
+            "git branch -d feat",
+            "git branch -m old new",
+            "git branch -M old new",
+            "git branch -c old new",
+            "git branch -C old new",
+            "git branch -f main HEAD~1",
+            "git branch --delete feat",
+            "git branch --move old new",
+            "git branch --copy old new",
+            "git branch --edit-description main",
+            "git branch --list --delete feat",
+            "git branch -vD feat",
+            "git branch -a -d feat",
+        ];
+        for cmd in branch_write_cmds {
+            let cls = CmdGuard::classify(cmd, &guard);
+            assert_ne!(
+                cls.level,
+                RiskLevel::Green,
+                "git branch write command must never be Green: {}",
+                cmd
+            );
+        }
+
+        let tag_write_cmds = [
+            "git tag -d v1.0",
+            "git tag -a v1.0 -m release",
+            "git tag -s v1.0 -m signed",
+            "git tag -f v1.0",
+            "git tag -u keyid v1.0",
+            "git tag --delete v1.0",
+            "git tag --annotate v1.0",
+            "git tag --sign v1.0",
+            "git tag --list --delete v1.0",
+            "git tag -af v1.0",
+        ];
+        for cmd in tag_write_cmds {
+            let cls = CmdGuard::classify(cmd, &guard);
+            assert_ne!(
+                cls.level,
+                RiskLevel::Green,
+                "git tag write command must never be Green: {}",
+                cmd
+            );
+        }
+
+        for safe_cmd in [
+            "git branch",
+            "git branch -a",
+            "git branch -vv",
+            "git branch --list",
+            "git branch --show-current",
+            "git tag",
+            "git tag -l",
+            "git tag --list",
+            "git tag -v v1.0",
+        ] {
+            let cls = CmdGuard::classify(safe_cmd, &guard);
+            assert_eq!(
+                cls.level,
+                RiskLevel::Green,
+                "readonly git command should remain Green: {}",
+                safe_cmd
+            );
+        }
+    }
 }

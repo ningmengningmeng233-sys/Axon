@@ -51,7 +51,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
 
-      - name: Run frontend typecheck, unit tests, Gemini extension & 840 KiB public bundle checks
+      - name: Run frontend typecheck, unit tests, Gemini extension & 1200 KiB public bundle checks
         shell: bash
         env:
           VITE_PUBLIC_DIST: "1"

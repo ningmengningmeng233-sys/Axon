@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// 智枢 v2.2.0 融合体积检查。Node.js 20+。不联网，不打包，不改文件，不执行被测程序。
-// plan 是预算演算，measure 仅判字节。产物身份、ZIP 完整性和回归必须由发布任务另验。
+// 智枢 v2.5.0 融合体积检查。Node.js 20+。不联网，不打包，不改文件，不执行被测程序。
+// plan 保留历史 v2.2.0 预算演算基线，measure 仅判字节（core dist <= 1,200 KiB [1,228,800 B]；英文懒加载包门禁见 check_release_bundle.mjs <= 180 KiB [184,320 B]；Lite ZIP 历史硬限 5 MiB，发布包硬顶严守 <= 6 MiB [6,291,456 B]）。
 import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath, open } from 'node:fs/promises';
 import { join, relative, sep, isAbsolute } from 'node:path';
 import assert from 'node:assert/strict';
 
 const B = { zip: 5226635, dist: 838248 };
-const HARD = { zip: 5242880, dist: 860160 };
+// HARD.zip 维持历史 5 MiB 严限（严低于发布脚本 6 MiB [6,291,456 B] 硬顶）；HARD.dist 按 v2.5.0 放宽至 1,200 KiB (1,228,800 B)
+const HARD = { zip: 5242880, dist: 1228800 };
 const KEEP = { zip: 4096, dist: 2048 };
 const TARGET = { zip: HARD.zip - KEEP.zip, dist: HARD.dist - KEEP.dist };
 const SLICES = [

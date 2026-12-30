@@ -179,6 +179,16 @@ impl AppRuntimeState {
     pub fn updater(&self) -> &Arc<crate::updater::UpdateManager> {
         &self.updater
     }
+
+    pub fn delegate_manager(&self) -> &Arc<crate::mcp::tools::delegate_gemini::DelegateManager> {
+        self.mcp_service.delegate_manager()
+    }
+
+    pub fn worktree_sandboxes(
+        &self,
+    ) -> &Arc<crate::mcp::tools::worktree_sandbox::WorktreeSandboxManager> {
+        self.mcp_service.worktree_sandboxes()
+    }
 }
 
 pub(crate) fn now_unix_secs() -> u64 {

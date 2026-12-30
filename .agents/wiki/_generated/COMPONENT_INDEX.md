@@ -1,6 +1,6 @@
 # 组件、变体与可复用能力索引（自动生成）
 
-> 解析引擎：`TypeScript Compiler AST v5.9.3` | 扫描源码文件数：`63`
+> 解析引擎：`TypeScript Compiler AST v5.9.3` | 扫描源码文件数：`66`
 > **防造轮子铁律**：新增组件或 Hook 前，必须先核对下表；优先通过新增 `variant / size / mode / slot` Props 扩展既有组件！
 
 ## 1. UI 组件与变体清单（共 0 个，按被复用频次排序）
@@ -11,7 +11,7 @@ _当前未检测到导出的前端组件。_
 
 _当前未检测到导出的 `use*` Hooks。_
 
-## 3. 高频共享模块与工具（共 32 处）
+## 3. 高频共享模块与工具（共 35 处）
 
 | 导出符号（前 6 项） | 引用次数 | 文件路径 |
 | :--- | :---: | :--- |
@@ -41,9 +41,12 @@ _当前未检测到导出的 `use*` Hooks。_
 | `WHATS_NEW_SEEN_KEY`, `openWhatsNewCard`, `syncUpdatePolicyUi`, `triggerManualUpdateCheck`, `disposeUpdaterUi`, `initUpdaterUi` | 2 | `src/panel/updater_ctrl.ts` |
 | `installPrismPointerFx` | 2 | `src/shared/prism_fx.ts` |
 | `SETTINGS_GROUPS`, `renderSettingsSections` | 1 | `src/panel/settings_schema.ts` |
-| `isTauriRuntime`, `listenEvent`, `createEmptyMonitorSnapshot`, `createEmptyWebQuotaStatus`, `ipc`, `envShieldSnapshot` (+6) | 1 | `src/shared/ipc/client.ts` |
+| `readConnectionDiagnosticError`, `connectionDiagnosticFeedback`, `diagnoseWebQuotaConnection`, `delegateRetrySectionTitle`, `delegateCircuitNotice`, `delegateResetAcceptedMessage` (+1) | 1 | `src/shared/conn_diagnostic.ts` |
+| `unquoteGitPath`, `extractDiffHeaderPath`, `parseDiffPatch`, `createDiffView` | 1 | `src/shared/diff_view.ts` |
+| `isTauriRuntime`, `listenEvent`, `createEmptyMonitorSnapshot`, `createEmptyWebQuotaStatus`, `createEmptyDelegateOverview`, `ipc` (+7) | 1 | `src/shared/ipc/client.ts` |
 | `askConfirm` | 1 | `src/shared/ipc/confirm.ts` |
 | `extractErrorParts`, `formatIpcError`, `classifyActionableError` | 1 | `src/shared/ipc/errors.ts` |
 | `tauriWin` | 1 | `src/shared/ipc/window.ts` |
+| `instantMotion`, `settleActiveMotion`, `onMotionEnvironmentChange`, `animateSection`, `flipLayout`, `observeViewStageTransitions` | 1 | `src/shared/motion.ts` |
 | `canonicalizeJson`, `signRemoteConfigObject`, `verifyRemoteConfigObject` | 0 | `scripts/sign_remote_config.d.mts` |
 | `EN_DICT`, `EN_PATTERNS` | 0 | `src/shared/i18n/en.ts` |

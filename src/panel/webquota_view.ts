@@ -1,7 +1,6 @@
 import { byId, domBtn as mkBtn, domEl as mk, evOn, formatCompactTokens, formatRelativeTime, setAttr } from '../shared/format.ts';
 import { renderIcon, type IconName } from '../shared/icons.ts';
 import {
-  classifyActionableError,
   createEmptyWebQuotaStatus,
   extractDriftAlert,
   extractErrorParts,
@@ -10,6 +9,9 @@ import {
   isTauriRuntime,
   writeClipboardText,
   type AccountRealQuotaDto,
+  type DelegateOverviewDto,
+  type DelegateTaskState,
+  type DelegateTaskSummaryDto,
   type EnvShieldSnapshotDto,
   type WebQuotaAntigravityTarget,
   type WebQuotaConnectResult,
@@ -18,6 +20,13 @@ import {
   type WebQuotaStatus,
   type WebQuotaTestPromptResult,
 } from '../shared/ipc.ts';
+import {
+  delegateCancelRejectedMessage,
+  delegateCircuitNotice,
+  delegateResetAcceptedMessage,
+  delegateRetrySectionTitle,
+  diagnoseWebQuotaConnection,
+} from '../shared/conn_diagnostic.ts';
 import { attachHoldToConfirm, flashCopySuccess } from '../shared/ui_moments.ts';
 import { createEnvShieldSection, renderRealQuotaBarsHtml } from './env_shield_view.ts';
 
@@ -61,12 +70,8 @@ export interface WebQuotaBannerError {
 const DEFAULT_BASE = 'http://127.0.0.1:18084/v1';
 const KEY_PLACEHOLDER = '<请点上方「复制本地密钥」粘贴到这里>';
 const NO_PROXY_MSG = '需要能访问 gemini.google.com 的网络环境';
-const LOGIN_TITLE = '请在浏览器登录 gemini.google.com';
 const CLIP_FAIL = '复制失败，请检查系统剪贴板权限';
 const KEY_UNAVAIL = '密钥暂不可用，请先启用网页额度';
-const ACT_DIAG: { kind: WebQuotaBannerActionKind; label: string } = { kind: 'open_net_diag', label: '网络自诊' };
-const ACT_EXT: { kind: WebQuotaBannerActionKind; label: string } = { kind: 'open_extension_dir', label: '打开扩展目录' };
-const ACT_GEM: { kind: WebQuotaBannerActionKind; label: string } = { kind: 'open_gemini', label: '去登录 Gemini' };
 
 const CP = 'ctrl-btn wq-btn-primary', CD = 'ctrl-btn jj', CB = 'ctrl-btn', MB = 'micro-btn', SC = 'subview-card wq-card', WBR = 'wq-btn-row', WIC = 'wq-inline-ico', WCT = 'wq-card-title', WTG = 'wq-title-group';
 const E = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, ...kids: Array<Node | string>): HTMLElementTagNameMap[K] => {
@@ -149,54 +154,74 @@ export function classifyWebQuotaBannerError(
   fetchError: string | null,
 ): WebQuotaBannerError | null {
   const raw = (fetchError || status?.last_error || (status?.gateway.state === 'backoff' ? status.gateway.last_error : '') || '').trim();
-  const mkB = (
-    kind: WebQuotaBannerError['kind'],
-    title: string,
-    detail: string | null,
-    rawDetail: string | null,
-    primaryAction: { kind: WebQuotaBannerActionKind; label: string },
-    secondaryAction?: { kind: WebQuotaBannerActionKind; label: string },
-  ): WebQuotaBannerError => ({ kind, title, detail, rawDetail, primaryAction, secondaryAction });
-  const act = (kind: WebQuotaBannerActionKind, label: string) => ({ kind, label });
-
-  if (status && !status.proxy_ok) {
-    return mkB('no_proxy', NO_PROXY_MSG, '未检测到可用网络代理，网页额度引擎无法连上 Google 服务。请先开启代理后重试。', raw || null, ACT_DIAG, act('enable', '重新检测'));
-  }
-
-  if (status?.stage === 'backoff' || status?.gateway.state === 'backoff') {
-    const retrySecs = status.gateway.state === 'backoff' ? status.gateway.retry_in_secs : 10;
-    const parts = raw ? extractErrorParts(raw) : { message: '', detail: null };
-    return mkB('backoff', `引擎暂时冷却中（约 ${retrySecs} 秒后自动重连）`, parts.message || '网关进程连续异常退出，正在按退避间隔保护性冷却。', parts.detail || raw || null, act('enable', '立即重试'), ACT_DIAG);
-  }
-
-  if (raw && /1psid|登录|cookie|session|unauthorized|未登录|没有谷歌登录/i.test(raw)) {
-    return mkB('not_logged_in', LOGIN_TITLE, '尚未收到浏览器的 Google 登录状态，请在扩展里打开同步并确认网页端已登录。', extractErrorParts(raw).detail, ACT_GEM, ACT_EXT);
-  }
-
-  if (raw && /下载|sha-256|sha256|release|download|github|checksum/i.test(raw)) {
-    const hint = classifyActionableError(raw, 'tunnel');
-    return mkB('download_failed', '网页额度引擎下载或校验失败', hint.title || '请检查网络或代理后重新下载引擎。', hint.detail || raw, act('enable', '重新下载'), ACT_DIAG);
-  }
-
-  if (raw && /proxy|local_proxy_unreachable|代理/i.test(raw)) {
-    return mkB('no_proxy', NO_PROXY_MSG, '本地代理端口不可达或 Google 请求超时，请先检查代理软件状态。', extractErrorParts(raw).detail || raw, ACT_DIAG, act('enable', '重试'));
-  }
-
-  if (raw) {
-    const parts = extractErrorParts(raw);
-    return mkB('general', parts.message || '网页额度服务遇到异常', parts.detail, parts.detail, act(fetchError ? 'retry_refresh' : 'enable', '重试'), ACT_DIAG);
-  }
-
-  if (
+  const parts = raw ? extractErrorParts(raw) : { message: '', detail: null };
+  const isBackoff = status?.stage === 'backoff' || status?.gateway.state === 'backoff';
+  const retrySecs = status?.gateway.state === 'backoff' ? status.gateway.retry_in_secs : 10;
+  const missingAccount = Boolean(
     status?.enabled &&
-    ((status.stage === 'running' && status.accounts.length === 0) ||
-      (isExtStage(status) && status.accounts.length === 0 && status.models.length === 0))
-  ) {
-    return mkB('not_logged_in', LOGIN_TITLE, '引擎已启动，但还没有同步到已登录的 Google 账号。请完成向导第 2 步。', null, ACT_GEM, ACT_EXT);
-  }
-
-  return null;
+      ((status.stage === 'running' && status.accounts.length === 0) ||
+        (isExtStage(status) && status.accounts.length === 0 && status.models.length === 0)),
+  );
+  const diagnosed = diagnoseWebQuotaConnection({
+    rawError: raw,
+    cleanMessage: parts.message,
+    cleanDetail: parts.detail,
+    proxyOk: status ? status.proxy_ok : true,
+    isBackoff,
+    retrySecs,
+    missingAccount,
+    fetchError: Boolean(fetchError),
+  });
+  if (!diagnosed) return null;
+  return {
+    kind: diagnosed.kind,
+    title: diagnosed.title,
+    detail: diagnosed.detail,
+    rawDetail: diagnosed.rawDetail,
+    primaryAction: diagnosed.primaryAction,
+    secondaryAction: diagnosed.secondaryAction,
+  };
 }
+
+export function isDelegateOverviewDto(value: unknown): value is DelegateOverviewDto {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    Array.isArray(rec.tasks) &&
+    typeof rec.running_count === 'number' &&
+    typeof rec.consecutive_failures === 'number' &&
+    typeof rec.circuit_open === 'boolean'
+  );
+}
+
+export function resolveDelegateUiState(
+  overview: DelegateOverviewDto | null,
+  loading: boolean,
+  fetchError: string | null,
+): WebQuotaUiState {
+  if (loading && !overview && !fetchError) return 'loading';
+  if (fetchError || overview?.circuit_open) return 'error';
+  if (!overview || overview.tasks.length === 0) return 'empty';
+  return 'normal';
+}
+
+export function formatElapsedMs(elapsedMs: number): string {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return '0s';
+  if (elapsedMs < 1000) return `${Math.round(elapsedMs)}ms`;
+  const totalSecs = Math.round(elapsedMs / 1000);
+  if (totalSecs < 60) return `${totalSecs}s`;
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+const DELEGATE_STATE_BADGES: Readonly<Record<DelegateTaskState, readonly [string, 'ok' | 'warn' | 'err' | 'idle']>> = {
+  running: ['运行中', 'warn'],
+  done: ['已完成', 'ok'],
+  partial: ['部分完成', 'warn'],
+  failed: ['失败', 'err'],
+  cancelled: ['已取消', 'idle'],
+};
 
 const STAGE_BADGES: Record<string, readonly [string, 'ok' | 'warn' | 'err' | 'idle']> = {
   running: ['运行中', 'ok'],
@@ -327,9 +352,15 @@ export function createWebQuotaView(
   let selectedConflictIds = new Set<string>();
   let realQuotas: AccountRealQuotaDto[] = [];
   let holdCleanups: Array<() => void> = [];
+  let delegateOverview: DelegateOverviewDto | null = null;
+  let delegateLoading = false;
+  let delegateError: string | null = null;
+  let delegateBusyId = '';
+  let delegateReqSeq = 0;
 
   const toast = (msg: string) => announcePolite(msg, options.showToast);
 
+  const delegateHost = mk('div', 'dq-host');
   const envShieldHost = mk('div', 'es-host');
   const isEnvEditing = () => {
     const ae = typeof document !== 'undefined' ? document.activeElement : null;
@@ -443,7 +474,14 @@ export function createWebQuotaView(
   };
 
   const renderErrorBanner = (banner: WebQuotaBannerError): HTMLElement => {
-    const box = mkCard(`wq-error-banner is-${banner.kind}`, mkErrHead(banner.title));
+    const box = mkCard(`wq-error-banner wq-diag-card is-${banner.kind}`);
+    const head = D(
+      'wq-error-head wq-diag-head',
+      createIconBadge('warning', 15, WIC),
+      mk('span', 'wq-diag-tag', '当前卡点'),
+      mk('span', 'wq-error-title', banner.title),
+    );
+    box.append(head);
     setAttr(box, 'role', 'alert');
     if (banner.detail) box.append(mk('p', 'wq-error-desc', banner.detail));
     if (banner.rawDetail && banner.rawDetail !== banner.detail) {
@@ -459,6 +497,197 @@ export function createWebQuotaView(
     box.append(actions);
     return box;
   };
+
+  const renderDelegateTaskRow = (task: DelegateTaskSummaryDto): HTMLElement => {
+    const badgeMeta = DELEGATE_STATE_BADGES[task.status] ?? ['未知', 'idle'];
+    const row = mk('div', 'dq-task-row');
+    row.dataset.taskId = task.task_id;
+    row.dataset.taskStatus = task.status;
+
+    const head = D(
+      'dq-task-head',
+      D(
+        'dq-task-title-wrap',
+        mk('span', 'dq-task-title', task.title || task.task_id),
+        mk('span', 'dq-model-chip', task.model || '默认模型'),
+      ),
+      D(
+        'dq-task-meta',
+        mkPill(badgeMeta[1], badgeMeta[0]),
+        mk('span', 'dq-elapsed', formatElapsedMs(task.elapsed_ms)),
+      ),
+    );
+    row.append(head);
+
+    const summaryText = (task.error || task.result_preview || '').trim();
+    if (summaryText) {
+      row.append(mk('p', `dq-task-preview${task.error ? ' is-error' : ''}`, summaryText));
+    }
+
+    const foot = D('dq-task-foot');
+    foot.append(mkMeta(task.updated_at_ms > 0 ? `更新于 ${formatRelativeTime(task.updated_at_ms)}` : '等待写入结果'));
+    if (task.status === 'running') {
+      const isCancelling = delegateBusyId === `cancel:${task.task_id}`;
+      const cancelBtn = mkBtn(
+        `${MB} dq-cancel-btn`,
+        isCancelling ? '取消中…' : '取消任务',
+        () => {
+          if (!isTauriRuntime()) return toast('请在桌面端取消异步任务');
+          if (delegateBusyId || disposed) return;
+          delegateBusyId = `cancel:${task.task_id}`;
+          renderDelegateCard();
+          void ipc.cancelDelegateTask(task.task_id)
+            .then((next) => {
+              if (disposed) return;
+              if (isDelegateOverviewDto(next)) delegateOverview = next;
+              delegateError = null;
+              toast('已发送取消任务请求');
+            })
+            .catch((err: unknown) => {
+              if (disposed) return;
+              toast(delegateCancelRejectedMessage(formatIpcError(err)));
+            })
+            .finally(() => {
+              delegateBusyId = '';
+              if (!disposed) renderDelegateCard();
+            });
+        },
+        Boolean(delegateBusyId),
+      );
+      foot.append(cancelBtn);
+    }
+    row.append(foot);
+    return row;
+  };
+
+  const renderDelegateCard = () => {
+    if (disposed) return;
+    delegateHost.replaceChildren();
+    const uiState = resolveDelegateUiState(delegateOverview, delegateLoading, delegateError);
+    delegateHost.dataset.dqState = uiState;
+
+    const ov = delegateOverview;
+    const runningCount = ov?.running_count ?? 0;
+    const headPill = ov?.circuit_open
+      ? mkPill('err', '已熔断')
+      : runningCount > 0
+        ? mkPill('warn', `运行中 ${runningCount}`)
+        : mkPill('idle', '空闲');
+
+    const card = mkCard(
+      `${SC} dq-card`,
+      mkHead(
+        'terminal',
+        '异步打工子代理',
+        mkRow(
+          headPill,
+          mkBtn(MB, '刷新', () => { void refreshDelegate(false); }, Boolean(delegateBusyId) || delegateLoading),
+        ),
+      ),
+    );
+    card.dataset.dqState = uiState;
+
+    if (uiState === 'loading') {
+      const box = D('dq-state-box', mk('span', 'wq-muted-meta', '正在读取异步任务列表…'), ...[0, 1, 2].map(() => mk('div', 'skeleton-line')));
+      card.append(box);
+      delegateHost.append(card);
+      return;
+    }
+
+    if (ov?.circuit_open) {
+      const banner = D(
+        'wq-error-banner is-backoff dq-circuit-banner',
+        mkErrHead(delegateRetrySectionTitle()),
+        mk('p', 'wq-error-desc', delegateCircuitNotice(ov.consecutive_failures)),
+        mkRow(
+          mkBtn(
+            CP,
+            delegateBusyId === 'reset-circuit' ? '恢复中…' : '一键恢复派活',
+            () => {
+              if (!isTauriRuntime()) return toast('请在桌面端恢复熔断状态');
+              if (delegateBusyId || disposed) return;
+              delegateBusyId = 'reset-circuit';
+              renderDelegateCard();
+              void ipc.resetDelegateCircuit()
+                .then((next) => {
+                  if (disposed) return;
+                  if (isDelegateOverviewDto(next)) delegateOverview = next;
+                  delegateError = null;
+                  toast(delegateResetAcceptedMessage());
+                })
+                .catch((err: unknown) => {
+                  if (disposed) return;
+                  toast(formatIpcError(err));
+                })
+                .finally(() => {
+                  delegateBusyId = '';
+                  if (!disposed) renderDelegateCard();
+                });
+            },
+            Boolean(delegateBusyId),
+          ),
+        ),
+      );
+      setAttr(banner, 'role', 'alert');
+      card.append(banner);
+    }
+
+    if (delegateError && !ov) {
+      const errBox = D(
+        'wq-error-banner is-general dq-error-box',
+        mkErrHead('无法读取异步任务状态'),
+        mk('p', 'wq-error-desc', delegateError),
+        mkRow(mkBtn(CP, '重试', () => { void refreshDelegate(false); }, delegateLoading)),
+      );
+      setAttr(errBox, 'role', 'alert');
+      card.append(errBox);
+      delegateHost.append(card);
+      return;
+    }
+
+    if (!ov || ov.tasks.length === 0) {
+      card.append(
+        D(
+          'dq-empty-box',
+          mk('div', 'dq-empty-title', '当前暂无后台打工任务'),
+          mk('p', 'wq-muted-meta', '在 IDE 中调用 gemini_dispatch 即可后台派活，超 2 分钟自动转后台运行不中断主对话。'),
+        ),
+      );
+      delegateHost.append(card);
+      return;
+    }
+
+    const list = D('dq-task-list', ...ov.tasks.slice(0, 12).map(renderDelegateTaskRow));
+    card.append(list);
+    delegateHost.append(card);
+  };
+
+  async function refreshDelegate(silent = false): Promise<void> {
+    if (disposed || !isTauriRuntime()) {
+      renderDelegateCard();
+      return;
+    }
+    const seq = ++delegateReqSeq;
+    if (!silent && !delegateOverview) {
+      delegateLoading = true;
+      renderDelegateCard();
+    }
+    try {
+      const res: unknown = await ipc.listDelegateTasks();
+      if (disposed || seq !== delegateReqSeq) return;
+      delegateLoading = false;
+      delegateError = null;
+      if (isDelegateOverviewDto(res)) {
+        delegateOverview = res;
+      }
+      renderDelegateCard();
+    } catch (err) {
+      if (disposed || seq !== delegateReqSeq) return;
+      delegateLoading = false;
+      delegateError = formatIpcError(err);
+      renderDelegateCard();
+    }
+  }
 
   const renderWizardSection = (cur: WebQuotaStatus, expandedByDefault: boolean): HTMLElement => {
     const step1Done = isOnlineStage(cur);
@@ -891,13 +1120,14 @@ export function createWebQuotaView(
           mk('p', 'zl', '免额外买 API Key，把浏览器里已登录的 Gemini 网页额度转成本地 OpenAI 兼容接口，直接接进 Antigravity、Cherry Studio 或 Chatbox。'),
         ),
         envShieldHost,
+        delegateHost,
         renderWizardSection(cur, true),
       );
       host.append(root);
       return;
     }
 
-    root.append(renderOverviewCard(cur), envShieldHost);
+    root.append(renderOverviewCard(cur), delegateHost, envShieldHost);
     const grid = mk('div', 'yi');
     grid.append(renderWizardSection(cur, cur.accounts.length === 0 || !cur.enabled), renderAccountsAndModels(cur));
     root.append(grid, renderClientIntegration(cur), renderRemoteSection(cur));
@@ -916,15 +1146,18 @@ export function createWebQuotaView(
       loading = false;
       setStatus(next);
       void envShieldCtrl.refresh(true);
+      void refreshDelegate(true);
       if (!(silent && isEnvEditing())) render();
     } catch (err) {
       if (disposed) return;
       loading = false;
       fetchError = formatIpcError(err);
+      void refreshDelegate(true);
       if (!(silent && isEnvEditing())) render();
     }
   }
 
+  renderDelegateCard();
   render();
 
   return {

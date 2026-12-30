@@ -1,11 +1,14 @@
 pub mod batch_search;
+pub mod delegate_gemini;
 mod exec;
 mod fs_mutate;
 mod fs_write;
 pub mod outline;
 mod phone;
+pub mod schema_clean;
 mod test_support;
 pub mod workflow;
+pub mod worktree_sandbox;
 #[cfg(test)]
 mod validation_tests;
 
@@ -71,7 +74,7 @@ fn io_err<E: std::fmt::Display>(e: E) -> AppError {
     io_err_dyn(&e)
 }
 
-pub const TOOL_NAMES: [&str; 26] = [
+pub const TOOL_NAMES: [&str; 31] = [
     "workspace_info",
     "list_directory",
     "find_files",
@@ -98,6 +101,11 @@ pub const TOOL_NAMES: [&str; 26] = [
     "edit_and_verify",
     "update_progress",
     "ask_user_choice",
+    "gemini_dispatch",
+    "gemini_followup",
+    "gemini_status",
+    "gemini_cancel",
+    "worktree_sandbox",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +185,8 @@ pub struct McpToolsInner {
     pub shell_info: ShellInfo,
     pub workspace_gen: std::sync::atomic::AtomicU64,
     pub workflow: Arc<workflow::WorkflowStore>,
+    pub delegate: Arc<delegate_gemini::DelegateManager>,
+    pub worktree_sandboxes: Arc<worktree_sandbox::WorktreeSandboxManager>,
     rules_cache: Mutex<Option<RulesCacheEntry>>,
 }
 
@@ -521,6 +531,8 @@ impl AxonMcpService {
             shell_info: detect_preferred_shell(),
             workspace_gen: std::sync::atomic::AtomicU64::new(1),
             workflow: Arc::new(workflow::WorkflowStore::new()),
+            delegate: Arc::new(delegate_gemini::DelegateManager::new()),
+            worktree_sandboxes: Arc::new(worktree_sandbox::WorktreeSandboxManager::new()),
             rules_cache: Mutex::new(None),
         });
         let tool_router = Self::build_tool_router();
@@ -611,6 +623,12 @@ impl AxonMcpService {
                 }
                 route.attr.input_schema = Arc::new(schema);
             }
+        }
+        // 统一对所有注册工具的 input_schema 执行递归清洗（绝不触碰任何工具的 annotations）
+        for route in router.map.values_mut() {
+            let mut schema = (*route.attr.input_schema).clone();
+            schema_clean::clean_tool_input_schema_map(&mut schema);
+            route.attr.input_schema = Arc::new(schema);
         }
         router
     }
@@ -753,6 +771,10 @@ impl AxonMcpService {
 
     pub fn inner(&self) -> &Arc<McpToolsInner> {
         &self.inner
+    }
+
+    pub fn worktree_sandboxes(&self) -> &Arc<worktree_sandbox::WorktreeSandboxManager> {
+        &self.inner.worktree_sandboxes
     }
 
     pub fn hot_swap_path_guard(&self, new_guard: Arc<PathGuard>) {
@@ -2250,6 +2272,61 @@ impl AxonMcpService {
     ) -> Result<CallToolResult, ErrorData> {
         self.handle_ask_user_choice(args).await
     }
+
+    #[tool(
+        name = "gemini_dispatch",
+        description = "Dispatch an asynchronous Gemini task via the local WebQuota relay (127.0.0.1 no_proxy). Writes brief.md and .alive under <workspace>/.gemini-task/<task_id>/, waits up to wait_seconds (default 120, range 5..=145), and smoothly returns status='running' on wait timeout without cancelling the background task. Includes 3-failure automatic circuit breaker and DONE quality gate."
+    )]
+    async fn gemini_dispatch(
+        &self,
+        Parameters(args): Parameters<delegate_gemini::GeminiDispatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_gemini_dispatch(args).await
+    }
+
+    #[tool(
+        name = "gemini_followup",
+        description = "Continue a previous gemini_dispatch task_id with historical message context and update result.md. Supports smooth timeout backgrounding (wait_seconds default 120, range 5..=145)."
+    )]
+    async fn gemini_followup(
+        &self,
+        Parameters(args): Parameters<delegate_gemini::GeminiFollowupArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_gemini_followup(args).await
+    }
+
+    #[tool(
+        name = "gemini_status",
+        description = "Inspect a single gemini_dispatch task by task_id (status, result_preview, result_path, updated_at_ms, error) or list the latest 20 delegate tasks and circuit breaker state when task_id is omitted. Read-only."
+    )]
+    async fn gemini_status(
+        &self,
+        Parameters(args): Parameters<delegate_gemini::GeminiStatusArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_gemini_status(args).await
+    }
+
+    #[tool(
+        name = "gemini_cancel",
+        description = "Cancel a running gemini_dispatch/gemini_followup task by task_id and release its .alive state."
+    )]
+    async fn gemini_cancel(
+        &self,
+        Parameters(args): Parameters<delegate_gemini::GeminiCancelArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_gemini_cancel(args).await
+    }
+
+    #[tool(
+        name = "worktree_sandbox",
+        description = "Manage isolated Git worktree sandboxes (action: create | preview_merge | apply_merge | discard | list). Enforces SAFE_GIT_FLAGS and scrubbed GIT_* environment on all Git child processes; preview_merge runs zero-pollution git merge-tree --write-tree and issues a 9-dimension one-shot confirmation_id (5-min TTL); apply_merge requires desktop approval + confirmation_id and never auto-deletes the original branch."
+    )]
+    async fn worktree_sandbox(
+        &self,
+        Parameters(args): Parameters<worktree_sandbox::WorktreeSandboxArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.handle_worktree_sandbox(args).await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -2544,8 +2621,18 @@ mod w2_compat_tests {
             "window_screenshot",
         ];
         let router = AxonMcpService::build_tool_router();
-        assert_eq!(TOOL_NAMES.len(), 26);
+        assert_eq!(TOOL_NAMES.len(), 31);
         assert_eq!(router.map.len(), TOOL_NAMES.len());
+        for new_v25 in [
+            "gemini_dispatch",
+            "gemini_followup",
+            "gemini_status",
+            "gemini_cancel",
+            "worktree_sandbox",
+        ] {
+            assert!(TOOL_NAMES.contains(&new_v25), "missing v2.5 tool {}", new_v25);
+            assert!(router.map.contains_key(new_v25), "router missing v2.5 tool {}", new_v25);
+        }
         for orig in ORIGINAL_20 {
             assert!(TOOL_NAMES.contains(&orig), "missing original tool {}", orig);
             assert!(router.map.contains_key(orig), "router missing {}", orig);

@@ -3356,6 +3356,73 @@ Object.assign(d, {
   '可一键接入': 'Ready to link',
   '一键接入': 'Quick link',
   '10 项能力': '10 Tools',
+  '改动对比': 'Diff View',
+  '正在加载改动对比…': 'Loading diff preview...',
+  '暂无代码变更': 'No code changes',
+  '差异格式解析异常，已回退为纯文本安全展示': 'Could not parse diff format; showing safe plain text fallback',
+  '文件': 'Files',
+  '差异视图操作': 'Diff view actions',
+  '自动换行': 'Wrap Lines',
+  '全部展开': 'Expand All',
+  '全部折叠': 'Collapse All',
+  '变更内容较长，仅展示前段预览': 'Diff truncated; showing leading preview only',
+  '无文本差异内容': 'No textual diff content',
+  '二进制文件变更（不展示文本内容）': 'Binary file changed (text preview omitted)',
+  '已修改': 'Modified',
+  '新增文件': 'Added',
+  '已删除': 'Deleted',
+  '重命名': 'Renamed',
+  '未跟踪': 'Untracked',
+  '本机引擎组件暂不可用': 'Local engine component unavailable',
+  '连接上游超时无响应': 'Upstream connection timed out',
+  '请求被本机安全策略拦截': 'Request blocked by local security policy',
+  '域名解析失败，请检查网络或代理': 'DNS lookup failed; check network or proxy',
+  '本地代理端口未连通': 'Local proxy port unreachable',
+  '安全证书握手失败': 'TLS certificate handshake failed',
+  '登录状态或本地凭证已失效': 'Session or local credentials expired',
+  '上游服务返回异常响应': 'Upstream returned an unexpected response',
+  '返回数据格式无法识别': 'Unrecognized response format',
+  '网络连接中断': 'Network connection interrupted',
+  '请求参数校验未通过': 'Request validation failed',
+  '请重新确认浏览器已登录并开启扩展同步。': 'Confirm you are signed in and extension sync is enabled.',
+  '请先运行网络自诊确认代理与本地连通状态。': 'Run Network Diagnostics to check proxy and connectivity.',
+  '可直接重试一次；若反复失败请运行网络自诊。': 'Retry once; run Network Diagnostics if it keeps failing.',
+  '未检测到可用网络代理，引擎暂时无法连接上游服务。': 'No working proxy detected; engine cannot reach upstream.',
+  '网关进程连续异常退出，正在保护性退避冷却。': 'Gateway exited repeatedly and is backing off to recover.',
+  '尚未同步到有效的网页登录态，请在扩展中开启同步。': 'No active browser session synced yet; enable sync in extension.',
+  '请检查网络是否稳定后立即重试一次。': 'Check network stability and retry once.',
+  '域名解析异常': 'DNS Resolution Failed',
+  '无法解析目标域名，请先排查代理或 DNS 配置。': 'Cannot resolve host; check proxy or DNS settings.',
+  '安全证书校验失败': 'TLS Certificate Failed',
+  'HTTPS 握手未通过，请排查系统时间或代理证书配置。': 'HTTPS handshake failed; check system clock or proxy CA.',
+  '本地代理端口不可达或上游请求超时，请检查代理软件状态。': 'Local proxy unreachable or upstream timed out; check proxy app.',
+  '引擎已启动，但尚未同步到已登录的 Google 账号。请完成向导第 2 步。': 'Engine is running, awaiting signed-in Google account sync (Step 2).',
+  '熔断保护已触发': 'Circuit Breaker Tripped',
+  '已恢复异步派活熔断状态，可继续提交新任务': 'Delegate circuit reset; ready for new tasks',
+  '取消任务未生效，请刷新列表后确认当前状态': 'Cancel did not take effect; refresh list to verify status',
+  '当前卡点': 'Blocker',
+  '异步打工子代理': 'Async Delegate Tasks',
+  '已熔断': 'Circuit Open',
+  '空闲': 'Idle',
+  '正在读取异步任务列表…': 'Loading background delegate tasks...',
+  '恢复中…': 'Resetting...',
+  '一键恢复派活': 'Reset Circuit',
+  '请在桌面端恢复熔断状态': 'Reset circuit breaker inside the desktop app',
+  '无法读取异步任务状态': 'Unable to Load Delegate Tasks',
+  '当前暂无后台打工任务': 'No Background Delegate Tasks',
+  '在 IDE 中调用 gemini_dispatch 即可后台派活，超 2 分钟自动转后台运行不中断主对话。': 'Call gemini_dispatch in your IDE to offload work asynchronously without timing out the main chat.',
+  '等待写入结果': 'Waiting for result',
+  '取消中…': 'Cancelling...',
+  '取消任务': 'Cancel Task',
+  '请在桌面端取消异步任务': 'Cancel delegate tasks inside the desktop app',
+  '已发送取消任务请求': 'Cancel request sent',
+  '部分完成': 'Partial',
+  '已完成': 'Completed',
+  '已取消': 'Cancelled',
+  '未知': 'Unknown',
+  '默认模型': 'Default Model',
+  'AGY Agent Team 插件': 'AGY Agent Team Plugin',
+  '第三方可选多代理看板生态插件（只读检测）': 'Optional third-party multi-agent board plugin (read-only detection)',
 });
 export const EN_DICT: Readonly<Record<string, string>> = d;
 const pList: LocalePattern[] = raw.slice(cut + 2).split('\n').map((l): LocalePattern => {
@@ -3370,5 +3437,49 @@ pList.push([
 pList.push([
   /^发现新版本 v([0-9A-Za-z._-]+) · 查看$/,
   (_, ver) => `Update v${ver} available · View`,
+]);
+pList.push([
+  /^文件差异\s+(.+)$/,
+  (_, filePath) => `File diff ${filePath}`,
+]);
+pList.push([
+  /^上游服务返回异常状态 HTTP\s+(\d{3})$/,
+  (_, code) => `Upstream returned HTTP ${code}`,
+]);
+pList.push([
+  /^后台任务已连续失败\s+(\d+)\s*次，系统已暂停派活防止空耗。恢复前请先确认网页额度在线。$/,
+  (_, count) => `Background tasks failed ${count} times in a row; dispatch is paused. Confirm Web Quota is online before resetting.`,
+]);
+pList.push([
+  /^运行中\s+(\d+)$/,
+  (_, count) => `${count} Running`,
+]);
+pList.push([
+  /^更新于\s+(.+)$/,
+  (_, when) => `Updated ${when}`,
+]);
+pList.push([
+  /^未检测到 AGY Agent Team 插件（仅只读检测，零 Node 产物打包）。如需使用请前往官方开源仓库安装：(\S+)$/,
+  (_, url) => `AGY Agent Team plugin not detected (read-only check, zero Node payload bundled). Install from: ${url}`,
+]);
+pList.push([
+  /^只读检测到 AGY Agent Team (\S+)（已达到参考版本 (\S+)）。不触发自动下载或覆盖升级；开源仓库：(\S+)$/,
+  (_, ver, pinned, url) => `Detected AGY Agent Team ${ver} (meets ref ${pinned}, read-only). No auto-upgrade; repo: ${url}`,
+]);
+pList.push([
+  /^只读检测到 AGY Agent Team ([^，]+)，低于参考版本 ([^。]+)。不触发自动升级，请前往官方开源仓库手动更新：(\S+)$/,
+  (_, ver, pinned, url) => `Detected AGY Agent Team ${ver} (below ref ${pinned}). No auto-upgrade; update manually at ${url}`,
+]);
+pList.push([
+  /^已检测到 agent-team\/plugin\.json，但未能识别版本号。仅只读检测，请参考：(\S+)$/,
+  (_, url) => `Found agent-team/plugin.json, version unrecognized (read-only check). See: ${url}`,
+]);
+pList.push([
+  /^AGY Agent Team 仅支持只读版本检测，无独立发布者验签前不自动下载安装，请参考：(\S+)$/,
+  (_, url) => `AGY Agent Team supports read-only version detection only (no auto-download without signed publisher). See: ${url}`,
+]);
+pList.push([
+  /^AGY Agent Team 仅支持只读检测，请在 Antigravity \/ AGY Lab 中使用；开源仓库：(\S+)$/,
+  (_, url) => `AGY Agent Team supports read-only detection only; use it inside Antigravity / AGY Lab. Repo: ${url}`,
 ]);
 export const EN_PATTERNS: ReadonlyArray<LocalePattern> = pList;

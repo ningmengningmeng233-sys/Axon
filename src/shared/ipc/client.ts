@@ -22,6 +22,7 @@ import type {
   CustomApiPlanView,
   CustomPlanTestResult,
   DashboardTab,
+  DelegateOverviewDto,
   DeleteCustomApiPlanOptions,
   DiagnosticBundleExport,
   DiscoveredEndpoint,
@@ -82,6 +83,9 @@ import type {
   WindowBehavior,
   WorkspaceCheckItem,
   WorkspaceRulesPayload,
+  WorktreeActionResultDto,
+  WorktreeMergePreviewDto,
+  WorktreeSandboxItemDto,
   WqAction,
 } from './types.ts';
 
@@ -174,6 +178,15 @@ export function createEmptyWebQuotaStatus(): WebQuotaStatus {
     last_error: null,
     proxy_ok: true,
     extension_last_sync_ms: null,
+  };
+}
+
+export function createEmptyDelegateOverview(): DelegateOverviewDto {
+  return {
+    tasks: [],
+    running_count: 0,
+    consecutive_failures: 0,
+    circuit_open: false,
   };
 }
 
@@ -482,6 +495,18 @@ export const ipc = {
   envShieldRunCheck: (target: 'host' | 'phone', targetCountry = 'US') =>
     c<EnvCheckItemDto[]>('env_shield_run_check', { target, targetCountry, target_country: targetCountry }),
   webquotaRefreshRealQuota: z<AccountRealQuotaDto[]>('webquota_refresh_real_quota'),
+  listDelegateTasks: (): Promise<DelegateOverviewDto> =>
+    isTauriRuntime() ? c<DelegateOverviewDto>('list_delegate_tasks') : Promise.resolve(createEmptyDelegateOverview()),
+  cancelDelegateTask: (taskId: string) => c<DelegateOverviewDto>('cancel_delegate_task', { taskId }),
+  resetDelegateCircuit: z<DelegateOverviewDto>('reset_delegate_circuit'),
+  listWorktreeSandboxes: (): Promise<WorktreeSandboxItemDto[]> =>
+    isTauriRuntime() ? c<WorktreeSandboxItemDto[]>('list_worktree_sandboxes') : Promise.resolve([]),
+  previewWorktreeMerge: (sandboxId: string) =>
+    c<WorktreeMergePreviewDto>('preview_worktree_merge', { sandboxId }),
+  applyWorktreeMerge: (sandboxId: string, confirmationId: string) =>
+    c<WorktreeActionResultDto>('apply_worktree_merge', { sandboxId, confirmationId }),
+  discardWorktreeSandbox: (sandboxId: string) =>
+    c<WorktreeActionResultDto>('discard_worktree_sandbox', { sandboxId }),
 };
 
 export const envShieldSnapshot = ipc.envShieldSnapshot;

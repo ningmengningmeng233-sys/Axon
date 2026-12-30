@@ -1,4 +1,5 @@
 /* Lucian UX/UI Prompt #455 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#455 */
+@import '../shared/diff_view.css';
 :root{color-scheme:dark;--g:rgba(18,22,31,.94);--s:rgba(8,12,19,.62);--c:rgba(255,255,255,.05);--h:rgba(255,255,255,.11);--l:rgba(232,238,244,.14);--b:rgba(232,238,244,.24);--t:#eef5fb;--m:#a6b2c2;--a:#73bdf5;--at:#93c5fd;--ik:#eef5fb;--is:#0b1019;--ob:#157a46;--od:rgba(134,239,172,.44);--ot:#fff;--k:#f59e0b;--kb:#f59e0b26;--kl:#f59e0b66;--tr:rgba(56,189,248,.16);--tb:rgba(96,165,250,.48);--sh:rgba(0,0,0,.48);--sp:rgba(255,255,255,.18);--b2g:linear-gradient(180deg,#ffffff33,#fff0 56%);--gh:linear-gradient(180deg,#ffffff1a,#ffffff05)}
 :root[data-theme="light"]{color-scheme:light;--g:rgba(247,250,254,.96);--s:rgba(231,238,247,.78);--c:rgba(255,255,255,.88);--h:rgba(15,23,42,.08);--l:rgba(15,23,42,.11);--b:rgba(15,23,42,.18);--t:#0f172a;--m:#4b586e;--a:#1d6fd8;--at:#1d4ed8;--ik:#0f172a;--is:#f8fafc;--ob:#15803d;--od:rgba(21,128,61,.55);--ot:#fff;--k:#b45309;--kb:#f59e0b22;--kl:#d9770666;--tr:rgba(37,99,235,.12);--tb:rgba(37,99,235,.38);--sh:rgba(15,23,42,.18);--sp:rgba(255,255,255,.95);--gh:linear-gradient(180deg,#fffffff0,#f1f5f9db)}
 [data-risk="Red"]{--k:#f43f5e;--kb:#f43f5e28;--kl:#f43f5e66}[data-risk="Green"]{--k:#22c55e;--kb:#22c55e24;--kl:#22c55e55}
@@ -34,9 +35,8 @@ html,body{color:var(--text,var(--t));font:13px/1.5 "Segoe UI Variable Text","Seg
 .db[data-cmd]::before,.cw[data-cmd]::before{content:"$";color:var(--muted,var(--m));font-weight:600;user-select:none}.db[data-cmd]::before{margin-right:6px}
 .cw{position:relative;gap:6px}.cw[data-cmd]::before{position:absolute;left:11px;top:8px;font-size:12px;line-height:1.45;pointer-events:none}.cw[data-cmd] .ce{padding-left:24px}
 .ce{min-height:74px;width:100%;resize:vertical}.ce:focus{outline:none;box-shadow:inset 0 0 0 1.5px var(--accent,var(--a))}
-.dv{max-height:140px;overflow:auto;overscroll-behavior:contain;padding:6px 8px;background:#0a0f18d9;color:#eef5fb;border:1px solid var(--l);line-height:1.45}
-:root[data-theme="light"] .dv{background:#f1f5f9;color:#0f172a;border-color:rgba(15,23,42,.14)}
-.diff-line{padding:1px 4px}
+.dv{max-height:240px;overflow:auto;overscroll-behavior:contain;padding:0;background:transparent;color:var(--text,var(--t));border:0;line-height:1.45}
+:root[data-theme="light"] .dv{background:transparent;color:var(--text,var(--t));border:0}
 .ac{align-items:stretch;gap:6px;padding-top:7px;border-top:1px solid var(--card-border,var(--l))}
 .ac-auto{justify-content:flex-end;gap:7px;width:100%}
 .ac-auto:not(:has(button:not([hidden]))){display:none}

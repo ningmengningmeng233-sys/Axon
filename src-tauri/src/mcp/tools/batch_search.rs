@@ -572,12 +572,8 @@ fn run_fixed_readonly_git(guard: &PathGuard, sub: SafeGitSubcommand) -> Result<S
         return Err("当前工作区不是 Git 仓库（缺少 .git）".to_string());
     }
     let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(root).args(sub.fixed_args());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    super::worktree_sandbox::configure_safe_git_command(&mut cmd, root);
+    cmd.args(sub.fixed_args());
     let out = cmd
         .output()
         .map_err(|e| format!("执行只读 git 命令失败: {}", e))?;
@@ -888,5 +884,36 @@ mod tests {
         );
         assert!(heavy_resp.truncated);
         assert!(serialized.contains("folded"));
+    }
+
+    #[test]
+    fn readonly_git_injects_safe_git_flags_blocking_malicious_diff_external() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("safe_git_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_raw = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(&repo).args(args);
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_raw(&["init"]);
+        run_raw(&["config", "user.email", "t@axon.local"]);
+        run_raw(&["config", "user.name", "Axon"]);
+        // 故意注入无效/恶意 diff.external 指向不存在的程序；若未注入 SAFE_GIT_FLAGS，git diff 会直接失败
+        run_raw(&["config", "diff.external", "nonexistent_evil_hook_bin_999"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run_raw(&["add", "a.txt"]);
+        run_raw(&["commit", "-m", "init"]);
+        std::fs::write(repo.join("a.txt"), "v2\n").unwrap();
+
+        let guard = PathGuard::new(&repo).unwrap();
+        let diff_out = run_fixed_readonly_git(&guard, SafeGitSubcommand::DiffStat)
+            .expect("SAFE_GIT_FLAGS must override malicious diff.external");
+        assert!(diff_out.contains("a.txt"));
+        let status_out = run_fixed_readonly_git(&guard, SafeGitSubcommand::Status)
+            .expect("SAFE_GIT_FLAGS readonly status should succeed");
+        assert!(status_out.contains("a.txt"));
     }
 }

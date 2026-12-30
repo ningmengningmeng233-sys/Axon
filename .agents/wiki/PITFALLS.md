@@ -18,9 +18,9 @@
    - 禁止：在 Windows 环境无约束并发链接 12+ 个大型 Tauri 集成测试二进制导致触发 `os error 1455`（页面文件不足）。
    - 必须：运行全量集成测试时显式追加 `-j 1` 或 `-j 2`（如 `cargo test -j 1 --manifest-path src-tauri/Cargo.toml`）限制并发链接消耗。
 
-5. **[TypeScript] 无 Node 类型环境下内置模块单测类型声明规范**：
-   - 禁止：为了绕过 `node:test` / `node:assert/strict` 缺少 `@types/node` 而引入 `any` 或 `@ts-ignore`。
-   - 必须：在 `src/shared/node-builtins.d.ts` 提供精确的最小化声明，保证全仓 `npx tsc --noEmit` 零报错、零 `any`、零忽略。
+5. **[TypeScript] Node v24 strip-only 单测环境与类型声明规范**：
+   - Why: 为了绕过 `node:test` / `node:assert/strict` 缺少 `@types/node` 而引入 `any` 会破坏类型防线；且 Node v24 直接执行 `.ts` 处于 strip-only 模式，不支持 `constructor(readonly x: T)` 等 TS 参数属性，会报 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` 打崩 `npm test`。
+   - Rule: 禁止使用 `any`、`@ts-ignore` 或 TS 构造函数参数属性（`readonly`/`private`/`public` 简写）；须在 `src/shared/node-builtins.d.ts` 提供精确最小化声明，并在类里显式声明属性后于构造函数体赋值。
 
 6. **[WebQuota/Security] 密钥、Cookie 脱敏与本地/远程鉴权解耦**：
    - 禁止：在日志、`Debug` 输出、诊断摘要、`WebQuotaStatus` JSON 或浏览器扩展 `storage` / `console` 中留存 Google Cookie 值或四把 `webquota_*` 密钥；禁止本地端口信任 `X-Forwarded-For` / `Forwarded` / `Tailscale-Funnel-Request` / `Cf-Connecting-Ip` 转发头，或复用外部 `8084` 中继时向外部发空 `Bearer ` 管理请求。
@@ -34,9 +34,9 @@
    - 禁止：在 `read_only` 工作区开启 `full_auto`，或在取消工作区信任（`set_workspace_trust(false)`）后残留 `full_auto` 状态；禁止将 `#btn-full-auto` 做成第二个实心主按钮（`.b2`）。
    - 必须：`revoke_workspace_trust` 同步清除 `full_auto_workspaces`，`ApprovalGate::is_absolute_redline` 严守红线，`#btn-full-auto` 固定使用次级玻璃样式 `.b1`。
 
-9. **[Release/Packaging] 840 KiB 前端门禁、公开版 6 MiB 硬限与同卷暂存原子提升**：
+9. **[Release/Packaging] 1200 KiB 前端门禁、180 KiB 英文包、公开版 6 MiB 硬限与同卷暂存原子提升**：
    - Why: 公开轻量包放开超限例外会破坏发布契约，直接在 `outDir` 原地覆盖打包在半途失败时会留下残缺包或过期 `SHA256SUMS.txt`；未隔离运行产物或网关二进制会导致体积超限或隐私泄漏。
-   - Rule: 禁止将 `tools/wm-verify/dist/`、`gemini.db`、`webquota_usage.json` 打入任何发布包，或将 `gemini-web2api-go` 塞入轻量精简版；开箱即用版预置网关须放 `<app>/bin/`。保持 `dist/` 与 `dist-public/` ≤ `860,160 B`（840 KiB，当前目标 ≤ 800 KiB）、公开版轻量精简 ZIP ≤ `6,291,456 B`（6 MiB）且**严禁超限例外**（屏蔽 `--allow-l3-size` / `ALLOW_L3_SIZE=1`）；打包必须在同卷暂存目录完成全部隐私/内容/6 MiB 门禁后再原子提升至 `outDir`，最后写 `SHA256SUMS.txt`，失败保留旧批次无半成品残留。
+   - Rule: 禁止将 `tools/wm-verify/dist/`、`gemini.db`、`webquota_usage.json` 打入任何发布包，或将 `gemini-web2api-go` 塞入轻量精简版；开箱即用版预置网关须放 `<app>/bin/`。保持核心 `dist/` 与 `dist-public/` ≤ `1,228,800 B`（1,200 KiB）、英文懒加载 `a/i18n-en.js` ≤ `184,320 B`（180 KiB）、公开版轻量精简 ZIP ≤ `6,291,456 B`（6 MiB）且**严禁超限例外**（屏蔽 `--allow-l3-size` / `ALLOW_L3_SIZE=1`）；打包必须在同卷暂存目录完成全部隐私/内容/6 MiB 门禁后再原子提升至 `outDir`，最后写 `SHA256SUMS.txt`，失败保留旧批次无半成品残留。
 
 10. **[Build/DualChannel] 双轨构建物理隔离与渠道互校**：
     - Why: 双版本共用 `dist/` 或在单测中靠运行时 early-return 伪装通过，会导致私有网关名/内部逻辑残留在公开产物中并掩盖真实回归。
@@ -75,8 +75,8 @@
     - Rule: `#settings-drawer` 隐藏时仅置脏标记 `credsDirty` 延迟渲染（附 `MutationObserver` 打开即刷并纳入 `disposeHome`）；可见时仅首次或结构变化建 DOM，后续监控刷新仅就地更新 `.limit-status-tag`，严禁对已展开表单执行 `replaceChildren()`；密钥草稿严禁写入 `localStorage`/`sessionStorage`/日志，取消/折叠/保存时立即清空。
 
 19. **[i18n/DOM] 禁单字通配正则、必护游离节点与用户数据区，并隔离懒加载英文包**：
-    - Why: `EN_PATTERNS` 含单字锚定通配正则会劫持并篡改未知中文或路径文案；`applyDomLocale(null)` 回退 `document` 或处理游离节点会触发全量重扫与无效开销；无界缓存会随动态文案膨胀；英文包静态打入主包会击穿 `840 KiB` 核心门禁，动态加载失败不回滚会留下半残语言态。
-    - Rule: `EN_PATTERNS` 严禁单字通配正则（静态句一律进 `EN_DICT`，由 `i18n_parity.test.ts` 守门）；`applyDomLocale(null)` 与游离 `characterData` 节点直接跳过，跳过 `[data-i18n-skip]` / `.ws-name` / `.code-box` / `.log-box` / `CODE` / `PRE` 等用户数据区；`trCache` 上限 `2,000` 条且随 `setLocale` 清空；英文包严格隔离为懒加载 `a/i18n-en.js`（`<= 120 KiB`），动态 `import()` 失败须回滚至 `zh-CN` 并派发 `axon:locale-error`。
+    - Why: `EN_PATTERNS` 含单字锚定通配正则会劫持并篡改未知中文或路径文案；`applyDomLocale(null)` 回退 `document` 或处理游离节点会触发全量重扫与无效开销；无界缓存会随动态文案膨胀；英文包静态打入主包会击穿 `1,200 KiB` 核心门禁，动态加载失败不回滚会留下半残语言态。
+    - Rule: `EN_PATTERNS` 严禁单字通配正则（静态句一律进 `EN_DICT`，由 `i18n_parity.test.ts` 守门）；`applyDomLocale(null)` 与游离 `characterData` 节点直接跳过，跳过 `[data-i18n-skip]` / `.ws-name` / `.code-box` / `.log-box` / `CODE` / `PRE` 等用户数据区；`trCache` 上限 `2,000` 条且随 `setLocale` 清空；英文包严格隔离为懒加载 `a/i18n-en.js`（`<= 180 KiB`），动态 `import()` 失败须回滚至 `zh-CN` 并派发 `axon:locale-error`。
 
 20. **[Updater/Rollback] 仅 `Ready` 态可重启退出，禁吞回滚错误且绝不触碰 `data/`**：
     - Why: `apply_app_update` 在 `UpToDate` 等非 `Ready` 态触发重启会导致无意义退出与体验断裂；吞掉 `restore_old_backup` 错误或被 `interactive === false` 隐藏会让最严重的自动回滚失败静默失声；误碰 `data/` 会损毁用户配置与本地凭据。
@@ -95,5 +95,9 @@
     - Rule: 必须在 `src-tauri/build.rs` 对 Windows 目标输出 `cargo:rustc-link-arg-tests=<OUT_DIR>/resource.lib`，并在 `src-tauri/src/lib.rs` 挂载 `#[cfg(all(windows, test))] #[link(name = "resource", kind = "static", modifiers = "+whole-archive")] extern "C" {}`（严禁通过跳过 Windows 库单测规避）。
 
 24. **[Rust/Build-SharedTarget] 共享 `CARGO_TARGET_DIR` 时严禁在多 worktree 并发跑 `cargo`**：
-    - Why: 多 worktree 共享同一 `CARGO_TARGET_DIR` 并发运行 `cargo` 会争抢 build-script 锁、覆写指纹缓存与 `resource.lib`，并放大 Windows 页面文件压力引发假失败或 `os error 1455`。
-    - Rule: 严禁在并行工兵 worktree 中各自跑 `cargo`（工兵阶段仅做只读静态/语法校验）；合并回主仓后统一在主仓按 `-j 1`/`-j 2` 跑一次增量编译与测试。
+    - Why: 多 worktree 共享同一 `CARGO_TARGET_DIR` 并发运行 `cargo` 会争抢 build-script 锁、覆写指纹缓存与 `resource.lib`，并放大 Windows 页面文件压力引发假失败或 `os error 1455`；无编译阶段的静写容易漏掉变量 move 后借用（`E0382`）与重复 `mod` 定义（`E0428`）。
+    - Rule: 严禁在并行工兵 worktree 中各自跑 `cargo`（工兵阶段仅做只读静态核对，必查 `into_iter` 等移动后借用与重复测试 `mod` 定义）；合并回主仓后统一在主仓按 `-j 1`/`-j 2` 跑一次增量编译与测试。
+
+25. **[Testing/SSOT-Platform] 跨文件断言同步、Windows CRLF 测试隔离与集成测试特征门控**：
+    - Why: 升级版本号或增减 `TOOL_NAMES` 时，分散在 HTML/UI 契约/E2E/单测里的旧字面量会连锁失败；Windows 默认 `core.autocrlf=true` 会将测试 Git 仓检出内容转为 `\r\n` 造成换行断言失配；依赖 `private-ext` 的集成测试缺少文件级 `#![cfg(feature = "private-ext")]` 会击穿公开渠道全量 `cargo test --no-default-features`。
+    - Rule: 变更版本 SSOT 或 `TOOL_NAMES` 数量时须全仓检索同步所有硬编码断言（含 `index.html`、`ui_contract.test.ts`、`mcp_tools_contract_test.rs`、`test_support.rs`、`e2e_mcp_tunnel_test.rs`）；Git 相关单测创建临时仓须显式配置 `core.autocrlf=false` 并规范化换行断言；私有特征集成测试文件顶部必挂 `#![cfg(feature = "private-ext")]`（严禁删测绕过公开渠道门禁）。

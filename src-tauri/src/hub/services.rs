@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 const AUTO_DETECT_CACHE_TTL: Duration = Duration::from_secs(60);
 const AUTO_DETECT_MISS_CACHE_TTL: Duration = Duration::from_secs(5);
 pub(crate) const SHALLOW_SCAN_MAX_DIRS: usize = 220;
+pub const AGY_AGENT_TEAM_REPO_URL: &str = "https://github.com/rein1t/agy-agent-team";
 
 static AUTO_DETECT_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<PathBuf>)>>> =
     OnceLock::new();
@@ -70,6 +71,7 @@ pub fn service_process_hints(service_id: &str) -> &'static [&'static str] {
         "antigravity-usage-monitor" => &["standalone.mjs"],
         // 仅用于 detect_service_executable_with_roots 的非空门控；实际路径探测走 detect_dreamskin_prism_entry_with_roots
         "dreamskin-prism" => &["main.mjs", "studio-daemon.mjs", "install.mjs"],
+        "agy-agent-team" => &["plugin.json"],
         other => crate::ext::private_service_process_hints(other),
     }
 }
@@ -132,6 +134,7 @@ pub(crate) fn detect_service_executable_with_roots(
                 doc_dir,
             )
         }
+        "agy-agent-team" => detect_agy_agent_team_manifest(),
         other => crate::ext::detect_private_service_executable(
             other,
             hints,
@@ -207,6 +210,90 @@ pub(crate) fn detect_usage_monitor_standalone_with_roots(
         }
     }
     None
+}
+
+pub(crate) fn agy_agent_team_manifest_candidates_with_roots(
+    roaming_app_data: Option<&Path>,
+    macos_app_support: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(roaming) = roaming_app_data {
+        candidates.push(
+            roaming
+                .join("AGY Lab")
+                .join("gemini")
+                .join("config")
+                .join("plugins")
+                .join("agent-team")
+                .join("plugin.json"),
+        );
+    }
+    if let Some(app_support) = macos_app_support {
+        candidates.push(
+            app_support
+                .join("AGY Lab")
+                .join("gemini")
+                .join("config")
+                .join("plugins")
+                .join("agent-team")
+                .join("plugin.json"),
+        );
+    }
+    if let Some(home) = home_dir {
+        candidates.push(
+            home.join(".gemini")
+                .join("config")
+                .join("plugins")
+                .join("agent-team")
+                .join("plugin.json"),
+        );
+        candidates.push(
+            home.join(".gemini")
+                .join("antigravity")
+                .join("plugins")
+                .join("agent-team")
+                .join("plugin.json"),
+        );
+    }
+    candidates
+}
+
+pub(crate) fn agy_agent_team_manifest_candidates() -> Vec<PathBuf> {
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let home = dirs::home_dir().or_else(|| {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    });
+    let macos_app_support = if cfg!(target_os = "macos") {
+        home.as_deref()
+            .map(|h| h.join("Library").join("Application Support"))
+    } else {
+        None
+    };
+    agy_agent_team_manifest_candidates_with_roots(
+        roaming.as_deref(),
+        macos_app_support.as_deref(),
+        home.as_deref(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn detect_agy_agent_team_manifest_with_roots(
+    roaming_app_data: Option<&Path>,
+    macos_app_support: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    agy_agent_team_manifest_candidates_with_roots(roaming_app_data, macos_app_support, home_dir)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+fn detect_agy_agent_team_manifest() -> Option<PathBuf> {
+    agy_agent_team_manifest_candidates()
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 pub(crate) fn usage_monitor_launch_args_for(
@@ -752,6 +839,12 @@ pub fn build_fast_service_lights(
 }
 
 pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResult, AppError> {
+    if profile.id == "agy-agent-team" {
+        return Err(AppError::Config(format!(
+            "AGY Agent Team 仅支持只读检测，请在 Antigravity / AGY Lab 中使用；开源仓库：{}",
+            AGY_AGENT_TEAM_REPO_URL
+        )));
+    }
     if profile.port > 0 && is_local_port_open(profile.port) {
         return Ok(HubActionResult {
             ok: true,
@@ -883,6 +976,7 @@ fn resolve_remote_tool_aliases(id: &str) -> &'static [&'static str] {
     match id {
         "antigravity-usage-monitor" => &["antigravity-usage-monitor", "usage-monitor", "aum"],
         "dreamskin-prism" => &["dreamskin-prism", "dreamskin", "prism"],
+        "agy-agent-team" => &["agy-agent-team", "agent-team"],
         other => crate::ext::private_remote_tool_aliases(other),
     }
 }
@@ -1349,5 +1443,74 @@ mod tests {
             dreamskin_effective_launch(Path::new("install.mjs"), 17422, &explicit_port_eq);
         assert_eq!(install_explicit_eq_args, explicit_port_eq);
         assert!(install_explicit_eq_envs.is_empty());
+    }
+
+    #[test]
+    fn detect_agy_agent_team_manifest_priority_and_readonly_start_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roaming = tmp.path().join("Roaming");
+        let app_support = tmp.path().join("AppSupport");
+        let home = tmp.path().join("Home");
+
+        let win_manifest = roaming
+            .join("AGY Lab/gemini/config/plugins/agent-team/plugin.json");
+        let mac_manifest = app_support
+            .join("AGY Lab/gemini/config/plugins/agent-team/plugin.json");
+        let home_cfg_manifest = home
+            .join(".gemini/config/plugins/agent-team/plugin.json");
+        let home_agy_manifest = home
+            .join(".gemini/antigravity/plugins/agent-team/plugin.json");
+
+        assert_eq!(
+            detect_agy_agent_team_manifest_with_roots(Some(&roaming), Some(&app_support), Some(&home)),
+            None
+        );
+
+        std::fs::create_dir_all(home_agy_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&home_agy_manifest, r#"{"name":"agent-team","version":"1.4.0"}"#).unwrap();
+        assert_eq!(
+            detect_agy_agent_team_manifest_with_roots(Some(&roaming), Some(&app_support), Some(&home)).as_deref(),
+            Some(home_agy_manifest.as_path())
+        );
+
+        std::fs::create_dir_all(home_cfg_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&home_cfg_manifest, r#"{"name":"agent-team","version":"1.4.0"}"#).unwrap();
+        assert_eq!(
+            detect_agy_agent_team_manifest_with_roots(Some(&roaming), Some(&app_support), Some(&home)).as_deref(),
+            Some(home_cfg_manifest.as_path())
+        );
+
+        std::fs::create_dir_all(mac_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&mac_manifest, r#"{"name":"agent-team","version":"1.4.0"}"#).unwrap();
+        assert_eq!(
+            detect_agy_agent_team_manifest_with_roots(Some(&roaming), Some(&app_support), Some(&home)).as_deref(),
+            Some(mac_manifest.as_path())
+        );
+
+        std::fs::create_dir_all(win_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&win_manifest, r#"{"name":"agent-team","version":"1.4.0"}"#).unwrap();
+        assert_eq!(
+            detect_agy_agent_team_manifest_with_roots(Some(&roaming), Some(&app_support), Some(&home)).as_deref(),
+            Some(win_manifest.as_path())
+        );
+
+        let readonly_prof = HubServiceProfile {
+            id: "agy-agent-team".into(),
+            name: "AGY Agent Team".into(),
+            kind: "cli_tool".into(),
+            port: 0,
+            launch_path: Some(win_manifest.display().to_string()),
+            launch_args: Vec::new(),
+            exposure: "none".into(),
+            tailscale_port: 0,
+            description: String::new(),
+            guide_url: Some(AGY_AGENT_TEAM_REPO_URL.into()),
+            pinned_in_menu: false,
+        };
+        let err = start_local_service(&readonly_prof).unwrap_err();
+        assert!(err.to_string().contains("只读检测"));
+        assert!(err.to_string().contains(AGY_AGENT_TEAM_REPO_URL));
+        assert_eq!(service_process_hints("agy-agent-team"), &["plugin.json"]);
+        assert_eq!(resolve_remote_tool_aliases("agy-agent-team"), &["agy-agent-team", "agent-team"]);
     }
 }

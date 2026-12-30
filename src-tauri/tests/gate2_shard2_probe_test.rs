@@ -1,3 +1,5 @@
+#![cfg(feature = "private-ext")]
+
 use axon_desktop_lib::config::WebQuotaConfig;
 use axon_desktop_lib::security::approval::{
     ApprovalDecision, ApprovalGate, ApprovalKind, ApprovalRequest, PlanApprovalBinding,
@@ -13,11 +15,27 @@ use axon_desktop_lib::webquota::relay::WebQuotaRemoteGate;
 use axon_desktop_lib::webquota::route::{
     ReadyAcceptOutcome, ReadyRole, ReadyChannelState, ReadyV1, WebQuotaMode,
 };
-use axon_desktop_lib::webquota::slots::all_slot_keys_for_short_id;
 use axon_desktop_lib::webquota::WebQuotaManager;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
+
+fn all_slot_keys_for_short_id(short_id: &str) -> Vec<String> {
+    let mut keys = Vec::with_capacity(24);
+    let efforts = ["", "-low", "-medium", "-high", "-minimal", "-xhigh"];
+    for eff in efforts {
+        keys.push(format!("agy-ext-{}{}", short_id, eff));
+    }
+    for eff in efforts {
+        keys.push(format!("agy-ext--exec-{}{}", short_id, eff));
+    }
+    for win in [0, 1] {
+        for eff in efforts {
+            keys.push(format!("agy-ext--exec-{}{}--window{}", short_id, eff, win));
+        }
+    }
+    keys
+}
 
 async fn approve_plan(gate: &ApprovalGate, plan: &PreparedClientPlan, req_id: &str) {
     let binding = PlanApprovalBinding {

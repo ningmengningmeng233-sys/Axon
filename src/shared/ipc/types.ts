@@ -1758,3 +1758,48 @@ export const TAURI_EVENTS = {
   UPDATE_STATUS: 'axon://update-status',
   LOCALE_CHANGED: 'axon://locale-changed',
 } as const;
+
+export type DelegateTaskState = 'running' | 'done' | 'partial' | 'failed' | 'cancelled';
+
+export interface DelegateTaskSummaryDto {
+  task_id: string;
+  title: string;
+  model: string;
+  status: DelegateTaskState;
+  created_at_ms: number;
+  updated_at_ms: number;
+  elapsed_ms: number;
+  result_path: string;
+  result_preview: string;
+  error: string | null;
+}
+
+export interface DelegateOverviewDto {
+  tasks: DelegateTaskSummaryDto[];
+  running_count: number;
+  consecutive_failures: number;
+  circuit_open: boolean;
+}
+
+export interface WorktreeSandboxItemDto {
+  id: string;
+  branch: string;
+  path: string;
+  base_head: string;
+  changed_files: number;
+}
+
+export interface WorktreeMergePreviewDto {
+  sandbox_id: string;
+  branch: string;
+  has_conflicts: boolean;
+  conflict_files: string[];
+  changed_files: string[];
+  unified_diff: string;
+  confirmation_id: string | null;
+}
+
+export interface WorktreeActionResultDto {
+  ok: boolean;
+  message: string;
+}

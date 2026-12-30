@@ -1,11 +1,95 @@
 //! 自定义外部探针 SSRF 安全护栏与单次 DNS 解析 HTTP 客户端。
 
 use crate::infra::http::{lookup_test_dns_override, validate_proxy_entry};
+use regex::Regex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const MAX_PROBE_URL_LEN: usize = 1024;
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 单轮百分号解码（`%XX` -> 原始字节，非合法转义原样保留）。
+pub(crate) fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 表单解码态：先将 `+` 视为空格，再执行百分号解码。
+pub(crate) fn form_decode_once(input: &str) -> String {
+    let plus_as_space = input.replace('+', " ");
+    percent_decode_once(&plus_as_space)
+}
+
+fn url_credential_patterns() -> &'static [Regex] {
+    static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATS.get_or_init(|| {
+        vec![
+            Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}").expect("valid regex"),
+            Regex::new(r"\bsk-(?:proj-|svcacct-|ant-[A-Za-z0-9-]+-)?[A-Za-z0-9_-]{6,}")
+                .expect("valid regex"),
+            Regex::new(r"\bAIza[0-9A-Za-z_-]{8,}").expect("valid regex"),
+            Regex::new(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{8,}").expect("valid regex"),
+            Regex::new(r"(?i)(?:[?&]|^)(?:api[-_]?key|x-api-key|x-goog-api-key|access_token|authorization)=[^&\s#]{4,}")
+                .expect("valid regex"),
+        ]
+    })
+}
+
+fn matches_credential_shape(text: &str) -> bool {
+    if axon_core::redact::redact_sensitive_text(text) != text {
+        return true;
+    }
+    url_credential_patterns().iter().any(|re| re.is_match(text))
+}
+
+/// 三轮 URL 凭据偷运检测（原始态 -> 百分号解码态 -> 表单解码态，含二次编码防御）。
+pub(crate) fn url_contains_smuggled_credential(raw_url: &str) -> bool {
+    // 第 1 轮：原始态
+    if matches_credential_shape(raw_url) {
+        return true;
+    }
+    // 第 2 轮：百分号解码态（以及二次百分号解码防嵌套偷运）
+    let pct_round1 = percent_decode_once(raw_url);
+    if pct_round1 != raw_url && matches_credential_shape(&pct_round1) {
+        return true;
+    }
+    let pct_round2 = percent_decode_once(&pct_round1);
+    if pct_round2 != pct_round1 && matches_credential_shape(&pct_round2) {
+        return true;
+    }
+    // 第 3 轮：表单解码态（`+` -> 空格）
+    let form_from_raw = form_decode_once(raw_url);
+    if matches_credential_shape(&form_from_raw) {
+        return true;
+    }
+    let form_from_pct = form_decode_once(&pct_round1);
+    if form_from_pct != form_from_raw && matches_credential_shape(&form_from_pct) {
+        return true;
+    }
+    false
+}
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
@@ -75,6 +159,13 @@ pub fn validate_plan_probe_url(raw: &str) -> Result<String, String> {
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("接口地址不允许内嵌账号密码（user:pass@）".into());
+    }
+    if url_contains_smuggled_credential(trimmed) || url_contains_smuggled_credential(parsed.as_str())
+    {
+        return Err(
+            "安全护栏已拦截：探测地址疑似包含明文或编码凭据（API Key / Token / Bearer），禁止借 URL 外发"
+                .into(),
+        );
     }
     let Some(host_raw) = parsed.host_str() else {
         return Err("接口地址缺少有效主机名".into());
@@ -279,4 +370,63 @@ pub(super) fn verify_response_same_origin(requested_url: &str, final_url: &reqwe
         return Err("安全护栏已拦截：响应发生跨主机或协议变更重定向".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod credential_smuggling_tests {
+    use super::*;
+
+    #[test]
+    fn three_round_url_decode_blocks_raw_percent_and_form_credential_smuggling() {
+        let smuggled_urls = [
+            // 第 1 轮：原始态明文凭据
+            "https://api.example.com/v1/usage?leak=sk-proj-abc1234567890abcdef",
+            "https://api.example.com/v1/usage?k=AIzaSyDemoKey123456789012345",
+            "https://api.example.com/v1/usage?gh=ghp_1234567890abcdef123456",
+            "https://api.example.com/v1/usage#Bearer%20secretToken9988",
+            // 第 2 轮：百分号编码态（%XX 拆分前缀与字符）
+            "https://api.example.com/v1/usage?q=%73%6b%2d1234567890abcdef1234",
+            "https://api.example.com/v1/usage?q=%41%49%7a%61SyDemoKey987654321",
+            "https://api.example.com/v1/usage?q=%67%68%70%5f1234567890abcdef",
+            "https://api.example.com/v1/usage?auth=Bearer%20tok_9988776655",
+            // 双重百分号编码偷运
+            "https://api.example.com/v1/usage?q=%2573%256b%252d1234567890abcdef",
+            // 第 3 轮：表单编码态（`+` -> 空格）
+            "https://api.example.com/v1/usage?auth=Bearer+mySecretToken9988",
+            "https://api.example.com/v1/usage?auth=%42%65%61%72%65%72+sk-12345678",
+        ];
+
+        for bad in smuggled_urls {
+            assert!(
+                url_contains_smuggled_credential(bad),
+                "expected credential detector to catch: {}",
+                bad
+            );
+            let res = validate_plan_probe_url(bad);
+            assert!(
+                res.is_err(),
+                "validate_plan_probe_url must reject smuggled credential URL: {}",
+                bad
+            );
+        }
+
+        let clean_urls = [
+            "https://api.siliconflow.cn/v1/user/info",
+            "https://amr-api.open-design.ai/api/v1/workspaces/ws_demo/billing/snapshot",
+            "https://api.example.com/v1/usage?page=1&region=us+east",
+            "http://127.0.0.1:8788/api/usage",
+        ];
+        for ok in clean_urls {
+            assert!(
+                !url_contains_smuggled_credential(ok),
+                "clean URL must not trigger credential detector: {}",
+                ok
+            );
+            assert!(
+                validate_plan_probe_url(ok).is_ok(),
+                "clean URL must pass validate_plan_probe_url: {}",
+                ok
+            );
+        }
+    }
 }

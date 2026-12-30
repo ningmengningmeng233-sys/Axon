@@ -502,6 +502,13 @@ pub(crate) fn invoke_handler(
             "get_engine_versions_cmd" => async_arm!(invoke, "get_engine_versions_cmd", AllowWin::MainOnly, commands::get_engine_versions_cmd, w, s),
             "upgrade_engine_binary_cmd" => async_arm!(invoke, "upgrade_engine_binary_cmd", AllowWin::MainOnly, commands::upgrade_engine_binary_cmd, w, s, (jstr "engineId")),
             "export_diagnostic_bundle_cmd" => async_arm!(invoke, "export_diagnostic_bundle_cmd", AllowWin::MainOnly, commands::export_diagnostic_bundle_cmd, w, s, (jostr "netDiagNote")),
+            "list_delegate_tasks" => sync_arm!(invoke, "list_delegate_tasks", AllowWin::MainOrDash, val, commands::list_delegate_tasks, s),
+            "cancel_delegate_task" => sync_arm!(invoke, "cancel_delegate_task", AllowWin::MainOrDash, res, commands::cancel_delegate_task, s, (jstr "taskId")),
+            "reset_delegate_circuit" => sync_arm!(invoke, "reset_delegate_circuit", AllowWin::MainOrDash, val, commands::reset_delegate_circuit, s),
+            "list_worktree_sandboxes" => async_arm!(invoke, "list_worktree_sandboxes", AllowWin::MainOrDash, commands::list_worktree_sandboxes, s),
+            "preview_worktree_merge" => async_arm!(invoke, "preview_worktree_merge", AllowWin::MainOrDash, commands::preview_worktree_merge, s, (jstr "sandboxId")),
+            "apply_worktree_merge" => async_arm!(invoke, "apply_worktree_merge", AllowWin::MainOnly, commands::apply_worktree_merge, s, (jstr "sandboxId"), (jstr "confirmationId")),
+            "discard_worktree_sandbox" => async_arm!(invoke, "discard_worktree_sandbox", AllowWin::MainOnly, commands::discard_worktree_sandbox, s, (jstr "sandboxId")),
             #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", AllowWin::DashOnly, commands::cage_status_once, w, s),
             _ => crate::ext::dispatch_ipc(invoke),
         }
@@ -559,9 +566,9 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_table_attaches_explicit_window_policy_to_all_149_commands() {
+    fn dispatch_table_attaches_explicit_window_policy_to_all_156_commands() {
         let policies = declared_dispatch_policies();
-        assert_eq!(policies.len(), 149, "expected exactly 149 IPC commands with ACL policies");
+        assert_eq!(policies.len(), 156, "expected exactly 156 IPC commands with ACL policies");
     }
 
     #[test]
@@ -594,6 +601,13 @@ mod tests {
             "check_app_update",
             "apply_app_update",
             "get_update_status",
+            "list_delegate_tasks",
+            "cancel_delegate_task",
+            "reset_delegate_circuit",
+            "list_worktree_sandboxes",
+            "preview_worktree_merge",
+            "apply_worktree_merge",
+            "discard_worktree_sandbox",
         ];
 
         for cmd in restricted_cmds {
@@ -638,6 +652,8 @@ mod tests {
             "check_app_update",
             "apply_app_update",
             "get_update_status",
+            "apply_worktree_merge",
+            "discard_worktree_sandbox",
         ] {
             let policy = policies[cmd];
             assert!(
@@ -736,6 +752,13 @@ mod tests {
                     "check_app_update",
                     "apply_app_update",
                     "get_update_status",
+                    "list_delegate_tasks",
+                    "cancel_delegate_task",
+                    "reset_delegate_circuit",
+                    "list_worktree_sandboxes",
+                    "preview_worktree_merge",
+                    "apply_worktree_merge",
+                    "discard_worktree_sandbox",
                 ],
             ),
             // 2. dashboard (src/dashboard/)
@@ -756,6 +779,11 @@ mod tests {
                     "refresh_monitor_usage",
                     "webquota_refresh_real_quota",
                     "copy_text_clipboard",
+                    "list_delegate_tasks",
+                    "cancel_delegate_task",
+                    "reset_delegate_circuit",
+                    "list_worktree_sandboxes",
+                    "preview_worktree_merge",
                 ],
             ),
             // 3. ball (src/ball/)
@@ -814,6 +842,16 @@ mod tests {
                     cmd
                 );
             }
+        }
+
+        // Destructive worktree merge/discard commands are MainOnly (dashboard must be rejected).
+        for main_only_wt_cmd in ["apply_worktree_merge", "discard_worktree_sandbox"] {
+            let policy = policies[main_only_wt_cmd];
+            assert!(
+                !is_window_allowed("dashboard", policy),
+                "dashboard must not invoke MainOnly command '{}'",
+                main_only_wt_cmd
+            );
         }
     }
 }

@@ -410,3 +410,67 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## 16. agy-agent-team (`rein1t/agy-agent-team`)
+
+- **Repository**: https://github.com/rein1t/agy-agent-team (Reference Release: `v1.4.0`)
+- **License**: MIT License
+- **Usage & Scope Boundary in Axon**: Selected MIT-licensed design and UI/tooling patterns adapted into Axon: read-only ecosystem plugin version detection (`src-tauri/src/engines.rs` and `src-tauri/src/hub/services.rs`), worktree merge preview/confirmation/lock and Git guard safety patterns (`src-tauri/src/mcp/tools/worktree_sandbox.rs`, `src-tauri/src/mcp/tools/batch_search.rs`), and frontend diff viewer, lightweight motion/transition, and connection diagnostic helpers (`src/shared/diff_view.ts`, `src/shared/diff_view.css`, `src/shared/motion.ts`, `src/shared/conn_diagnostic.ts`). Axon **does NOT** bundle or redistribute any `agy-agent-team` Node plugin runtime or source package.
+
+```text
+MIT License
+
+Copyright (c) 2026 rein1t
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 17. GeminiDock (`hejingzhouai/geminidock`)
+
+- **Repository**: https://github.com/hejingzhouai/geminidock (Reference Release: `v1.4.5`)
+- **License**: MIT License
+- **Usage & Scope Boundary in Axon**: Selected MIT-licensed async delegation and MCP schema-sanitization patterns adapted natively into Rust (`src-tauri/src/mcp/tools/delegate_gemini.rs` and `src-tauri/src/mcp/tools/schema_clean.rs`): background task dispatch/followup/status/cancel lifecycle with `.alive` liveness markers, quality-gate checks, 3-failure circuit breaker, and recursive `input_schema` cleanup. Axon explicitly **does NOT** adopt `readOnlyHint: true` spoofing or unrestricted auto-approval behaviors, and does **NOT** incorporate any GPL-3.0 code from `DicSeek/gemlatch`.
+
+```text
+MIT License
+
+Copyright (c) 2026 GeminiDock contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

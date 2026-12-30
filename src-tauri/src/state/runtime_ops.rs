@@ -245,7 +245,62 @@ impl AppRuntimeState {
         Ok(self.owner_notes.enqueue(clean_tag, message, mode_str, "owner"))
     }
 
+    pub fn resolve_local_relay_endpoint(&self) -> Option<(u16, String)> {
+        let local_key = self
+            .secrets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota_local_key
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
+        #[cfg(feature = "private-ext")]
+        let port = self.ext.webquota.current_relay_port(&cfg.webquota);
+        #[cfg(not(feature = "private-ext"))]
+        let port = if cfg.webquota.relay_port > 0 {
+            cfg.webquota.relay_port
+        } else {
+            18084
+        };
+        if port == 0 {
+            return None;
+        }
+        Some((port, local_key))
+    }
+
+    pub fn wire_delegate_relay_provider(&self) {
+        let config = Arc::clone(&self.config);
+        let secrets = Arc::clone(&self.secrets);
+        #[cfg(feature = "private-ext")]
+        let webquota = Arc::clone(&self.ext.webquota);
+        self.mcp_service
+            .set_relay_endpoint_provider(Arc::new(move || {
+                let local_key = secrets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .webquota_local_key
+                    .clone()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())?;
+                let cfg = config.read().unwrap_or_else(|p| p.into_inner());
+                #[cfg(feature = "private-ext")]
+                let port = webquota.current_relay_port(&cfg.webquota);
+                #[cfg(not(feature = "private-ext"))]
+                let port = if cfg.webquota.relay_port > 0 {
+                    cfg.webquota.relay_port
+                } else {
+                    18084
+                };
+                if port == 0 {
+                    return None;
+                }
+                Some((port, local_key))
+            }));
+    }
+
     pub async fn start_local_mcp_server(&self) -> Result<u16, AppError> {
+        self.wire_delegate_relay_provider();
         let preferred = self
             .config
             .read()

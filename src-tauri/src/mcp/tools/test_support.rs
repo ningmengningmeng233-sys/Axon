@@ -836,10 +836,12 @@ mod extra_tests {
         let ws = tempfile::tempdir().unwrap();
         std::fs::write(ws.path().join("a.txt"), "hello").unwrap();
         let svc = AxonMcpService::new_for_test(ws.path());
-        assert_eq!(svc.list_tool_names().len(), 26);
+        assert_eq!(svc.list_tool_names().len(), 31);
         assert!(svc.list_tool_names().contains(&"window_screenshot"));
         assert!(svc.list_tool_names().contains(&"code_outline"));
         assert!(svc.list_tool_names().contains(&"ask_user_choice"));
+        assert!(svc.list_tool_names().contains(&"gemini_dispatch"));
+        assert!(svc.list_tool_names().contains(&"worktree_sandbox"));
 
         let notes = svc.owner_notes();
         notes.enqueue(Some("gemini"), "Gemini 注意看这里".into(), "steer", "owner");

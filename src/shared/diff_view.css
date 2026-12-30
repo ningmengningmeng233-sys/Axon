@@ -1,0 +1,372 @@
+/* Adapted from rein1t/agy-agent-team (MIT) */
+/* Maps strictly to Axon semantic tokens; zero blur, zero neon glow, font-size >= 12px. */
+
+.diff-view {
+  --diff-bg: var(--s, var(--sn, transparent));
+  --diff-card: var(--surface-card, var(--c, transparent));
+  --diff-elevated: var(--surface-elevated, var(--h, var(--ch, transparent)));
+  --diff-border: var(--card-border, var(--l, var(--ln, currentColor)));
+  --diff-text: var(--text, var(--t, inherit));
+  --diff-muted: var(--muted, var(--m, var(--j, inherit)));
+  --diff-accent: var(--accent, var(--a, var(--i, currentColor)));
+  --diff-add: var(--ok, var(--ob, var(--success, currentColor)));
+  --diff-del: var(--err, var(--lg-destructive, var(--red, currentColor)));
+  --diff-warn: var(--k, var(--v, var(--yellow, currentColor)));
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  color: var(--diff-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.diff-overview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diff-overview-stats,
+.diff-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.diff-stat-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--diff-border);
+  border-radius: 6px;
+  background: var(--diff-card);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.diff-stat-label {
+  color: var(--diff-muted);
+}
+
+.diff-stat-value {
+  color: var(--diff-text);
+  font-weight: 600;
+}
+
+.diff-stat-add,
+.diff-file-additions {
+  color: color-mix(in srgb, var(--diff-add) 86%, var(--diff-text));
+  font-weight: 600;
+}
+
+.diff-stat-del,
+.diff-file-deletions {
+  color: color-mix(in srgb, var(--diff-del) 86%, var(--diff-text));
+  font-weight: 600;
+}
+
+.diff-action-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--diff-border);
+  border-radius: 6px;
+  background: var(--diff-card);
+  color: var(--diff-text);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.diff-action-btn:hover,
+.diff-action-btn[aria-pressed="true"] {
+  background: var(--diff-elevated);
+  border-color: var(--diff-accent);
+  color: var(--diff-text);
+}
+
+.diff-action-btn:focus-visible,
+.diff-file-toggle:focus-visible,
+.diff-file-lines:focus-visible {
+  outline: 2px solid var(--diff-accent);
+  outline-offset: 2px;
+}
+
+.diff-truncated-note {
+  width: 100%;
+  margin: 0;
+  color: var(--diff-muted);
+  font-size: 12px;
+}
+
+.diff-files {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diff-file-card {
+  display: grid;
+  min-width: 0;
+  border: 1px solid var(--diff-border);
+  border-radius: 8px;
+  background: var(--diff-card);
+  overflow: hidden;
+}
+
+.diff-file-header {
+  min-width: 0;
+  background: var(--diff-elevated);
+}
+
+.diff-file-toggle {
+  display: grid;
+  grid-template-columns: 14px auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--diff-text);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.diff-file-toggle:hover {
+  background: color-mix(in srgb, var(--diff-accent) 8%, transparent);
+}
+
+.diff-file-chevron {
+  color: var(--diff-muted);
+  text-align: center;
+  user-select: none;
+}
+
+.diff-file-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--diff-border);
+  background: var(--diff-bg);
+  color: var(--diff-muted);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.diff-file-status[data-diff-status="A"] {
+  color: color-mix(in srgb, var(--diff-add) 88%, var(--diff-text));
+  border-color: color-mix(in srgb, var(--diff-add) 42%, transparent);
+  background: color-mix(in srgb, var(--diff-add) 12%, transparent);
+}
+
+.diff-file-status[data-diff-status="D"] {
+  color: color-mix(in srgb, var(--diff-del) 88%, var(--diff-text));
+  border-color: color-mix(in srgb, var(--diff-del) 42%, transparent);
+  background: color-mix(in srgb, var(--diff-del) 12%, transparent);
+}
+
+.diff-file-status[data-diff-status="R"] {
+  color: color-mix(in srgb, var(--diff-accent) 88%, var(--diff-text));
+  border-color: color-mix(in srgb, var(--diff-accent) 42%, transparent);
+  background: color-mix(in srgb, var(--diff-accent) 12%, transparent);
+}
+
+.diff-file-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diff-file-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.diff-file-body {
+  min-width: 0;
+  border-top: 1px solid var(--diff-border);
+}
+
+.diff-file-body[hidden] {
+  display: none;
+}
+
+.diff-file-lines {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  background: var(--diff-bg);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+  tab-size: 4;
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 4ch 4ch 2ch minmax(0, 1fr);
+  min-width: 100%;
+  padding: 0 8px 0 4px;
+}
+
+.diff-scroll .diff-line {
+  grid-template-columns: 4ch 4ch 2ch max-content;
+  width: max-content;
+}
+
+.diff-old-line-number,
+.diff-new-line-number {
+  padding-inline-end: 6px;
+  text-align: right;
+  color: var(--diff-muted);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.diff-line-sign {
+  text-align: center;
+  color: var(--diff-muted);
+  user-select: none;
+}
+
+.diff-line-code {
+  min-width: 0;
+  font: inherit;
+  white-space: pre;
+  color: var(--diff-text);
+  user-select: text;
+}
+
+.diff-wrap .diff-line-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-line-add {
+  background: color-mix(in srgb, var(--diff-add) 13%, transparent);
+}
+
+.diff-line-add .diff-line-sign {
+  color: color-mix(in srgb, var(--diff-add) 90%, var(--diff-text));
+  font-weight: 700;
+}
+
+.diff-line-delete {
+  background: color-mix(in srgb, var(--diff-del) 13%, transparent);
+}
+
+.diff-line-delete .diff-line-sign {
+  color: color-mix(in srgb, var(--diff-del) 90%, var(--diff-text));
+  font-weight: 700;
+}
+
+.diff-line-hunk {
+  background: color-mix(in srgb, var(--diff-accent) 10%, transparent);
+}
+
+.diff-line-hunk .diff-line-code {
+  color: color-mix(in srgb, var(--diff-accent) 88%, var(--diff-text));
+}
+
+.diff-line-meta .diff-line-code,
+.diff-line-binary .diff-line-code {
+  color: var(--diff-muted);
+  font-style: italic;
+}
+
+.diff-empty-file {
+  padding: 8px 12px;
+  color: var(--diff-muted);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.diff-state-box {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--diff-border);
+  border-radius: 8px;
+  background: var(--diff-card);
+}
+
+.diff-state-empty {
+  color: var(--diff-muted);
+  text-align: center;
+}
+
+.diff-state-error {
+  border-color: color-mix(in srgb, var(--diff-warn) 46%, transparent);
+  background: color-mix(in srgb, var(--diff-warn) 10%, var(--diff-card));
+}
+
+.diff-state-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diff-state-error .diff-state-label {
+  color: color-mix(in srgb, var(--diff-warn) 88%, var(--diff-text));
+}
+
+.diff-fallback-pre {
+  margin: 0;
+  padding: 8px;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--diff-border);
+  border-radius: 6px;
+  background: var(--diff-bg);
+  color: var(--diff-text);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.diff-skeleton-line {
+  height: 12px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--diff-muted) 18%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .diff-action-btn {
+    transition: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .diff-view .diff-file-card,
+  .diff-view .diff-stat-item,
+  .diff-view .diff-action-btn,
+  .diff-view .diff-state-box {
+    border-color: currentColor;
+  }
+}

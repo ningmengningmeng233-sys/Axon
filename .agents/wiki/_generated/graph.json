@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-28T10:15:20.198Z",
+  "generatedAt": "2026-12-30T03:57:39.602Z",
   "parser": "typescript-5.9.3",
-  "totalFiles": 63,
+  "totalFiles": 66,
   "importedBy": {
     "src/shared/ipc.ts": [
       "src/approve/main.ts",
@@ -83,10 +83,8 @@
       "src/edge-dock/main.ts",
       "src/panel/appearance_ctrl.ts"
     ],
-    "src/shared/diff.ts": [
-      "src/approve/main.ts",
-      "src/dashboard/sessions_view.ts",
-      "src/panel/logic.ts"
+    "src/shared/diff_view.ts": [
+      "src/approve/main.ts"
     ],
     "src/ball/orb_canvas.ts": [
       "src/ball-menu/main.ts",
@@ -253,6 +251,11 @@
     "src/dashboard/webquota.ts": [
       "src/dashboard/main.ts"
     ],
+    "src/shared/diff.ts": [
+      "src/dashboard/sessions_view.ts",
+      "src/panel/logic.ts",
+      "src/shared/diff_view.ts"
+    ],
     "src/panel/home_trend_lite.ts": [
       "src/panel/analytics_views.ts",
       "src/panel/home_cards.ts"
@@ -332,6 +335,9 @@
     "src/panel/onboarding.ts": [
       "src/panel/main.ts"
     ],
+    "src/shared/motion.ts": [
+      "src/panel/main.ts"
+    ],
     "src/panel/settings_schema.ts": [
       "src/panel/settings_ctrl.ts"
     ],
@@ -343,6 +349,9 @@
     ],
     "src/panel/webquota_view.ts": [
       "src/panel/subview_router.ts"
+    ],
+    "src/shared/conn_diagnostic.ts": [
+      "src/panel/webquota_view.ts"
     ],
     "src/panel/env_shield_view.ts": [
       "src/panel/webquota_view.ts"
@@ -383,7 +392,7 @@
         "src/shared/i18n/index.ts",
         "src/shared/themes.ts",
         "src/shared/glisse_glass.ts",
-        "src/shared/diff.ts"
+        "src/shared/diff_view.ts"
       ],
       "components": [],
       "hooks": [],
@@ -1143,7 +1152,8 @@
         "src/panel/subview_router.ts",
         "src/panel/settings_ctrl.ts",
         "src/panel/updater_ctrl.ts",
-        "src/panel/onboarding.ts"
+        "src/panel/onboarding.ts",
+        "src/shared/motion.ts"
       ],
       "components": [],
       "hooks": [],
@@ -1260,6 +1270,7 @@
         "src/shared/format.ts",
         "src/shared/icons.ts",
         "src/shared/ipc.ts",
+        "src/shared/conn_diagnostic.ts",
         "src/shared/ui_moments.ts",
         "src/panel/env_shield_view.ts"
       ],
@@ -1270,6 +1281,9 @@
         "resolveWebQuotaUiState",
         "buildWebQuotaClientSnippet",
         "classifyWebQuotaBannerError",
+        "isDelegateOverviewDto",
+        "resolveDelegateUiState",
+        "formatElapsedMs",
         "renderWebQuotaHomeCard",
         "createWebQuotaView"
       ]
@@ -1375,12 +1389,39 @@
         "resolveSliderNavIndex"
       ]
     },
+    "src/shared/conn_diagnostic.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "readConnectionDiagnosticError",
+        "connectionDiagnosticFeedback",
+        "diagnoseWebQuotaConnection",
+        "delegateRetrySectionTitle",
+        "delegateCircuitNotice",
+        "delegateResetAcceptedMessage",
+        "delegateCancelRejectedMessage"
+      ]
+    },
     "src/shared/diff.ts": {
       "deps": [],
       "components": [],
       "hooks": [],
       "exports": [
         "parseUnifiedDiffLines"
+      ]
+    },
+    "src/shared/diff_view.ts": {
+      "deps": [
+        "src/shared/diff.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "unquoteGitPath",
+        "extractDiffHeaderPath",
+        "parseDiffPatch",
+        "createDiffView"
       ]
     },
     "src/shared/format.ts": {
@@ -1515,6 +1556,7 @@
         "listenEvent",
         "createEmptyMonitorSnapshot",
         "createEmptyWebQuotaStatus",
+        "createEmptyDelegateOverview",
         "ipc",
         "envShieldSnapshot",
         "envShieldSaveNodeOrChain",
@@ -1560,6 +1602,19 @@
       "hooks": [],
       "exports": [
         "tauriWin"
+      ]
+    },
+    "src/shared/motion.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "instantMotion",
+        "settleActiveMotion",
+        "onMotionEnvironmentChange",
+        "animateSection",
+        "flipLayout",
+        "observeViewStageTransitions"
       ]
     },
     "src/shared/prism_fx.ts": {
