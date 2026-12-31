@@ -221,6 +221,9 @@ export interface PanelState {
   wsId: string | null;
   wsName: string | null;
   tok: TokenStatsSnapshot | null;
+  tokAtMs: number;
+  livePulseRate: number;
+  livePulseAtMs: number;
   app: AppearanceConfig;
   mods: HomeModulePref[];
   wb: WindowBehavior;
@@ -254,6 +257,9 @@ export function createInitialPanelState(): PanelState {
     wsId: null,
     wsName: null,
     tok: null,
+    tokAtMs: 0,
+    livePulseRate: 0,
+    livePulseAtMs: 0,
     app: { ...DEFAULT_APPEARANCE_CONFIG },
     mods: DEFAULT_HOME_MODULE_PREFS.map((m) => ({ ...m })),
     wb: 'normal',

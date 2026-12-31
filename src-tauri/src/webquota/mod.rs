@@ -1780,6 +1780,10 @@ impl WebQuotaManager {
         }
     }
 
+    pub fn live_rate_tok_per_min(&self) -> u64 {
+        self.usage.live_rate_tok_per_min()
+    }
+
     pub fn build_remote_base_url(
         &self,
         cfg: &WebQuotaConfig,

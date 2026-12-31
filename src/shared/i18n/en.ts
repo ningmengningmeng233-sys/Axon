@@ -3636,6 +3636,13 @@ Object.assign(d, {
   '为 Cursor、VS Code、ZCode、Claude Code 等 16 款客户端分配独立数据目录，互不串号并支持一键桌面快启。': 'Create isolated data directories for 16 clients including Cursor, VS Code, ZCode, and Claude Code with desktop fast-launch.',
   '新建第一个隔离实例': 'Create First Instance',
   '预演修复': 'Preview Repair',
+  '今日均速': 'Today Avg',
+  '周期均速': 'Period Avg',
+  '<1 字/分': '<1 tok/m',
+  '实时输出速率（合并智枢 MCP、本机 AI 客户端与网页中继）': 'Live output rate (Axon MCP + local AI clients + WebQuota relay)',
+  '当前暂无实时流式输出，展示今日平均速率；有活跃调用时自动切回实时速率': 'No active stream right now — showing today\'s average rate; switches back to live rate on activity',
+  '当前暂无实时流式输出，展示本周期活跃日均速；有活跃调用时自动切回实时速率': 'No active stream right now — showing active-day average rate; switches back to live rate on activity',
+  '当前暂无活跃输出': 'No active output right now',
 });
 export const EN_DICT: Readonly<Record<string, string>> = d;
 const pList: LocalePattern[] = raw.slice(cut + 2).split('\n').map((l): LocalePattern => {

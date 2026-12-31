@@ -150,3 +150,43 @@ fn concurrent_lock_ordering_workspace_change_persist_and_config_never_deadlocks(
         disk_cfg.policy_for_workspace(&active_ws.workspace_id).read_only
     );
 }
+
+#[test]
+fn combined_live_rate_merges_mcp_watchdog_and_webquota_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppRuntimeState::new_for_test(dir.path());
+    assert_eq!(state.combined_live_rate_tok_per_min(), 0);
+    assert_eq!(state.token_stats_snapshot_with_live_rate().rate_tok_per_min, 0.0);
+
+    // 1. MCP token_stats contributes directly.
+    state.token_stats.record_tool_call(
+        "read_file",
+        crate::token_stats::TokenDelta {
+            read_context: 1_200,
+            cmd_output: 500,
+            tool_args: 300,
+            saved_tokens: 0,
+        },
+    );
+    assert_eq!(state.combined_live_rate_tok_per_min(), 2_000);
+
+    // 2. WebQuota relay adds on top when private-ext is enabled.
+    #[cfg(feature = "private-ext")]
+    {
+        state.ext.webquota.usage_store().record("gemini-4-neon", 2_500, 1_500);
+        assert_eq!(state.combined_live_rate_tok_per_min(), 6_000);
+        assert_eq!(state.token_stats_snapshot_with_live_rate().rate_tok_per_min, 6_000.0);
+    }
+
+    // 3. Watchdog pulse lifts rate when external AI client runs faster.
+    let wd_rate = state
+        .task_watchdog
+        .note_live_pulse(12_000)
+        .expect("watchdog pulse should produce live rate");
+    assert!(wd_rate > 6_000);
+    assert_eq!(state.combined_live_rate_tok_per_min(), wd_rate);
+    assert_eq!(
+        state.token_stats_snapshot_with_live_rate().rate_tok_per_min,
+        wd_rate as f64
+    );
+}

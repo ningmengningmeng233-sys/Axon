@@ -86,6 +86,17 @@ mod imp {
         pub fn env_shield(&self) -> &Arc<crate::env_shield::EnvShieldManager> {
             &self.env_shield
         }
+
+        pub(crate) fn webquota_live_rate_tok_per_min(&self) -> u64 {
+            self.webquota.live_rate_tok_per_min()
+        }
+
+        pub(crate) fn set_webquota_live_pulse_callback(
+            &self,
+            cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        ) {
+            self.webquota.usage_store().set_live_pulse_callback(cb);
+        }
     }
 }
 
@@ -126,6 +137,16 @@ mod imp {
         pub(crate) async fn stop_watchdogs(&self) {}
 
         pub(crate) async fn shutdown_services(&self) {}
+
+        pub(crate) fn webquota_live_rate_tok_per_min(&self) -> u64 {
+            0
+        }
+
+        pub(crate) fn set_webquota_live_pulse_callback(
+            &self,
+            _cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        ) {
+        }
     }
 }
 

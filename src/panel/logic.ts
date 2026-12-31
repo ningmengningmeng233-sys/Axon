@@ -620,3 +620,86 @@ export function shouldShowUpdateBanner(
   if (!latest) return false;
   return dismissedVersion?.trim() !== latest;
 }
+
+export const LIVE_PULSE_DECAY_MS = 25_000;
+export const SNAPSHOT_RATE_DECAY_MS = 60_000;
+
+export interface HeroRateDisplay {
+  mode: 'live' | 'avg' | 'idle';
+  label: string;
+  text: string;
+  title: string;
+  liveRate: number;
+}
+
+export function resolveHeroRateDisplay(params: {
+  snapshotRate: number;
+  snapshotAtMs?: number;
+  livePulseRate: number;
+  livePulseAtMs: number;
+  nowMs: number;
+  period: UsagePeriodKey;
+  totalTokens: number;
+  activeDays: number;
+  nowDate?: Date;
+}): HeroRateDisplay {
+  const snapAt = params.snapshotAtMs ?? 0;
+  const snapFresh =
+    Number.isFinite(params.snapshotRate) &&
+    params.snapshotRate > 0 &&
+    (snapAt <= 0 || params.nowMs - snapAt <= SNAPSHOT_RATE_DECAY_MS);
+  const snapRate = snapFresh ? Math.round(params.snapshotRate) : 0;
+
+  const pulseFresh =
+    Number.isFinite(params.livePulseRate) &&
+    params.livePulseRate > 0 &&
+    params.livePulseAtMs > 0 &&
+    params.nowMs - params.livePulseAtMs <= LIVE_PULSE_DECAY_MS;
+  const pulseRate = pulseFresh ? Math.round(params.livePulseRate) : 0;
+
+  const liveRate = Math.max(snapRate, pulseRate);
+  if (liveRate > 0) {
+    return {
+      mode: 'live',
+      label: '当前速率',
+      text: `${formatCompactTokens(liveRate)} 字/分`,
+      title: '实时输出速率（合并智枢 MCP、本机 AI 客户端与网页中继）',
+      liveRate,
+    };
+  }
+
+  const totalTokens = Number.isFinite(params.totalTokens) && params.totalTokens > 0
+    ? params.totalTokens
+    : 0;
+  if (totalTokens > 0) {
+    if (params.period === 'today') {
+      const d = params.nowDate ?? new Date(params.nowMs);
+      const elapsedMin = Math.max(1, d.getHours() * 60 + d.getMinutes() + (d.getSeconds() >= 30 ? 1 : 0));
+      const avg = Math.round(totalTokens / elapsedMin);
+      return {
+        mode: 'avg',
+        label: '今日均速',
+        text: avg > 0 ? `${formatCompactTokens(avg)} 字/分` : '<1 字/分',
+        title: '当前暂无实时流式输出，展示今日平均速率；有活跃调用时自动切回实时速率',
+        liveRate: 0,
+      };
+    }
+    const activeDays = Math.max(1, Math.round(params.activeDays || 0));
+    const avg = Math.round(totalTokens / (activeDays * 1440));
+    return {
+      mode: 'avg',
+      label: '周期均速',
+      text: avg > 0 ? `${formatCompactTokens(avg)} 字/分` : '<1 字/分',
+      title: '当前暂无实时流式输出，展示本周期活跃日均速；有活跃调用时自动切回实时速率',
+      liveRate: 0,
+    };
+  }
+
+  return {
+    mode: 'idle',
+    label: '当前速率',
+    text: '空闲',
+    title: '当前暂无活跃输出',
+    liveRate: 0,
+  };
+}

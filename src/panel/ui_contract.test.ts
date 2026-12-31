@@ -5646,3 +5646,105 @@ test('v2.4.1 discoverability contracts: DreamSkin entry, add-plan shortcut, foot
     }
   });
 });
+
+test('overview hero rate: merges live pulse & snapshot, decays cleanly, and falls back to truthful avg rate', async () => {
+  const { LIVE_PULSE_DECAY_MS, SNAPSHOT_RATE_DECAY_MS, resolveHeroRateDisplay } = await import('./logic.ts');
+  const { ensureLocaleLoaded, translateText } = await import('../shared/i18n/index.ts');
+  const nowMs = Date.UTC(2026, 11, 31, 6, 0, 0);
+  const localNoon = new Date(2026, 11, 31, 12, 0, 0); // 720 min elapsed today
+
+  // 1. Active live pulse overrides smaller snapshot rate
+  const live = resolveHeroRateDisplay({
+    snapshotRate: 1_800,
+    snapshotAtMs: nowMs - 2_000,
+    livePulseRate: 12_400,
+    livePulseAtMs: nowMs - 3_000,
+    nowMs,
+    period: 'today',
+    totalTokens: 500_000,
+    activeDays: 1,
+    nowDate: localNoon,
+  });
+  assert.equal(live.mode, 'live');
+  assert.equal(live.label, '当前速率');
+  assert.equal(live.text, '12.4K 字/分');
+  assert.equal(live.liveRate, 12_400);
+
+  // 2. Expired pulse (>25s) + expired snapshot (>60s) falls back to 今日均速 when today has usage
+  const avgToday = resolveHeroRateDisplay({
+    snapshotRate: 1_800,
+    snapshotAtMs: nowMs - SNAPSHOT_RATE_DECAY_MS - 1_000,
+    livePulseRate: 12_400,
+    livePulseAtMs: nowMs - LIVE_PULSE_DECAY_MS - 1_000,
+    nowMs,
+    period: 'today',
+    totalTokens: 720_000,
+    activeDays: 1,
+    nowDate: localNoon,
+  });
+  assert.equal(avgToday.mode, 'avg');
+  assert.equal(avgToday.label, '今日均速');
+  assert.equal(avgToday.text, '1K 字/分');
+  assert.equal(avgToday.liveRate, 0);
+
+  // 3. Very small positive usage shows <1 字/分 instead of 0 字/分
+  const tiny = resolveHeroRateDisplay({
+    snapshotRate: 0,
+    snapshotAtMs: nowMs,
+    livePulseRate: 0,
+    livePulseAtMs: 0,
+    nowMs,
+    period: 'today',
+    totalTokens: 5,
+    activeDays: 1,
+    nowDate: localNoon,
+  });
+  assert.equal(tiny.mode, 'avg');
+  assert.equal(tiny.text, '<1 字/分');
+
+  // 4. Multi-day period falls back to 周期均速 over active days
+  const avgPeriod = resolveHeroRateDisplay({
+    snapshotRate: 0,
+    snapshotAtMs: nowMs,
+    livePulseRate: 0,
+    livePulseAtMs: 0,
+    nowMs,
+    period: 'last7d',
+    totalTokens: 4_320_000, // 3 active days * 1440 min = 4320 min -> 1K tok/min
+    activeDays: 3,
+    nowDate: localNoon,
+  });
+  assert.equal(avgPeriod.mode, 'avg');
+  assert.equal(avgPeriod.label, '周期均速');
+  assert.equal(avgPeriod.text, '1K 字/分');
+
+  // 5. Zero tokens shows 空闲
+  const idle = resolveHeroRateDisplay({
+    snapshotRate: 0,
+    snapshotAtMs: nowMs,
+    livePulseRate: 0,
+    livePulseAtMs: 0,
+    nowMs,
+    period: 'today',
+    totalTokens: 0,
+    activeDays: 0,
+    nowDate: localNoon,
+  });
+  assert.equal(idle.mode, 'idle');
+  assert.equal(idle.label, '当前速率');
+  assert.equal(idle.text, '空闲');
+
+  // 6. DOM + main.ts wiring + zero-CJK English translations
+  const html = readFileSync(new URL('index.html', REPO_ROOT_URL), 'utf8');
+  assert.match(html, /id="hero-rate-label"/);
+  const mainSrc = readFileSync(new URL('src/panel/main.ts', REPO_ROOT_URL), 'utf8');
+  assert.match(mainSrc, /TAURI_EVENTS\.BALL_LIVE_PULSE/);
+
+  await ensureLocaleLoaded('en');
+  for (const item of [live, avgToday, tiny, avgPeriod, idle]) {
+    for (const s of [item.label, item.text, item.title]) {
+      const en = translateText(s, 'en');
+      assert.doesNotMatch(en, /[\u3400-\u9fff\uf900-\ufaff]/, `untranslated CJK in "${s}" -> "${en}"`);
+    }
+  }
+});

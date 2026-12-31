@@ -405,4 +405,25 @@ impl AppRuntimeState {
             TunnelKind::None => Box::new(LocalNoneProvider),
         }
     }
+
+    /// 合并三路实时输出速率（字/分）：
+    /// - 智枢 MCP 自身调用速率（60 秒滚动窗口）
+    /// - 网页额度中继速率（60 秒滚动窗口，仅 private-ext 启用）
+    /// - 本机 AI 客户端日志看门狗实时脉冲速率（25 秒衰减）
+    /// 采用 `(mcp + webquota).max(watchdog)` 防止本机客户端同时被网关与日志双计。
+    pub fn combined_live_rate_tok_per_min(&self) -> u64 {
+        let mcp_rate = self.token_stats.live_rate_tok_per_min();
+        let wq_rate = self.ext.webquota_live_rate_tok_per_min();
+        let wd_rate = self.task_watchdog.live_rate_tok_per_min();
+        mcp_rate.saturating_add(wq_rate).max(wd_rate)
+    }
+
+    pub fn token_stats_snapshot_with_live_rate(&self) -> crate::token_stats::TokenStatsSnapshot {
+        let mut snap = self.token_stats.snapshot();
+        let mcp_rate = snap.rate_tok_per_min.round().max(0.0) as u64;
+        let wq_rate = self.ext.webquota_live_rate_tok_per_min();
+        let wd_rate = self.task_watchdog.live_rate_tok_per_min();
+        snap.rate_tok_per_min = mcp_rate.saturating_add(wq_rate).max(wd_rate) as f64;
+        snap
+    }
 }

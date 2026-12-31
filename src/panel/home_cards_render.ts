@@ -28,7 +28,7 @@ import {
   togglePressed,
 } from '../shared/format.ts';
 import { createBrandIconElement } from '../shared/brand_icons.ts';
-import { buildHeatmapModel, formatHeroTokens } from './logic.ts';
+import { buildHeatmapModel, formatHeroTokens, resolveHeroRateDisplay } from './logic.ts';
 import {
   buttonById,
   mkBtn,
@@ -225,7 +225,24 @@ export function createHomeCardsRenderer(
         : 0;
     const savedTokens = monSnap.kpis.axon_saved_tokens || (mcpScope?.saved_tokens ?? 0);
     const mcpCalls = monSnap.kpis.axon_calls || (mcpScope?.call_count ?? 0);
-    const rate = Math.round(s.tok?.rate_tok_per_min ?? 0);
+    const todayStats = monSnap.periods.today;
+    const cmp = computePeriodComparison(
+      monSnap.daily_history,
+      curPer,
+      todayStats?.total_tokens ?? 0,
+      todayStats?.cost_usd ?? 0,
+      localTodayKey(),
+    );
+    const rateInfo = resolveHeroRateDisplay({
+      snapshotRate: s.tok?.rate_tok_per_min ?? 0,
+      snapshotAtMs: s.tokAtMs,
+      livePulseRate: s.livePulseRate,
+      livePulseAtMs: s.livePulseAtMs,
+      nowMs: Date.now(),
+      period: curPer,
+      totalTokens,
+      activeDays: cmp.activeDays,
+    });
 
     const refreshBtn = buttonById('btn-refresh-monitor');
     if (refreshBtn) refreshBtn.disabled = monSnap.loading;
@@ -298,14 +315,6 @@ export function createHomeCardsRenderer(
 
       const deltaBtn = buttonById('hero-delta-badge');
       if (deltaBtn) {
-        const todayStats = monSnap.periods.today;
-        const cmp = computePeriodComparison(
-          monSnap.daily_history,
-          curPer,
-          todayStats?.total_tokens ?? 0,
-          todayStats?.cost_usd ?? 0,
-          localTodayKey(),
-        );
         if (curPer === 'all') {
           deltaBtn.hidden = cmp.activeDays <= 0;
           deltaBtn.className = 'delta-badge is-neutral';
@@ -321,11 +330,18 @@ export function createHomeCardsRenderer(
       }
       const rateSourceText = monSnap.rate_source === 'live' ? '实时汇率' : monSnap.rate_source === 'cached' ? '缓存汇率' : '参考汇率';
       setTxt('hero-rate-badge', curCur === 'CNY' ? `${rateSourceText} 1$=${monSnap.usd_to_cny.toFixed(2)}¥` : 'USD 计价');
-      const rateColor = getRateHeatColor(rate, document.documentElement.dataset.theme === 'light');
+      const isLight = document.documentElement.dataset.theme === 'light';
+      setTxt('hero-rate-label', rateInfo.label);
       const heroRateEl = byId('hero-rate');
       if (heroRateEl) {
-        heroRateEl.textContent = `${formatCompactTokens(rate)} 字/分`;
-        heroRateEl.style.color = rate > 0 ? rateColor : '';
+        heroRateEl.textContent = rateInfo.text;
+        heroRateEl.title = rateInfo.title;
+        heroRateEl.style.color =
+          rateInfo.mode === 'live'
+            ? getRateHeatColor(rateInfo.liveRate, isLight)
+            : rateInfo.mode === 'idle'
+              ? 'var(--muted)'
+              : '';
       }
       const savedBadge = byId('etag-saved-badge');
       if (savedBadge) {
@@ -345,9 +361,12 @@ export function createHomeCardsRenderer(
 
     const tr = byId('title-rate');
     if (tr) {
-      tr.hidden = rate <= 0;
-      tr.textContent = `${formatCompactTokens(rate)}/分`;
-      tr.style.color = rate > 0 ? getRateHeatColor(rate, document.documentElement.dataset.theme === 'light') : '';
+      tr.hidden = rateInfo.liveRate <= 0;
+      tr.textContent = `${formatCompactTokens(rateInfo.liveRate)}/分`;
+      tr.style.color =
+        rateInfo.liveRate > 0
+          ? getRateHeatColor(rateInfo.liveRate, document.documentElement.dataset.theme === 'light')
+          : '';
     }
 
     syncCurrencyToggle();

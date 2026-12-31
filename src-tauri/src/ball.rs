@@ -337,8 +337,7 @@ pub fn build_ball_menu_state_from_tunnel(
     };
     let tunnel_running = phase == "Online" && active_mcp_ep.is_some();
     let mon = state.monitor.get_snapshot();
-    let lb_rate = state.token_stats.snapshot().rate_tok_per_min.round().max(0.0) as u64;
-    let wd_rate = state.task_watchdog.live_rate_tok_per_min();
+    let live_rate_tok_per_min = state.combined_live_rate_tok_per_min();
     let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
     let today = mon.periods.get("today");
     let last7d_total = mon.periods.get("last7d").map(|p| p.total_tokens).unwrap_or(0);
@@ -382,7 +381,7 @@ pub fn build_ball_menu_state_from_tunnel(
             crate::config::CurrencyCode::USD => "USD".to_string(),
             crate::config::CurrencyCode::CNY => "CNY".to_string(),
         },
-        live_rate_tok_per_min: lb_rate.max(wd_rate),
+        live_rate_tok_per_min,
         ball_menu_shortcuts: shortcuts,
         service_lights,
         last_dropped_file,

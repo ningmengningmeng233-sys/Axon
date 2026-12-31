@@ -45,7 +45,12 @@ fn wire_unauthorized_alert(handle: &AppHandle, state: &Arc<AppRuntimeState>) {
 
 fn wire_token_stats(handle: &AppHandle, state: &Arc<AppRuntimeState>) {
     let app_tok = handle.clone();
-    state.token_stats.set_update_callback(Arc::new(move |snap| {
+    let st_tok = Arc::clone(state);
+    state.token_stats.set_update_callback(Arc::new(move |mut snap| {
+        let mcp_rate = snap.rate_tok_per_min.round().max(0.0) as u64;
+        let wq_rate = st_tok.ext.webquota_live_rate_tok_per_min();
+        let wd_rate = st_tok.task_watchdog.live_rate_tok_per_min();
+        snap.rate_tok_per_min = mcp_rate.saturating_add(wq_rate).max(wd_rate) as f64;
         let _ = app_tok.emit(EVENT_TOKEN_STATS, snap);
     }));
     Arc::clone(&state.token_stats).spawn_flush_loop();
@@ -66,6 +71,26 @@ fn wire_activity_and_watchdog(
             .record_mcp_activity(st_act.jobs.active_job_count(&ws_id), &ev.tool);
     }));
 
+    let app_wq_pulse = handle.clone();
+    let st_wq_pulse = Arc::clone(state);
+    state
+        .ext
+        .set_webquota_live_pulse_callback(Arc::new(move |delta_tokens, wq_rate| {
+            let combined = st_wq_pulse
+                .token_stats
+                .live_rate_tok_per_min()
+                .saturating_add(wq_rate)
+                .max(st_wq_pulse.task_watchdog.live_rate_tok_per_min());
+            let _ = app_wq_pulse.emit(
+                EVENT_BALL_LIVE_PULSE,
+                crate::monitor::task_watchdog::LiveTrafficPulse {
+                    tool_id: "webquota".to_string(),
+                    delta_tokens,
+                    est_rate_tok_per_min: combined,
+                },
+            );
+        }));
+
     let app_wd = handle.clone();
     let app_pulse = handle.clone();
     let st_pulse = Arc::clone(state);
@@ -76,7 +101,10 @@ fn wire_activity_and_watchdog(
             let _ = app_wd.emit(EVENT_TASK_COMPLETED, ev.clone());
             emit_ball_progress_owned(&app_wd, ev.summary.clone(), "done", 4200);
         },
-        move |pulse| {
+        move |mut pulse| {
+            pulse.est_rate_tok_per_min = pulse
+                .est_rate_tok_per_min
+                .max(st_pulse.combined_live_rate_tok_per_min());
             let _ = app_pulse.emit(EVENT_BALL_LIVE_PULSE, pulse);
             if *stop_pulse.borrow() {
                 return;

@@ -326,7 +326,12 @@ pub fn is_foreground_matching_tool(tool_id: &str, fg: Option<&(String, String)>)
         return false;
     };
     match tool_id {
-        "antigravity" => exe.contains("antigravity") || title.contains("antigravity"),
+        "antigravity" => {
+            exe.contains("antigravity")
+                || title.contains("antigravity")
+                || exe.contains("agy")
+                || title.contains("agy lab")
+        }
         "zcode" => exe.contains("zcode") || title.contains("zcode"),
         "claude" => {
             exe.contains("claude")
@@ -423,7 +428,7 @@ impl TaskWatchdog {
         }
     }
 
-    fn note_live_pulse(&self, delta_tokens: u64) -> Option<u64> {
+    pub(crate) fn note_live_pulse(&self, delta_tokens: u64) -> Option<u64> {
         let now = now_unix_ms();
         let prev = self.last_pulse_ms.load(Ordering::Relaxed);
         if now.saturating_sub(prev) < 600 {
@@ -554,24 +559,47 @@ fn resolve_watchdog_home_dir() -> Option<PathBuf> {
     )
 }
 
-#[cfg(windows)]
-fn discover_watch_roots() -> Vec<(&'static str, PathBuf)> {
-    let mut out = Vec::new();
-    if let Some(home) = resolve_watchdog_home_dir() {
-        let candidates: [(&'static str, PathBuf); 5] = [
+#[cfg(any(windows, test))]
+fn discover_watch_roots_in(
+    home: Option<PathBuf>,
+    roaming: Option<PathBuf>,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut out: Vec<(&'static str, PathBuf)> = Vec::new();
+    let mut push_if_dir = |id: &'static str, p: PathBuf| {
+        if p.is_dir() && !out.iter().any(|(_, existing)| existing == &p) {
+            out.push((id, p));
+        }
+    };
+    if let Some(home) = home {
+        let candidates: [(&'static str, PathBuf); 7] = [
             ("claude", home.join(".claude").join("projects")),
             ("antigravity", home.join(".gemini").join("antigravity").join("brain")),
+            ("antigravity", home.join(".gemini").join("antigravity-ide").join("brain")),
+            ("antigravity", home.join(".gemini").join("antigravity-cli").join("brain")),
             ("commandcode", home.join(".commandcode")),
             ("codex", home.join(".codex").join("sessions")),
             ("zcode", home.join(".zcode")),
         ];
         for (id, p) in candidates {
-            if p.is_dir() {
-                out.push((id, p));
-            }
+            push_if_dir(id, p);
         }
     }
+    if let Some(roaming) = roaming {
+        push_if_dir(
+            "antigravity",
+            roaming.join("AGY Lab").join("gemini").join("agy-lab").join("brain"),
+        );
+    }
     out
+}
+
+#[cfg(windows)]
+fn discover_watch_roots() -> Vec<(&'static str, PathBuf)> {
+    let roaming = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir);
+    discover_watch_roots_in(resolve_watchdog_home_dir(), roaming)
 }
 
 #[cfg(windows)]
@@ -784,5 +812,24 @@ mod tests {
             resolve_watchdog_home_dir_with(None, Some(OsStr::new("")), fb.clone()),
             fb
         );
+    }
+
+    #[test]
+    fn discover_watch_roots_includes_agy_lab_roaming_brain() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let roaming = dir.path().join("roaming");
+        let agy_brain = roaming
+            .join("AGY Lab")
+            .join("gemini")
+            .join("agy-lab")
+            .join("brain");
+        let claude_projects = home.join(".claude").join("projects");
+        std::fs::create_dir_all(&agy_brain).unwrap();
+        std::fs::create_dir_all(&claude_projects).unwrap();
+
+        let roots = discover_watch_roots_in(Some(home), Some(roaming));
+        assert!(roots.iter().any(|(id, p)| *id == "antigravity" && p == &agy_brain));
+        assert!(roots.iter().any(|(id, p)| *id == "claude" && p == &claude_projects));
     }
 }

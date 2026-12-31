@@ -445,6 +445,22 @@ impl TokenStatsEngine {
         build_snapshot(&guard, stamp)
     }
 
+    pub fn live_rate_tok_per_min(&self) -> u64 {
+        let cutoff = crate::infra::time::now_unix_ms().saturating_sub(60_000);
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        while guard
+            .recent_events
+            .front()
+            .is_some_and(|(ts, _)| *ts < cutoff)
+        {
+            guard.recent_events.pop_front();
+        }
+        guard
+            .recent_events
+            .iter()
+            .fold(0u64, |acc, (_, t)| acc.saturating_add(*t))
+    }
+
     pub async fn wait_dirty(&self) {
         self.flush_notify.notified().await;
     }

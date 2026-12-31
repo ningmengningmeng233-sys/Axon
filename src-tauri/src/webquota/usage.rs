@@ -3,16 +3,19 @@ use crate::infra::time::now_unix_ms;
 use crate::monitor::ports::{DailyClientModelRecord, ExternalUsageSource};
 use crate::token_stats::current_local_stamp;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const FLUSH_THROTTLE: Duration = Duration::from_secs(5);
 const MAX_STORED_DAYS: usize = 370;
 const EVENT_RETENTION_MS: i64 = 7 * 24 * 3600 * 1000;
 const MAX_DEDUP_KEYS: usize = 8192;
+const LIVE_RATE_WINDOW_MS: u64 = 60_000;
+
+pub type WebQuotaLivePulseCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +99,7 @@ struct UsageInner {
     disk: UsageDisk,
     journal: UsageEventJournal,
     seen_set: HashSet<String>,
+    recent_events: VecDeque<(u64, u64)>,
     dirty: bool,
     journal_dirty: bool,
     last_flush: Option<Instant>,
@@ -106,6 +110,7 @@ pub struct WebQuotaUsageStore {
     path: Option<PathBuf>,
     events_path: Option<PathBuf>,
     inner: Mutex<UsageInner>,
+    on_live_pulse: RwLock<Option<WebQuotaLivePulseCallback>>,
 }
 
 impl WebQuotaUsageStore {
@@ -166,10 +171,12 @@ impl WebQuotaUsageStore {
                 disk,
                 journal,
                 seen_set,
+                recent_events: VecDeque::new(),
                 dirty: false,
                 journal_dirty: false,
                 last_flush: None,
             }),
+            on_live_pulse: RwLock::new(None),
         }
     }
 
@@ -189,6 +196,61 @@ impl WebQuotaUsageStore {
 
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    pub fn set_live_pulse_callback(&self, cb: WebQuotaLivePulseCallback) {
+        *self
+            .on_live_pulse
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(cb);
+    }
+
+    fn prune_recent_locked(recent: &mut VecDeque<(u64, u64)>, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(LIVE_RATE_WINDOW_MS);
+        while recent.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            recent.pop_front();
+        }
+    }
+
+    fn push_recent_rate_locked(
+        recent: &mut VecDeque<(u64, u64)>,
+        now_ms: u64,
+        delta_tokens: u64,
+    ) -> u64 {
+        Self::prune_recent_locked(recent, now_ms);
+        if delta_tokens > 0 {
+            recent.push_back((now_ms, delta_tokens));
+        }
+        recent
+            .iter()
+            .fold(0u64, |acc, (_, tok)| acc.saturating_add(*tok))
+    }
+
+    fn emit_live_pulse(&self, delta_tokens: u64, est_rate: u64) {
+        if delta_tokens == 0 || est_rate == 0 {
+            return;
+        }
+        let cb_opt = self
+            .on_live_pulse
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(cb) = cb_opt {
+            cb(delta_tokens, est_rate);
+        }
+    }
+
+    pub fn live_rate_tok_per_min(&self) -> u64 {
+        self.live_rate_at_ms(now_unix_ms())
+    }
+
+    pub(crate) fn live_rate_at_ms(&self, now_ms: u64) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_recent_locked(&mut guard.recent_events, now_ms);
+        guard
+            .recent_events
+            .iter()
+            .fold(0u64, |acc, (_, tok)| acc.saturating_add(*tok))
     }
 
     pub fn record(&self, model: &str, prompt_tokens: u64, completion_tokens: u64) {
@@ -212,7 +274,9 @@ impl WebQuotaUsageStore {
             }
         };
         let now_ms = now_utc_ms();
-        {
+        let delta_tokens = prompt_tokens.saturating_add(completion_tokens);
+        let is_today = date == current_local_stamp().date;
+        let pulse_rate = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let day_map = guard.disk.days.entry(date.to_string()).or_default();
             let entry = day_map.entry(model_key.clone()).or_default();
@@ -251,6 +315,15 @@ impl WebQuotaUsageStore {
                 inner.journal_dirty = true;
             }
             guard.dirty = true;
+            if is_today && delta_tokens > 0 {
+                let now_u64 = now_ms.max(0) as u64;
+                Self::push_recent_rate_locked(&mut guard.recent_events, now_u64, delta_tokens)
+            } else {
+                0
+            }
+        };
+        if pulse_rate > 0 {
+            self.emit_live_pulse(delta_tokens, pulse_rate);
         }
         let _ = self.flush_if_due();
     }
@@ -363,6 +436,22 @@ impl WebQuotaUsageStore {
                     guard.last_flush = Some(Instant::now());
                 }
             }
+        }
+        let delta_tokens = event.input_tokens.saturating_add(event.output_tokens);
+        let pulse_rate = if also_daily_tokens && event.success && delta_tokens > 0 {
+            let now_u64 = now_unix_ms();
+            let ev_u64 = event.event_time_ms.max(0) as u64;
+            if now_u64.saturating_sub(ev_u64) <= LIVE_RATE_WINDOW_MS {
+                Self::push_recent_rate_locked(&mut guard.recent_events, ev_u64, delta_tokens)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        drop(guard);
+        if pulse_rate > 0 {
+            self.emit_live_pulse(delta_tokens, pulse_rate);
         }
         Ok(true)
     }
@@ -627,5 +716,39 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].client_id, "webquota");
         assert_eq!(recs[0].total_tokens, 1500);
+    }
+
+    #[test]
+    fn usage_store_tracks_rolling_live_rate_and_pulse_callback() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let store = WebQuotaUsageStore::load_or_init(None);
+        let last_delta = Arc::new(AtomicU64::new(0));
+        let last_rate = Arc::new(AtomicU64::new(0));
+        let d_clone = Arc::clone(&last_delta);
+        let r_clone = Arc::clone(&last_rate);
+        store.set_live_pulse_callback(Arc::new(move |delta, rate| {
+            d_clone.store(delta, Ordering::SeqCst);
+            r_clone.store(rate, Ordering::SeqCst);
+        }));
+
+        assert_eq!(store.live_rate_tok_per_min(), 0);
+        store.record("gemini-4-neon", 1200, 800);
+        assert_eq!(store.live_rate_tok_per_min(), 2000);
+        assert_eq!(last_delta.load(Ordering::SeqCst), 2000);
+        assert_eq!(last_rate.load(Ordering::SeqCst), 2000);
+
+        store.record("gemini-4-neon", 600, 400);
+        assert_eq!(store.live_rate_tok_per_min(), 3000);
+        assert_eq!(last_delta.load(Ordering::SeqCst), 1000);
+        assert_eq!(last_rate.load(Ordering::SeqCst), 3000);
+
+        // Historical dates must not pollute live rate.
+        store.record_for_date("2025-01-01", "gemini-4-neon", 9000, 1000);
+        assert_eq!(store.live_rate_tok_per_min(), 3000);
+
+        // Entries older than 60s expire cleanly.
+        let future_ms = now_unix_ms().saturating_add(LIVE_RATE_WINDOW_MS + 1000);
+        assert_eq!(store.live_rate_at_ms(future_ms), 0);
     }
 }

@@ -45,6 +45,7 @@ import {
 } from './ctx.ts';
 import { initAppearanceCtrl } from './appearance_ctrl.ts';
 import { initHomeCards } from './home_cards.ts';
+import { LIVE_PULSE_DECAY_MS, SNAPSHOT_RATE_DECAY_MS } from './logic.ts';
 import { initBridgeCtrl } from './bridge_ctrl.ts';
 import { initSubviewRouter } from './subview_router.ts';
 import { initSettingsCtrl } from './settings_ctrl.ts';
@@ -65,6 +66,7 @@ function initPanelUi(): void {
   let tunnelRefreshTimer: number | null = null;
   let activityRefreshTimer: number | null = null;
   let dayRolloverTimer: number | null = null;
+  let liveRateDecayTimer: number | null = null;
   let stateReqSeq = 0;
   let reauthNoticed = false;
 
@@ -198,6 +200,26 @@ function initPanelUi(): void {
     }, 350);
   };
 
+  const scheduleLiveRateDecay = (delayMs: number) => {
+    if (liveRateDecayTimer !== null) window.clearTimeout(liveRateDecayTimer);
+    liveRateDecayTimer = window.setTimeout(() => {
+      liveRateDecayTimer = null;
+      if (document.hidden) { dirtyToken = true; return; }
+      homeCtrl.renderOver();
+    }, delayMs);
+  };
+
+  const applyTokenStats = (stats: TokenStatsSnapshot, renderHeatmap: boolean) => {
+    s.tok = stats;
+    s.tokAtMs = Date.now();
+    if ((stats?.rate_tok_per_min ?? 0) > 0) {
+      scheduleLiveRateDecay(SNAPSHOT_RATE_DECAY_MS + 1_000);
+    }
+    if (document.hidden) { dirtyToken = true; return; }
+    homeCtrl.renderOver();
+    if (renderHeatmap) homeCtrl.renderHeat();
+  };
+
   trackUnlisten(listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => appearanceCtrl.syncSkinBtn()));
   trackUnlisten(listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, (ev) => {
     const snap = appStore.get();
@@ -222,11 +244,20 @@ function initPanelUi(): void {
     }
   }));
   trackUnlisten(listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (stats) => {
-    s.tok = stats;
-    if (document.hidden) { dirtyToken = true; return; }
-    homeCtrl.renderOver();
-    homeCtrl.renderHeat();
+    applyTokenStats(stats, true);
   }));
+  trackUnlisten(listenEvent<{ tool_id?: string; delta_tokens?: number; est_rate_tok_per_min?: number }>(
+    TAURI_EVENTS.BALL_LIVE_PULSE,
+    (pulse) => {
+      const rate = Number(pulse?.est_rate_tok_per_min ?? 0);
+      if (!Number.isFinite(rate) || rate <= 0) return;
+      s.livePulseRate = Math.round(rate);
+      s.livePulseAtMs = Date.now();
+      scheduleLiveRateDecay(LIVE_PULSE_DECAY_MS + 500);
+      if (document.hidden) { dirtyToken = true; return; }
+      homeCtrl.renderOver();
+    },
+  ));
   trackUnlisten(listenEvent<RemoteConfigState>(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, (rc) => bridgeCtrl.applyRc(rc)));
   trackUnlisten(listenEvent<void>(TAURI_EVENTS.MCP_UNAUTHORIZED, () => {
     setHid('mcp-401-banner', false);
@@ -332,6 +363,7 @@ function initPanelUi(): void {
     if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
     if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
     if (dayRolloverTimer !== null) window.clearInterval(dayRolloverTimer);
+    if (liveRateDecayTimer !== null) window.clearTimeout(liveRateDecayTimer);
     for (const fn of unlisteners) {
       try { fn(); } catch {}
     }
@@ -353,7 +385,7 @@ function initPanelUi(): void {
       routerCtrl.refreshHub(),
       homeCtrl.refreshSess(),
       homeCtrl.loadCps(),
-      ipc.getTokenStats().then((stats) => { s.tok = stats; homeCtrl.renderOver(); homeCtrl.renderHeat(); }),
+      ipc.getTokenStats().then((stats) => applyTokenStats(stats, true)),
       ipc.getAutostart().then((en) => { if (optAutostart) optAutostart.checked = en; }),
       ipc.getRemoteConfigState().then((rc) => bridgeCtrl.applyRc(rc)),
     ]);
@@ -378,6 +410,7 @@ function initPanelUi(): void {
       }
       const hadDirtyState = dirtyState;
       flushDeferredPanelUpdates();
+      quiet(ipc.getTokenStats().then((stats) => applyTokenStats(stats, false)));
       const nowMs = Date.now();
       const nowKey = localTodayKey();
       if (nowKey !== lastRenderedDayKey || nowMs - lastVisibleRefreshMs >= 45_000) {

@@ -25,7 +25,7 @@ pub struct CustomApiPlanView {
 }
 
 pub fn get_token_stats(state: State<'_, Arc<AppRuntimeState>>) -> TokenStatsSnapshot {
-    state.token_stats.snapshot()
+    state.token_stats_snapshot_with_live_rate()
 }
 
 pub fn get_monitor_snapshot(state: State<'_, Arc<AppRuntimeState>>) -> MonitorSnapshot {
