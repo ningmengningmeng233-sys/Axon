@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feat/v2.6.0-rules-multi-instance
   workflow_dispatch:
     inputs:
       target_mode:
@@ -69,11 +70,15 @@ jobs:
           VITE_FUSION_TIER: "L3"
           VITE_ENABLE_B04: "1"
           VITE_ENABLE_P1: "1"
+          VITE_FEAT_RULES: "1"
+          VITE_FEAT_MULTI_INSTANCE: "1"
+          VITE_AXON_EDITION: "full"
         run: |
           pnpm exec tsc --noEmit
           npm test
           node --test scripts/scan_binary_privacy.test.mjs
           node scripts/check_version_ssot.mjs
+          node scripts/check_ipc_parity.mjs
           node gemini-extension/build_overlay.mjs --check
           node --test gemini-extension/tests/session_sync.test.mjs
           node gemini-extension/build.mjs
@@ -124,16 +129,21 @@ jobs:
         run: |
           cargo test --lib -- --test-threads=4
           cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 --lib -- --test-threads=4
-          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 --test skeleton_smoke --test security_path_guard_test --test security_cmd_guard_test --test security_approval_checkpoint_test --test platform_guard_test --test config_portable_test -- --test-threads=4
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1,agent-rules,multi-instance --lib -- --test-threads=4
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1,agent-rules,multi-instance --test v260_e2e_flows_test --test v260_security_and_edition_test --test skeleton_smoke --test security_path_guard_test --test security_cmd_guard_test --test security_approval_checkpoint_test --test platform_guard_test --test config_portable_test -- --test-threads=4
 
-      - name: Build macOS hardened release bundle
+      - name: Build macOS hardened release bundle (Full v2.6.0)
         env:
           TARGET_MODE: ${{ inputs.target_mode || 'universal' }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          AXON_BUILD_EDITION: "full"
           VITE_PUBLIC_DIST: "1"
           VITE_FUSION_TIER: "L3"
           VITE_ENABLE_B04: "1"
           VITE_ENABLE_P1: "1"
+          VITE_FEAT_RULES: "1"
+          VITE_FEAT_MULTI_INSTANCE: "1"
+          VITE_AXON_EDITION: "full"
         run: |
           CARGO_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           RUSTUP_DIR="${RUSTUP_HOME:-${HOME}/.rustup}"
@@ -146,7 +156,7 @@ jobs:
             x64)       TAURI_TARGET="x86_64-apple-darwin" ;;
             *) echo "Invalid TARGET_MODE=${TARGET_MODE}" >&2; exit 1 ;;
           esac
-          pnpm exec tauri build --target "${TAURI_TARGET}" --bundles app --config src-tauri/tauri.public.conf.json -- --no-default-features --features "custom-protocol,fusion-b04,fusion-p1,private-ext"
+          pnpm exec tauri build --target "${TAURI_TARGET}" --bundles app --config src-tauri/tauri.public.conf.json -- --no-default-features --features "custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance"
 
       - name: Package macOS DMG + ZIP + Gemini extension with ad-hoc signature & Gatekeeper helper
         env:

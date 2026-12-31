@@ -217,6 +217,13 @@ fn e2e_flow_2_create_instances_2_3_launch_and_sync_rules_only_to_2() {
     let mock_cli = {
         let p = mock_bin_dir.join("claude");
         fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
         p
     };
 

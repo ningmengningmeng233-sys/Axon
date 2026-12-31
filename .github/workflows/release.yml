@@ -17,13 +17,13 @@ jobs:
         include:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
-            args: "--target x86_64-pc-windows-msvc --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2"
+            args: "--target x86_64-pc-windows-msvc --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance -j 2"
           - platform: macos-latest
             target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2"
+            args: "--target aarch64-apple-darwin --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance -j 2"
           - platform: macos-latest
             target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2"
+            args: "--target x86_64-apple-darwin --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance -j 2"
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -58,11 +58,15 @@ jobs:
           VITE_FUSION_TIER: "L3"
           VITE_ENABLE_B04: "1"
           VITE_ENABLE_P1: "1"
+          VITE_FEAT_RULES: "1"
+          VITE_FEAT_MULTI_INSTANCE: "1"
+          VITE_AXON_EDITION: "full"
         run: |
           pnpm exec tsc --noEmit
           npm test
           node --test scripts/scan_binary_privacy.test.mjs
           node scripts/check_version_ssot.mjs
+          node scripts/check_ipc_parity.mjs
           node gemini-extension/build_overlay.mjs --check
           node gemini-extension/build.mjs
           node gemini-extension/test_frontend.mjs
@@ -108,10 +112,12 @@ jobs:
         shell: bash
         working-directory: src-tauri
         env:
+          AXON_TEST_FILE_KEYRING: "1"
           TAURI_CONFIG: '{"build":{"frontendDist":"../dist-public"}}'
         run: |
           cargo test -j 2 -- --test-threads=4
-          cargo test -j 2 --no-default-features --features private-ext,fusion-b04,fusion-p1 -- --test-threads=4
+          cargo test -j 2 --no-default-features --features private-ext,fusion-b04,fusion-p1 --lib -- --test-threads=4
+          cargo test -j 2 --no-default-features --features private-ext,fusion-b04,fusion-p1,agent-rules,multi-instance -- --test-threads=4
 
       - name: Configure dynamic --remap-path-prefix RUSTFLAGS
         shell: bash
@@ -122,16 +128,20 @@ jobs:
       - name: Build & verify sanitized binary before release upload
         shell: bash
         env:
+          AXON_BUILD_EDITION: "full"
           VITE_PUBLIC_DIST: "1"
           VITE_FUSION_TIER: "L3"
           VITE_ENABLE_B04: "1"
           VITE_ENABLE_P1: "1"
+          VITE_FEAT_RULES: "1"
+          VITE_FEAT_MULTI_INSTANCE: "1"
+          VITE_AXON_EDITION: "full"
         run: |
           BIN_EXT=""
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             BIN_EXT=".exe"
           fi
-          pnpm exec tauri build --config src-tauri/tauri.public.conf.json --no-bundle --target ${{ matrix.target }} -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2
+          pnpm exec tauri build --config src-tauri/tauri.public.conf.json --no-bundle --target ${{ matrix.target }} -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance -j 2
           node scripts/scan_binary_privacy.mjs "src-tauri/target/${{ matrix.target }}/release/Axon${BIN_EXT}"
 
       - name: Build and sign Tauri release artifacts (Ed25519)
@@ -140,14 +150,18 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AXON_BUILD_EDITION: "full"
           VITE_PUBLIC_DIST: "1"
           VITE_FUSION_TIER: "L3"
           VITE_ENABLE_B04: "1"
           VITE_ENABLE_P1: "1"
+          VITE_FEAT_RULES: "1"
+          VITE_FEAT_MULTI_INSTANCE: "1"
+          VITE_AXON_EDITION: "full"
         with:
           tagName: v__VERSION__
           releaseName: "智枢 Axon v__VERSION__"
-          releaseBody: "智枢 Axon v__VERSION__ 公开全能力脱敏版（Windows x64 与 macOS arm64/x64）。完整更新说明、8 卡工具箱清单、安装指引与 SHA-256 校验值请参阅 [docs/RELEASE-NOTES-v2.3.0.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RELEASE-NOTES-v2.3.0.md)。"
+          releaseBody: "智枢 Axon v__VERSION__ 公开全能力脱敏版（含规则与提示词中心、16 款 AI 客户端多开管理器与双轨防串版更新器）。完整交付报告、双版本区别与兼容性矩阵请参阅 [docs/v2.6/delivery-report.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/v2.6/delivery-report.md) 与 [docs/v2.6/compatibility-matrix.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/v2.6/compatibility-matrix.md)。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

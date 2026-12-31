@@ -71,6 +71,14 @@ echo "==> Verifying path scrubbing & anti-rip / private-gateway markers (ASCII +
 node "${ROOT_DIR}/scripts/scan_binary_privacy.mjs" "${MAIN_BIN}"
 echo "    PATH_SCRUB_OK=true"
 
+echo "==> Verifying embedded AXON_BUILD_EDITION marker (expected=full)"
+DETECTED_ED="$(node -e "const { pathToFileURL } = require('node:url'); import(pathToFileURL(process.argv[2]).href).then(m => console.log(m.detectBinaryEdition(process.argv[1]) || 'none'))" "${MAIN_BIN}" "${ROOT_DIR}/scripts/package_release.mjs")"
+echo "    DETECTED_EDITION=${DETECTED_ED}"
+if [[ "${DETECTED_ED}" != "full" ]]; then
+  echo "ERROR: macOS release binary edition mismatch: expected 'full', got '${DETECTED_ED}'" >&2
+  exit 1
+fi
+
 OUT_DIR="${ROOT_DIR}/release-dist-mac"
 STAGE_DIR="${OUT_DIR}/_stage"
 rm -rf "${OUT_DIR}"
@@ -165,11 +173,10 @@ cat > "${README_TXT}" << EOF
     先双击一次「智枢.app」，弹窗提示后点击「完成」（旧版系统点「取消」）-> 打开「系统设置」->「隐私与安全性」-> 滑到最下方找到拦截提示 -> 点「仍要打开」-> 再次弹窗确认点「仍要打开」（按提示输入开机密码即可）。
 
 【v${VERSION} 全能力脱敏版核心亮点】
-- 工具箱 8 大常用能力：本地网关、网页额度中继、环境隔离与沙盒、远程连接、模型校验与测速、任务完成提醒、变更历史与撤回、外观与访问规则。
-- 网页额度中继（WebQuota，内置媒体隐私清洗）：本地合规接入并统一调度网页端 AI 额度，内置本地离线媒体 EXIF / 隐写元数据清洗能力（独立网关按需下载，不塞入轻量安装包）。
-- 环境隔离与沙盒（EnvShield）：为各 AI 账号分配独立网络出口与隔离浏览器环境，降低多号串号与风控风险。
-- 4 大引擎中心：支持多类本地与云端 AI 引擎统一连接、状态巡检与快捷切换。
-- 6 款灵珠皮肤 + Lucian UI：2 倍超采样清透液态玻璃悬浮球与全新无依赖交互组件，支持原生界面缩放。
+- 规则与提示词中心（Rules Center）：宽窗统一管理 15 款主流 AI 客户端与自定义 .md/.txt/.mdc 规则，支持托管区块字节级保真同步与撤回、多文件 Diff 预演、三方冲突手动修复、30 份不可变历史快照与防丢稿保护。
+- AI 客户端多开管理器（Multi-Instance）：覆盖 VS Code/Cursor/ZCode/Claude Code/Codex/Gemini CLI/OpenCode 等 16 款适配模板与 macOS .command/.app 外部快启，支持目录防重合与实例专属规则联动（注：macOS 若目标客户端共用系统 Keychain，请先用测试账号验证账号隔离）。
+- 工具箱高频能力：本地网关、网页额度中继（内置媒体隐私清洗）、环境隔离与沙盒、远程连接、模型校验与测速、任务完成提醒、变更历史与撤回、外观与访问规则。
+- 4 大引擎中心 + 6 款灵珠皮肤 + Lucian UI：2 倍超采样清透液态玻璃悬浮球与双轨防串版更新器。
 
 【3 步上手核心功能】
 1. 启动后屏幕右上角会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」（支持 6 款灵珠皮肤与原生界面缩放），点击即可打开主面板。
