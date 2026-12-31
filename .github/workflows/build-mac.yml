@@ -127,10 +127,17 @@ jobs:
           AXON_TEST_FILE_KEYRING: "1"
           TAURI_CONFIG: '{"build":{"frontendDist":"../dist-public"}}'
         run: |
-          cargo test --lib -- --test-threads=4
-          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 --lib -- --test-threads=4
-          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1,agent-rules,multi-instance --lib -- --test-threads=4
-          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1,agent-rules,multi-instance --test v260_e2e_flows_test --test v260_security_and_edition_test --test skeleton_smoke --test security_path_guard_test --test security_cmd_guard_test --test security_approval_checkpoint_test --test platform_guard_test --test config_portable_test -- --test-threads=4
+          set -o pipefail
+          on_err() {
+            grep -E 'FAILED|panicked at|^error(\[|:)|assertion' /tmp/mac_cargo_test.log | tail -n 15 | while IFS= read -r line; do
+              echo "::error title=macOS Rust Test::${line}"
+            done
+          }
+          trap on_err ERR
+          cargo test --lib -- --test-threads=4 2>&1 | tee /tmp/mac_cargo_test.log
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 --lib -- --test-threads=4 2>&1 | tee /tmp/mac_cargo_test.log
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1,agent-rules,multi-instance --lib -- --test-threads=4 2>&1 | tee /tmp/mac_cargo_test.log
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1,agent-rules,multi-instance --test v260_e2e_flows_test --test v260_security_and_edition_test --test skeleton_smoke --test security_path_guard_test --test security_cmd_guard_test --test security_approval_checkpoint_test --test platform_guard_test --test config_portable_test -- --test-threads=4 2>&1 | tee /tmp/mac_cargo_test.log
 
       - name: Build macOS hardened release bundle (Full v2.6.0)
         env:
