@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyVersionSsot } from './check_version_ssot.mjs';
 
-const requiredPublicBuildArgsRe = /--config src-tauri\/tauri\.public\.conf\.json(?:\s+--no-bundle)?(?:\s+--target\s+\S+)?\s+--\s+(?:--locked\s+)?--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext"?(?:\s+-j\s+\d+)?/;
+const requiredPublicBuildArgsRe = /--config src-tauri\/tauri\.public\.conf\.json(?:\s+--no-bundle)?(?:\s+--target\s+\S+)?\s+--\s+(?:--locked\s+)?--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance"?(?:\s+-j\s+\d+)?/;
 const tauriBuildCmdRe = /(?:npx|pnpm\s+exec)\s+tauri\s+build/;
 
 function extractTauriPublicBuildSignature(cmdLine, label) {
@@ -120,7 +120,7 @@ export function verifyWorkflowContracts({ wf, macWf }) {
     {
       config: 'src-tauri/tauri.public.conf.json',
       noDefaultFeatures: true,
-      features: 'custom-protocol,fusion-b04,fusion-p1,private-ext',
+      features: 'custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance',
     },
     'release.yml pre-upload tauri build must use public config, --no-default-features, and exact public features',
   );
@@ -160,7 +160,7 @@ export function verifyWorkflowContracts({ wf, macWf }) {
   assert.ok(sawMacCargoTestStep, 'build-mac.yml must include a cargo test step');
   assert.match(
     macWf,
-    /(?:npx|pnpm\s+exec)\s+tauri\s+build[^\n]*--config src-tauri\/tauri\.public\.conf\.json\s+--\s+--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext"?/,
+    /(?:npx|pnpm\s+exec)\s+tauri\s+build[^\n]*--config src-tauri\/tauri\.public\.conf\.json\s+--\s+--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance"?/,
     'build-mac.yml tauri build must pass tauri.public.conf.json + --no-default-features + full public features',
   );
   assert.match(macWf, /VITE_PUBLIC_DIST:\s*"?1"?/, 'build-mac.yml must set VITE_PUBLIC_DIST: "1" for public frontend build');
