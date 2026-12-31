@@ -1,7 +1,7 @@
 # 智枢 Axon v2.6.0（AXON-260-ALL）实施交付与验证总报告
 
 - **结论**：**本轮开发完成，以下真机认证待补**（严格遵循裁决 8：不宣称“所有平台均验收通过”）。
-- **分支与版本**：本地分支 `feat/v2.6.0-rules-multi-instance`（基于 `v2.5.1 / d456bf7`），候选版本 `2.6.0`；**未推送远程、未打 Tag、未公开发布、未触碰线上更新源、未干扰用户运行中的 `Axon.exe`（PID `23028`）或真实主号配置**。
+- **分支与版本**：分支 `feat/v2.6.0-rules-multi-instance`（基于 `v2.5.1 / d456bf7`），候选版本 `2.6.0`；已获用户授权推送至 `origin/feat/v2.6.0-rules-multi-instance` 并完成 GitHub Actions `macos-15` 通用版云端编译、测试与打包（Run `52905092301`）；**未合并 `main`、未打 Release Tag、未公开发布、未触碰线上更新源、未干扰运行中的 `Axon.exe`（PID `23028`）或真实主号配置**。
 - **总体统计（共 20 项）**：
   - **已完整实现**：`20 / 20` 项（含规则与提示词中心、16 款客户端多开管理器、跨窗联动与草稿保护、双轨更新器与 Tier-3 分版门禁）。
   - **自动化/构建/截图完全通过**：`17 / 20` 项（含全部功能逻辑、安全门禁、E2E 双流程、全特性编译、A/B/C/D + Tier-3 体积实测、双渠道候选包、23 条隐私规则 + 金丝雀扫描、9 张深浅主题与 100%/150%/200% DPI 实机渲染截图）。
@@ -81,7 +81,10 @@
 | 精确 IPC 对齐（`check_ipc_parity.mjs`） | `156 / 156`（0 漂移） | `186 / 186`（0 漂移） | `186 / 186`（0 漂移） |
 | 自动更新轨道 | 仅匹配 `windows_x64_lite` | 仅匹配 `windows_x64_full` | 个人渠道 `full` |
 
-- **缺失平台说明**：macOS DMG / `.app` 未在本机构建（本机无 macOS 系统与 Apple 代码签名/构建工具链）。
+- **macOS 通用版云端候选包（GitHub Actions `macos-15` · Run `52905092301` · commit `fcf6643`）**：
+  - 产物名称：`axon-mac-dist`（Artifact ID `18306665458`，**`28,565,418 B`** / `27.24 MiB`，`sha256:a7646d491a6de13e5ebc18e089563adb8d88cf6a49709d7f17692f08a63c2671`）
+  - 内含：`智枢-v2.6.0-macOS通用版(M芯片+Intel)-安装包.dmg`、`智枢-v2.6.0-macOS通用版(M芯片+Intel)-便携压缩包.zip`、`智枢-网页桥扩展.zip`、`SHA256SUMS-mac.txt`（全量 Full v2.6.0 双模块、`lipo` 双架构 `arm64 + x86_64` 校验通过、`AXON_BUILD_EDITION=full` 标记核验通过、隐私扫描 0 泄漏、ad-hoc 深度签名校验通过；未做 Apple 商业公证，附一键解除 Gatekeeper 辅助脚本）。
+  - 下载页：`https://github.com/ningmengningmeng233-sys/Axon/actions/runs/52905092301`（注：云端实测过程中同步修复了 macOS `/var -> /private/var` 系统符号链与预设目录路径规范化问题，本地 Windows 候选包对应 commit `18f68e0`，Mac 通用包对应 commit `fcf6643`）。
 
 ### 3.4 安全回退办法
 
@@ -146,7 +149,7 @@
 
 ## 6. 剩余外部环境限制（待补真机认证）
 
-1. **macOS 编译、打包与实机运行**：当前主机为 Windows 11，无法运行 macOS 编译工具链、验证 `.command`/`.app` 外部入口或在 macOS 上实测 16 款客户端。
+1. **macOS 物理真机桌面交互与 Keychain 实测**：macOS 通用版（`arm64 + x86_64`）的编译、全套自动化测试、隐私扫描、ad-hoc 签名与 `.dmg`/`.zip` 打包已在 GitHub Actions `macos-15`（Run `52905092301`）100% 绿灯通过；物理 Mac 桌面端打开体验、`.command`/`.app` 外部启动与多客户端 Keychain 账号隔离留待 Mac 设备实机验证。
 2. **本机未安装的第三方客户端**：Cursor、Windsurf、Trae、Kiro、Chatbox（未安装），以及 Qoder、Cherry Studio（仅残留登记/缺主程序）；Codex 本机为受 ACL 保护的 MSIX 封装。
 3. **获准的双测试账号真机登录/退出/升级验证**：本轮严格遵守不碰真实主号红线，全部 16 款客户端的真实双账号登录隔离、退出一端与升级留待用户用测试号完成最后认证。
 4. **现网运行中 `Axon.exe` 单实例互斥实机切换**：因遵循严禁强退运行中用户程序（PID `23028`）红线，双进程实机并发切换留待用户在独立测试机或关闭日常版后手测。
