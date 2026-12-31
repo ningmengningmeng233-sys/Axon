@@ -391,19 +391,24 @@ pub fn handle_preset_action(
             })
         }
         PresetActionRequest::RemoveDir { dir_path } => {
-            let target_key = make_physical_key(Path::new(&dir_path));
+            let raw_key = make_physical_key(Path::new(&dir_path));
+            let canon_key = fs::canonicalize(Path::new(&dir_path))
+                .map(|p| make_physical_key(&p))
+                .unwrap_or_else(|_| raw_key.clone());
             let def_dir = default_prompts_dir(data_dir);
             let def_key = make_physical_key(
                 &fs::canonicalize(&def_dir).unwrap_or_else(|_| strip_verbatim_prefix(&def_dir)),
             );
-            if target_key == def_key {
+            if raw_key == def_key || canon_key == def_key {
                 return Err(AppError::Config(
                     "default prompts directory cannot be removed".into(),
                 ));
             }
             let mut cfg = load_preset_config(data_dir);
-            cfg.extra_dirs
-                .retain(|d| make_physical_key(Path::new(d)) != target_key);
+            cfg.extra_dirs.retain(|d| {
+                let dk = make_physical_key(Path::new(d));
+                dk != raw_key && dk != canon_key
+            });
             save_preset_config(data_dir, &cfg)?;
             let (dirs, presets) = list_presets(data_dir);
             Ok(PresetActionResponse {
@@ -550,15 +555,22 @@ pub fn handle_preset_action(
             let dest_dir = match dir_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 None => def_canon.clone(),
                 Some(raw_dir) => {
-                    let want_key = make_physical_key(Path::new(raw_dir));
-                    if want_key == make_physical_key(&def_canon) {
+                    let want_raw_key = make_physical_key(Path::new(raw_dir));
+                    let want_canon_key = fs::canonicalize(Path::new(raw_dir))
+                        .map(|p| make_physical_key(&p))
+                        .unwrap_or_else(|_| want_raw_key.clone());
+                    let def_key = make_physical_key(&def_canon);
+                    if want_raw_key == def_key || want_canon_key == def_key {
                         def_canon.clone()
                     } else {
                         let cfg = load_preset_config(data_dir);
                         let matched = cfg
                             .extra_dirs
                             .iter()
-                            .find(|d| make_physical_key(Path::new(d)) == want_key)
+                            .find(|d| {
+                                let dk = make_physical_key(Path::new(d));
+                                dk == want_raw_key || dk == want_canon_key
+                            })
                             .ok_or_else(|| {
                                 AppError::Security(
                                     "save_as directory must be default prompts dir or a registered preset dir".into(),
