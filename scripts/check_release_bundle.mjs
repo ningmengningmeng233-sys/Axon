@@ -315,6 +315,33 @@ assert.equal(
   pkg.version,
   `${distDirRel}/channel.json version mismatch: expected "${pkg.version}", got "${channelManifest.version}"`,
 );
+if (channelManifest.edition !== undefined) {
+  assert.ok(
+    channelManifest.edition === 'lite' || channelManifest.edition === 'full',
+    `${distDirRel}/channel.json edition must be "lite" or "full" (got "${channelManifest.edition}")`,
+  );
+  if (process.env.VITE_AXON_EDITION) {
+    assert.equal(
+      channelManifest.edition,
+      process.env.VITE_AXON_EDITION.trim().toLowerCase(),
+      `${distDirRel}/channel.json edition mismatch against VITE_AXON_EDITION`,
+    );
+  }
+}
+if (channelManifest.featAgentRules !== undefined) {
+  assert.equal(typeof channelManifest.featAgentRules, 'boolean', `${distDirRel}/channel.json featAgentRules must be boolean`);
+  if (process.env.VITE_FEAT_RULES !== undefined) {
+    const expectedRules = process.env.VITE_FEAT_RULES === '1' || process.env.VITE_FEAT_RULES === 'true';
+    assert.equal(channelManifest.featAgentRules, expectedRules, `${distDirRel}/channel.json featAgentRules mismatch against VITE_FEAT_RULES`);
+  }
+}
+if (channelManifest.featMultiInstance !== undefined) {
+  assert.equal(typeof channelManifest.featMultiInstance, 'boolean', `${distDirRel}/channel.json featMultiInstance must be boolean`);
+  if (process.env.VITE_FEAT_MULTI_INSTANCE !== undefined) {
+    const expectedMulti = process.env.VITE_FEAT_MULTI_INSTANCE === '1' || process.env.VITE_FEAT_MULTI_INSTANCE === 'true';
+    assert.equal(channelManifest.featMultiInstance, expectedMulti, `${distDirRel}/channel.json featMultiInstance mismatch against VITE_FEAT_MULTI_INSTANCE`);
+  }
+}
 
 // 5. Scan helper
 function scanFiles(dir, exts) {
@@ -473,6 +500,9 @@ for (const docFile of fusionDocs) {
 // 11. Emit ASSET_REPORT.json (outside dist/ so it never inflates embedded bundle)
 const assetReport = {
   channel: expectedChannel,
+  edition: channelManifest.edition ?? null,
+  featAgentRules: channelManifest.featAgentRules ?? null,
+  featMultiInstance: channelManifest.featMultiInstance ?? null,
   version: pkg.version,
   distDir: path.relative(root, distDir).replace(/\\/g, '/'),
   coreBytes: distBytes,

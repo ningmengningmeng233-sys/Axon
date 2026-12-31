@@ -36,6 +36,7 @@
         <button class="dash-tab" data-tab="projects" type="button" role="tab" aria-selected="false">项目</button>
         <button class="dash-tab" data-tab="fingerprint" type="button" role="tab" aria-selected="false">模型验真</button>
         <button class="dash-tab" data-tab="sessions" type="button" role="tab" aria-selected="false">远端会话与评估</button>
+        <button class="dash-tab" data-tab="rules" type="button" role="tab" aria-selected="false">规则中心</button>
       </nav>
 
       <div class="dash-header-actions">
@@ -386,6 +387,9 @@
           <div id="sessionDetailPane" class="dash-session-detail-pane"></div>
         </div>
       </section>
+
+      <!-- 7. 规则与提示词中心（按需懒加载，无统计也可打开） -->
+      <section id="rulesPane" class="dash-pane hidden" aria-label="规则与提示词中心"></section>
     </main>
   </div>
 

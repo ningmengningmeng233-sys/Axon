@@ -66,7 +66,16 @@ export const CH_META: ReadonlyArray<readonly [TunnelKind, string, string]> = [
   ['none', '本机', '仅本机使用'],
 ];
 
-export type ActivePanelView = 'home' | 'tools' | 'projects' | 'models' | 'trends' | 'sessions' | 'webquota' | 'toolbox';
+export type ActivePanelView =
+  | 'home'
+  | 'tools'
+  | 'projects'
+  | 'models'
+  | 'trends'
+  | 'sessions'
+  | 'webquota'
+  | 'multi-instance'
+  | 'toolbox';
 
 export const PANEL_VIEW_ORDER: readonly ActivePanelView[] = [
   'home',
@@ -76,6 +85,7 @@ export const PANEL_VIEW_ORDER: readonly ActivePanelView[] = [
   'trends',
   'sessions',
   'webquota',
+  'multi-instance',
   'toolbox',
 ];
 
@@ -87,6 +97,7 @@ export const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
   trends: '趋势',
   sessions: '记录',
   webquota: '网页额度',
+  'multi-instance': '多开管理',
   toolbox: '工具箱',
 };
 
@@ -538,6 +549,7 @@ export interface RouterCtrl {
   renderSub: () => void;
   goView: (view: ActivePanelView) => void;
   openDashboard: (tab?: DashboardTab, modelHint?: string) => void;
+  openAgentRules: (instanceId?: string | null, targetId?: string | null) => void;
   openHub: (tab?: HubTabId) => void;
   closeHub: () => void;
   isHubOpen: () => boolean;
@@ -563,6 +575,7 @@ const defaultRouterCtrl = (): RouterCtrl => ({
   renderSub: noop,
   goView: noop,
   openDashboard: noop,
+  openAgentRules: noop,
   openHub: noop,
   closeHub: noop,
   isHubOpen: () => false,

@@ -74,6 +74,14 @@ pub struct AppRuntimeState {
     pub(crate) native_control_port: Arc<AtomicU16>,
     pub(crate) native_control: AsyncMutex<Option<NativeControlHandle>>,
     pub(crate) ext: ext::StateExt,
+    #[cfg(feature = "agent-rules")]
+    pub agent_rules: Arc<crate::agent_rules::AgentRulesManager>,
+    #[cfg(feature = "agent-rules")]
+    pub(crate) active_rules_session_id: Mutex<Option<String>>,
+    #[cfg(feature = "agent-rules")]
+    pub(crate) pending_rules_close_req: Mutex<Option<String>>,
+    #[cfg(feature = "multi-instance")]
+    pub multi_instance: Arc<crate::multi_instance::MultiInstanceManager>,
     #[cfg(all(windows, feature = "fusion-p1"))]
     pub(crate) cage_coordinator: crate::monitor::cage::CageQueryCoordinator,
 }
@@ -188,6 +196,26 @@ impl AppRuntimeState {
         &self,
     ) -> &Arc<crate::mcp::tools::worktree_sandbox::WorktreeSandboxManager> {
         self.mcp_service.worktree_sandboxes()
+    }
+
+    #[cfg(feature = "agent-rules")]
+    pub fn sync_agent_rules_instance_mounts(&self) {
+        #[cfg(feature = "multi-instance")]
+        {
+            if let Ok(targets) = self.multi_instance.list_instance_rule_targets() {
+                let mounts = targets
+                    .into_iter()
+                    .map(|t| crate::agent_rules::registry::InstanceRuleMount {
+                        instance_id: t.instance_id,
+                        adapter_id: t.adapter_id,
+                        display_index: t.display_index,
+                        root_dir: t.rules_root_dir,
+                        rules_file_path: Some(t.rules_file_path),
+                    })
+                    .collect();
+                self.agent_rules.set_instance_mounts(mounts);
+            }
+        }
     }
 }
 

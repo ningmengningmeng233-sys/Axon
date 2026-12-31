@@ -1,5 +1,6 @@
-//! 绿色便携版自升级管理器（`UpdateManager`）、状态机与 IPC DTO。
+//! 绿色便携版双轨自升级管理器（`UpdateManager`）、状态机与 IPC DTO。
 
+pub mod edition;
 pub mod manifest;
 pub mod swap;
 
@@ -10,8 +11,9 @@ use crate::config::ProxyMode;
 use crate::log_vault::LogVault;
 use crate::remote_config::parse_semver_lenient;
 use crate::AppError;
+use edition::{current_edition_marker, BuildEdition, CURRENT_EDITION};
 use manifest::{
-    fetch_github_latest_release_from_urls, fetch_verified_manifest_from_urls,
+    fetch_github_latest_release_from_urls, fetch_verified_manifest_from_urls_for_edition,
     resolve_github_releases_urls, resolve_manifest_public_key, resolve_manifest_urls,
     ManifestError, VerifiedUpdateTarget, ALLOW_LOOPBACK_HTTP_DEFAULT,
     DEFAULT_GITHUB_RELEASES_PAGE_URL, UPDATE_MANIFEST_FETCH_TIMEOUT,
@@ -21,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::Duration;
 use swap::{
-    commit_portable_swap_with, download_verify_and_stage_asset, restore_old_backup,
-    spawn_post_exit_relaunch, startup_self_check_with, StartupCheckOutcome, SwapError,
-    UpdatePendingMarker, DEFAULT_DOWNLOAD_TIMEOUT,
+    cleanup_stale_update_artifacts, commit_portable_swap_with, download_verify_and_stage_asset,
+    restore_old_backup, spawn_post_exit_relaunch, startup_self_check_with, StartupCheckOutcome,
+    SwapError, UpdatePendingMarker, DEFAULT_DOWNLOAD_TIMEOUT,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -86,6 +88,7 @@ struct UpdateInner {
 pub struct UpdateManager {
     target_exe: Option<PathBuf>,
     current_version: String,
+    edition: BuildEdition,
     pubkey: [u8; 32],
     primary_url: String,
     fallback_url: String,
@@ -100,6 +103,7 @@ pub struct UpdateManager {
 
 impl UpdateManager {
     pub fn new_for_app(target_exe: Option<PathBuf>) -> Self {
+        let _ = current_edition_marker();
         let allow_loopback = ALLOW_LOOPBACK_HTTP_DEFAULT;
         let (primary_url, fallback_url) = resolve_manifest_urls(allow_loopback);
         let (github_api_primary_url, github_api_fallback_url) =
@@ -107,6 +111,7 @@ impl UpdateManager {
         let current_version = env!("CARGO_PKG_VERSION").to_string();
         Self {
             target_exe,
+            edition: CURRENT_EDITION,
             pubkey: resolve_manifest_public_key(),
             primary_url,
             fallback_url,
@@ -143,6 +148,7 @@ impl UpdateManager {
         Self {
             target_exe,
             current_version: current_version.to_string(),
+            edition: CURRENT_EDITION,
             pubkey,
             primary_url,
             fallback_url,
@@ -157,6 +163,12 @@ impl UpdateManager {
             }),
             op_lock: AsyncMutex::new(()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_edition(mut self, edition: BuildEdition) -> Self {
+        self.edition = edition;
+        self
     }
 
     #[cfg(test)]
@@ -204,7 +216,7 @@ impl UpdateManager {
         let Some(ref exe) = self.target_exe else {
             return StartupCheckOutcome::Clean;
         };
-        let outcome = startup_self_check_with(exe, &self.current_version, health_fn);
+        let outcome = startup_self_check_with(exe, &self.current_version, self.edition, health_fn);
         match &outcome {
             StartupCheckOutcome::Clean => {}
             StartupCheckOutcome::HealthyUpgraded {
@@ -307,17 +319,18 @@ impl UpdateManager {
 
         let urls = [self.primary_url.as_str(), self.fallback_url.as_str()];
         let now_unix = crate::infra::time::now_unix_secs();
-        let fetch_res = fetch_verified_manifest_from_urls(
+        let fetch_res = fetch_verified_manifest_from_urls_for_edition(
             &urls,
             proxy_mode,
             &self.pubkey,
             self.allow_loopback_http,
             self.fetch_timeout,
+            self.edition,
         )
         .await;
 
         let cur_ver = parse_semver_lenient(&self.current_version)
-            .unwrap_or_else(|_| semver::Version::new(2, 3, 0));
+            .unwrap_or_else(|_| semver::Version::new(2, 6, 0));
 
         match fetch_res {
             Ok(target) => {
@@ -332,8 +345,10 @@ impl UpdateManager {
                         inner.status.sha256 = Some(target.sha256.clone());
                         inner.status.progress_pct = None;
                         inner.status.error = None;
-                        inner.status.release_url =
-                            Some(DEFAULT_GITHUB_RELEASES_PAGE_URL.to_string());
+                        inner.status.release_url = target
+                            .release_url
+                            .clone()
+                            .or_else(|| Some(DEFAULT_GITHUB_RELEASES_PAGE_URL.to_string()));
                         if is_newer {
                             inner.status.state = UpdateStateKind::Available;
                             inner.status.can_auto_apply = true;
@@ -349,10 +364,22 @@ impl UpdateManager {
                 Ok(next)
             }
             Err(err) => {
-                // 安全红线：若签名校验失败或清单地址不安全，严禁降级到未签名 GitHub Releases！
-                let security_block =
-                    matches!(err, ManifestError::Signature(_) | ManifestError::InsecureUrl(_));
-                if !security_block
+                // 裁决 1 安全红线：遇到签名失败、链接不安全、缺本版资产、错版或 schema 不符时，
+                // 主动清理旧暂存与 `.update_pending.json`，绝不自动应用，且严禁降级到未签名 GitHub Releases！
+                let fail_closed_block = matches!(
+                    err,
+                    ManifestError::Signature(_)
+                        | ManifestError::InsecureUrl(_)
+                        | ManifestError::EditionMismatch(_)
+                        | ManifestError::UnsupportedPlatform(_)
+                        | ManifestError::InvalidSchema(_)
+                );
+                if fail_closed_block {
+                    if let Some(ref exe) = self.target_exe {
+                        cleanup_stale_update_artifacts(exe);
+                    }
+                }
+                if !fail_closed_block
                     && (!self.github_api_primary_url.trim().is_empty()
                         || !self.github_api_fallback_url.trim().is_empty())
                 {
@@ -395,22 +422,23 @@ impl UpdateManager {
                     }
                 }
 
-                if matches!(err, ManifestError::Signature(_)) {
+                if matches!(
+                    err,
+                    ManifestError::Signature(_) | ManifestError::EditionMismatch(_)
+                ) {
                     if let Some(lv) = log_vault {
-                        lv.emit_log(
-                            "WARN",
-                            "updater",
-                            "更新清单 Ed25519 签名校验失败，已拒绝该更新源",
-                        );
+                        lv.emit_log("WARN", "updater", &err.user_message());
                     }
                 }
                 if !manual {
-                    // 后台自动检查：5 秒超时或签名/网络失败时静默降级回 Idle，绝不接收未验签清单
+                    // 后台自动检查：5 秒超时或签名/版别/网络失败时静默降级回 Idle，清空可执行目标与暂存
                     let next = self.update_status(
                         |inner| {
                             inner.verified_target = None;
                             inner.status.state = UpdateStateKind::Idle;
                             inner.status.can_auto_apply = false;
+                            inner.status.download_url = None;
+                            inner.status.sha256 = None;
                             inner.status.error = None;
                             inner.status.progress_pct = None;
                             inner.status.last_checked_unix = Some(now_unix);
@@ -426,6 +454,8 @@ impl UpdateManager {
                         inner.verified_target = None;
                         inner.status.state = UpdateStateKind::Error;
                         inner.status.can_auto_apply = false;
+                        inner.status.download_url = None;
+                        inner.status.sha256 = None;
                         inner.status.error = Some(msg.clone());
                         inner.status.progress_pct = None;
                         inner.status.last_checked_unix = Some(now_unix);
@@ -433,8 +463,11 @@ impl UpdateManager {
                     &mut on_emit,
                 );
                 match err {
-                    ManifestError::Signature(_) | ManifestError::InsecureUrl(_) => {
-                        Err(AppError::Security(msg))
+                    ManifestError::Signature(_)
+                    | ManifestError::InsecureUrl(_)
+                    | ManifestError::EditionMismatch(_) => Err(AppError::Security(msg)),
+                    ManifestError::UnsupportedPlatform(_) | ManifestError::InvalidSchema(_) => {
+                        Err(AppError::Config(msg))
                     }
                     _ => Err(AppError::Io(msg)),
                 }
@@ -488,7 +521,27 @@ impl UpdateManager {
             .clone();
 
         let target = match cached_target {
-            Some(t) if t.version > cur_ver => t,
+            Some(t) if t.version > cur_ver && t.edition == self.edition => t,
+            Some(t) if t.edition != self.edition => {
+                cleanup_stale_update_artifacts(&exe_path);
+                let msg = format!(
+                    "缓存更新目标版别（{}）与当前安装版别（{}）不一致，已清理暂存并拒绝应用",
+                    t.edition, self.edition
+                );
+                self.update_status(
+                    |inner| {
+                        inner.verified_target = None;
+                        inner.status.state = UpdateStateKind::Error;
+                        inner.status.can_auto_apply = false;
+                        inner.status.download_url = None;
+                        inner.status.sha256 = None;
+                        inner.status.error = Some(msg.clone());
+                        inner.status.progress_pct = None;
+                    },
+                    &mut on_emit,
+                );
+                return Err(AppError::Security(msg));
+            }
             _ => {
                 self.update_status(
                     |inner| {
@@ -498,28 +551,36 @@ impl UpdateManager {
                     &mut on_emit,
                 );
                 let urls = [self.primary_url.as_str(), self.fallback_url.as_str()];
-                let fetched = fetch_verified_manifest_from_urls(
+                let fetched = fetch_verified_manifest_from_urls_for_edition(
                     &urls,
                     proxy_mode,
                     &self.pubkey,
                     self.allow_loopback_http,
                     self.fetch_timeout,
+                    self.edition,
                 )
                 .await
                 .map_err(|err| {
+                    cleanup_stale_update_artifacts(&exe_path);
                     let msg = err.user_message();
                     self.update_status(
                         |inner| {
                             inner.verified_target = None;
                             inner.status.state = UpdateStateKind::Error;
+                            inner.status.can_auto_apply = false;
+                            inner.status.download_url = None;
+                            inner.status.sha256 = None;
                             inner.status.error = Some(msg.clone());
                             inner.status.progress_pct = None;
                         },
                         &mut on_emit,
                     );
                     match err {
-                        ManifestError::Signature(_) | ManifestError::InsecureUrl(_) => {
-                            AppError::Security(msg)
+                        ManifestError::Signature(_)
+                        | ManifestError::InsecureUrl(_)
+                        | ManifestError::EditionMismatch(_) => AppError::Security(msg),
+                        ManifestError::UnsupportedPlatform(_) | ManifestError::InvalidSchema(_) => {
+                            AppError::Config(msg)
                         }
                         _ => AppError::Io(msg),
                     }
@@ -531,6 +592,7 @@ impl UpdateManager {
                             inner.verified_target = None;
                             inner.status.state = UpdateStateKind::UpToDate;
                             inner.status.latest_version = Some(fetched.version_str.clone());
+                            inner.status.can_auto_apply = false;
                             inner.status.error = None;
                             inner.status.progress_pct = None;
                         },
@@ -561,6 +623,7 @@ impl UpdateManager {
             &target.sha256,
             target.size,
             target.asset_kind,
+            self.edition,
             &exe_path,
             proxy_mode,
             self.allow_loopback_http,
@@ -591,6 +654,12 @@ impl UpdateManager {
                 }
                 self.update_status(
                     |inner| {
+                        if matches!(err, SwapError::EditionMismatch(_)) {
+                            inner.verified_target = None;
+                            inner.status.can_auto_apply = false;
+                            inner.status.download_url = None;
+                            inner.status.sha256 = None;
+                        }
                         inner.status.state = UpdateStateKind::Error;
                         inner.status.error = Some(msg.clone());
                         inner.status.progress_pct = None;
@@ -599,6 +668,7 @@ impl UpdateManager {
                 );
                 return Err(match err {
                     SwapError::Sha256Mismatch { .. }
+                    | SwapError::EditionMismatch(_)
                     | SwapError::UnsafeArchive(_)
                     | SwapError::InsecureUrl(_) => AppError::Security(msg),
                     _ => AppError::Io(msg),
@@ -619,6 +689,7 @@ impl UpdateManager {
             &staged_path,
             &self.current_version,
             &target.version_str,
+            self.edition,
             promote_fn,
         ) {
             Ok(_marker) => {
@@ -627,8 +698,8 @@ impl UpdateManager {
                         "INFO",
                         "updater",
                         &format!(
-                            "已完成绿色版原子替换（v{} -> v{}），准备重启切换新版",
-                            self.current_version, target.version_str
+                            "已完成绿色版原子替换（{} v{} -> v{}），准备重启切换新版",
+                            self.edition, self.current_version, target.version_str
                         ),
                     );
                 }
@@ -653,13 +724,20 @@ impl UpdateManager {
                 };
                 self.update_status(
                     |inner| {
+                        if matches!(err, SwapError::EditionMismatch(_)) {
+                            inner.verified_target = None;
+                            inner.status.can_auto_apply = false;
+                        }
                         inner.status.state = next_state;
                         inner.status.error = Some(msg.clone());
                         inner.status.progress_pct = None;
                     },
                     &mut on_emit,
                 );
-                Err(AppError::Io(msg))
+                match err {
+                    SwapError::EditionMismatch(_) => Err(AppError::Security(msg)),
+                    _ => Err(AppError::Io(msg)),
+                }
             }
         }
     }

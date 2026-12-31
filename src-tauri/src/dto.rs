@@ -99,6 +99,12 @@ pub struct AppStateSnapshot {
     pub update_policy: UpdatePolicy,
     #[serde(default = "default_ui_locale")]
     pub ui_locale: String,
+    #[serde(default)]
+    pub build_edition: String,
+    #[serde(default)]
+    pub feat_agent_rules: bool,
+    #[serde(default)]
+    pub feat_multi_instance: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +229,13 @@ pub struct DashboardTabPayload {
     pub tab: String,
     #[serde(default)]
     pub model_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardCloseCheckPayload {
+    pub close_req_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

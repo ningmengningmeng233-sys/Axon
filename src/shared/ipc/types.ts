@@ -7,6 +7,9 @@ declare global {
       readonly VITE_ENABLE_B04?: boolean | string;
       readonly VITE_ENABLE_P1?: boolean | string;
       readonly VITE_PUBLIC_DIST?: boolean | string;
+      readonly VITE_FEAT_RULES?: boolean | string;
+      readonly VITE_FEAT_MULTI_INSTANCE?: boolean | string;
+      readonly VITE_AXON_EDITION?: 'lite' | 'full';
     };
   }
 }
@@ -21,7 +24,7 @@ export type WindowsBackdrop = 'acrylic' | 'blur';
 export type CurrencyCode = 'CNY' | 'USD';
 export type UsagePeriodKey = 'today' | 'week' | 'last7d' | 'month' | 'last30d' | 'all';
 export type HomeModuleId = 'overview' | 'limits' | 'clients' | 'heatmap' | 'sessions';
-export type DashboardTab = 'overview' | 'trends' | 'clients' | 'projects' | 'fingerprint' | 'sessions';
+export type DashboardTab = 'overview' | 'trends' | 'clients' | 'projects' | 'fingerprint' | 'sessions' | 'rules';
 export type ExportFormat = 'csv' | 'json' | 'html';
 export type OnboardingProfile = 'quota' | 'bridge' | 'full';
 export type UpdatePolicy = 'auto' | 'notify' | 'off';
@@ -269,6 +272,9 @@ export interface AppConfig {
   onboarding_profile?: OnboardingProfile | null;
   update_policy?: UpdatePolicy;
   ui_locale?: UiLocale;
+  build_edition?: 'lite' | 'full';
+  feat_agent_rules?: boolean;
+  feat_multi_instance?: boolean;
 }
 
 export interface BallMenuShortcut {
@@ -348,6 +354,9 @@ export interface AppStateSnapshot {
   onboarding_profile?: OnboardingProfile | null;
   update_policy?: UpdatePolicy;
   ui_locale?: UiLocale;
+  build_edition?: 'lite' | 'full';
+  feat_agent_rules?: boolean;
+  feat_multi_instance?: boolean;
 }
 
 export interface TokenToolEntry {
@@ -756,6 +765,9 @@ export interface SaveSettingsPayload {
   onboarding_profile?: OnboardingProfile | null;
   update_policy?: UpdatePolicy;
   ui_locale?: UiLocale;
+  build_edition?: 'lite' | 'full';
+  feat_agent_rules?: boolean;
+  feat_multi_instance?: boolean;
 }
 
 export interface AppearanceUpdatedPayload {
@@ -1757,7 +1769,12 @@ export const TAURI_EVENTS = {
   REMOTE_CONFIG_UPDATED: 'axon://remote-config-updated',
   UPDATE_STATUS: 'axon://update-status',
   LOCALE_CHANGED: 'axon://locale-changed',
+  DASHBOARD_RULES_NAV: 'dashboard://rules-nav',
+  DASHBOARD_CLOSE_CHECK: 'dashboard://close-check',
 } as const;
+
+export const EVENT_DASHBOARD_RULES_NAV = TAURI_EVENTS.DASHBOARD_RULES_NAV;
+export const EVENT_DASHBOARD_CLOSE_CHECK = TAURI_EVENTS.DASHBOARD_CLOSE_CHECK;
 
 export type DelegateTaskState = 'running' | 'done' | 'partial' | 'failed' | 'cancelled';
 
@@ -1801,5 +1818,495 @@ export interface WorktreeMergePreviewDto {
 
 export interface WorktreeActionResultDto {
   ok: boolean;
+  message: string;
+}
+
+// ── v2.6.0 跨窗只读摘要与定向导航（contract.md §3.1 & §4） ──
+
+export type MultiInstanceStatus = 'running' | 'stopped' | 'unknown' | 'error';
+
+export interface MultiInstanceSummaryDto {
+  instance_id: string;
+  adapter_id: string;
+  display_index: number;
+  status: MultiInstanceStatus | string;
+  rules_capable: boolean;
+}
+
+export interface OpenDashboardRulesReq {
+  instance_id?: string | null;
+  target_id?: string | null;
+}
+
+export interface DashboardRulesNavHintDto {
+  instance_id: string | null;
+  target_id: string | null;
+  resolved_target_id?: string | null;
+  expires_at_ms?: number;
+}
+
+export interface DashboardCloseCheckPayload {
+  close_req_id: string;
+  session_id?: string | null;
+}
+
+// ── v2.6.0 规则与提示词中心（contract.md §3.2） ──
+
+export type AgentRuleScope = 'global' | 'workspace' | 'instance' | 'custom';
+export type AgentRuleFormat = 'markdown' | 'plain' | 'mdc';
+export type AgentRuleLoadStatus = 'written' | 'expected_load' | 'possibly_shadowed' | 'unverified' | 'missing';
+export type AgentRuleManagedBlockStatus =
+  | 'none'
+  | 'clean'
+  | 'corrupted'
+  | 'nested'
+  | 'missing_end'
+  | 'missing_begin'
+  | 'drifted';
+
+export interface AgentRuleMdcMeta {
+  raw_frontmatter: string;
+  description?: string | null;
+  globs?: string[] | null;
+  always_apply?: boolean | null;
+  unknown_keys?: string[];
+  static_verdict: 'ok' | 'unverifiable' | string;
+  notes?: string[];
+}
+
+export interface AgentRuleTargetDto {
+  target_id: string;
+  agent_id: string;
+  agent_label: string;
+  scope: AgentRuleScope;
+  label: string;
+  path: string;
+  exists: boolean;
+  byte_len: number;
+  char_count: number;
+  sha256: string | null;
+  format: AgentRuleFormat;
+  soft_budget_bytes: number;
+  priority_note?: string | null;
+  instance_id?: string | null;
+  instance_display_index?: number | null;
+  load_status: AgentRuleLoadStatus;
+  load_notes?: string[];
+  managed_block_status: AgentRuleManagedBlockStatus;
+  synced_with_draft?: boolean;
+  is_custom?: boolean;
+  writable?: boolean;
+}
+
+export interface AgentRulePresetDirDto {
+  dir_id: string;
+  path: string;
+  label: string;
+  builtin?: boolean;
+  file_count: number;
+}
+
+export interface AgentRulePresetMetaDto {
+  preset_id: string;
+  name: string;
+  path: string;
+  dir_id: string;
+  byte_len: number;
+  updated_at_ms: number;
+  format: AgentRuleFormat;
+  excerpt?: string | null;
+}
+
+export interface AgentRuleDraftSessionDto {
+  session_id: string;
+  target_key: string;
+  version: number;
+  content: string;
+  dirty: boolean;
+  persist_enabled: boolean;
+  updated_at_ms: number;
+  base_sha256?: string | null;
+}
+
+export interface AgentRulePendingTxDto {
+  tx_id: string;
+  created_at_ms: number;
+  action: AgentRulePlanAction | string;
+  total_targets: number;
+  committed_count: number;
+  failed_count: number;
+  summary: string;
+  recoverable_targets: string[];
+}
+
+export interface AgentRulesStateDto {
+  targets: AgentRuleTargetDto[];
+  preset_dirs: AgentRulePresetDirDto[];
+  presets: AgentRulePresetMetaDto[];
+  draft: AgentRuleDraftSessionDto | null;
+  draft_persist_enabled: boolean;
+  pending_transactions: AgentRulePendingTxDto[];
+  max_file_bytes: number;
+  budget_note?: string | null;
+}
+
+export interface AgentRuleReadTargetDto {
+  target_id: string;
+  path: string;
+  exists: boolean;
+  content: string;
+  sha256: string | null;
+  byte_len: number;
+  char_count: number;
+  eol_style: 'lf' | 'crlf' | 'mixed' | 'none' | string;
+  has_bom: boolean;
+  has_trailing_newline: boolean;
+  managed_block_status: AgentRuleManagedBlockStatus;
+  managed_block_profile?: string | null;
+  managed_block_sha256?: string | null;
+  mdc_meta?: AgentRuleMdcMeta | null;
+  load_status: AgentRuleLoadStatus;
+  load_notes: string[];
+}
+
+export interface AgentRuleRegisterCustomReq {
+  path: string;
+  label?: string | null;
+  format_hint?: AgentRuleFormat | null;
+}
+
+export type AgentRulePlanAction =
+  | 'sync_managed'
+  | 'sync_mirror'
+  | 'withdraw_managed'
+  | 'repair_managed'
+  | 'restore_backup';
+
+export interface AgentRuleRepairSpan {
+  start_byte: number;
+  end_byte: number;
+}
+
+export interface AgentRulePreviewPlanReq {
+  action: AgentRulePlanAction;
+  target_ids: string[];
+  draft_content: string;
+  profile_id?: string | null;
+  repair_span?: AgentRuleRepairSpan | null;
+}
+
+export interface AgentRuleConflictInfoDto {
+  target_id: string;
+  reason: string;
+  baseline_text?: string | null;
+  disk_text: string;
+  draft_text: string;
+  can_manual_repair: boolean;
+  suggested_span?: AgentRuleRepairSpan | null;
+}
+
+export interface AgentRulePlanTargetPreviewDto {
+  target_id: string;
+  label: string;
+  path: string;
+  physical_key: string;
+  deduped_aliases?: string[];
+  existed: boolean;
+  original_sha256: string | null;
+  final_sha256: string;
+  final_byte_len: number;
+  soft_budget_bytes: number;
+  over_budget: boolean;
+  unified_diff: string;
+  conflict?: AgentRuleConflictInfoDto | null;
+  warnings: string[];
+  blocked_reason?: string | null;
+}
+
+export interface AgentRulePreviewPlanDto {
+  plan_id: string;
+  action: AgentRulePlanAction;
+  expires_at_ms: number;
+  targets: AgentRulePlanTargetPreviewDto[];
+  has_conflicts: boolean;
+  can_commit: boolean;
+  warnings: string[];
+}
+
+export interface AgentRuleCommitTargetResultDto {
+  target_id: string;
+  label: string;
+  path: string;
+  status: 'committed' | 'skipped' | 'failed' | 'conflict';
+  backup_id?: string | null;
+  new_sha256?: string | null;
+  error?: string | null;
+}
+
+export interface AgentRuleCommitResultDto {
+  tx_id: string;
+  plan_id: string;
+  overall: 'ok' | 'partial' | 'failed';
+  results: AgentRuleCommitTargetResultDto[];
+  recoverable: boolean;
+  message: string;
+}
+
+export interface AgentRuleRecoverTxResultDto {
+  tx_id: string;
+  action: 'rollback_safe' | 'dismiss';
+  restored_count: number;
+  skipped_external_mod: string[];
+  errors: string[];
+  message: string;
+}
+
+export interface AgentRuleBackupItemDto {
+  backup_id: string;
+  target_id: string;
+  created_at_ms: number;
+  sha256: string;
+  byte_len: number;
+  protected_by_tx: boolean;
+  reason?: string | null;
+}
+
+export type AgentRulePresetActionKind =
+  | 'list'
+  | 'add_dir'
+  | 'remove_dir'
+  | 'import_file'
+  | 'read_page'
+  | 'save_as'
+  | 'delete';
+
+export interface AgentRulePresetActionReq {
+  action: AgentRulePresetActionKind;
+  dir_path?: string | null;
+  dir_id?: string | null;
+  file_path?: string | null;
+  preset_id?: string | null;
+  name?: string | null;
+  content?: string | null;
+  page?: number | null;
+  page_size?: number | null;
+}
+
+export interface AgentRulePresetActionResp {
+  ok: boolean;
+  dirs?: AgentRulePresetDirDto[];
+  presets?: AgentRulePresetMetaDto[];
+  preset?: AgentRulePresetMetaDto | null;
+  page_content?: string | null;
+  page?: number;
+  total_pages?: number;
+  has_more?: boolean;
+  message?: string | null;
+}
+
+export interface AgentRuleScanHitDto {
+  path: string;
+  agent_hint: string;
+  format: AgentRuleFormat;
+  byte_len: number;
+  already_registered: boolean;
+}
+
+export interface AgentRuleScanWorkspaceResultDto {
+  scan_id: string;
+  hits: AgentRuleScanHitDto[];
+  truncated: boolean;
+  cancelled: boolean;
+  timed_out: boolean;
+  elapsed_ms: number;
+}
+
+export interface AgentRuleDraftSyncReq {
+  session_id: string;
+  target_key: string;
+  version: number;
+  content: string;
+  dirty: boolean;
+  ime_composing: boolean;
+  persist_enabled?: boolean;
+}
+
+export interface AgentRuleDraftSyncAckDto {
+  session_id: string;
+  ack_version: number;
+  accepted: boolean;
+  persisted: boolean;
+  stale_ignored?: boolean;
+}
+
+export interface AgentRuleDraftCloseAckReq {
+  close_req_id: string;
+  session_id: string;
+  ack_version: number;
+  allow_hide: boolean;
+  reason?: string | null;
+}
+
+export interface AgentRuleDraftCloseAckResp {
+  ok: boolean;
+  hidden: boolean;
+}
+
+export interface AgentRuleDraftClearReq {
+  session_id: string;
+  version: number;
+}
+
+// ── v2.6.0 客户端多开管理器（contract.md §3.3） ──
+
+export type MultiInstanceTier = 1 | 2 | 3 | 4;
+export type MultiInstanceInstallKind = 'standard' | 'portable' | 'missing' | 'unknown';
+
+export interface MultiInstanceAdapterDto {
+  adapter_id: string;
+  label: string;
+  tier: MultiInstanceTier;
+  tier_label: string;
+  platform_support: string;
+  install_kind: MultiInstanceInstallKind;
+  detected_path: string | null;
+  capabilities: string[];
+  limitations: string[];
+  rules_capable: boolean;
+  supports_workspace_arg: boolean;
+  hard_lock_warning?: string | null;
+  macos_keychain_warning?: string | null;
+}
+
+export interface MultiInstanceHealthIssueDto {
+  code: string;
+  severity: 'ok' | 'warn' | 'err';
+  title: string;
+  detail: string;
+  can_repair_zcode?: boolean;
+}
+
+export interface MultiInstanceRecordDto {
+  instance_id: string;
+  adapter_id: string;
+  adapter_label?: string;
+  display_index: number;
+  name: string;
+  root_dir: string;
+  binary_path: string | null;
+  status: MultiInstanceStatus | string;
+  pid?: number | null;
+  ownership_verified: boolean;
+  shortcut_status: 'ok' | 'missing' | 'stale' | 'unsupported' | string;
+  shortcut_path?: string | null;
+  rules_capable: boolean;
+  health_issues: MultiInstanceHealthIssueDto[];
+  last_launch_ms?: number | null;
+  created_at_ms?: number | null;
+}
+
+export interface MultiInstancePreflightReq {
+  adapter_id: string;
+  name: string;
+  root_dir: string;
+  binary_path?: string | null;
+  custom_args?: string[] | null;
+  custom_env?: Record<string, string> | null;
+}
+
+export interface MultiInstancePreflightResultDto {
+  ok: boolean;
+  blockers: string[];
+  warnings: string[];
+  normalized_root_dir: string;
+  resolved_binary_path: string | null;
+  portable_override_detected: boolean;
+  zcode_conflict_detected: boolean;
+  zcode_conflict_detail?: string | null;
+  plan_steps: string[];
+}
+
+export interface MultiInstanceCreateReq {
+  adapter_id: string;
+  name: string;
+  root_dir: string;
+  binary_path?: string | null;
+  custom_args?: string[] | null;
+  custom_env?: Record<string, string> | null;
+  create_shortcut: boolean;
+}
+
+export interface MultiInstanceCreateResultDto {
+  instance: MultiInstanceRecordDto;
+  shortcut_created: boolean;
+  shortcut_error?: string | null;
+  warnings: string[];
+}
+
+export interface MultiInstanceUpdateReq {
+  instance_id: string;
+  action: 'rename' | 'relocate_binary' | 'relocate_root';
+  name?: string | null;
+  binary_path?: string | null;
+  root_dir?: string | null;
+}
+
+export interface MultiInstanceLaunchResultDto {
+  instance_id: string;
+  pid?: number | null;
+  request_ms: number;
+  launched_at_ms: number;
+  warning?: string | null;
+}
+
+export interface MultiInstanceHealthReportDto {
+  checked_at_ms: number;
+  items: Array<{
+    instance_id: string;
+    status: MultiInstanceStatus | string;
+    issues: MultiInstanceHealthIssueDto[];
+  }>;
+  zcode_main_issues: MultiInstanceHealthIssueDto[];
+}
+
+export interface MultiInstanceShortcutResultDto {
+  ok: boolean;
+  action: 'create' | 'rebuild' | 'inspect' | 'remove';
+  shortcut_path: string | null;
+  status: string;
+  message: string;
+}
+
+export interface MultiInstanceRemoveResultDto {
+  removed: boolean;
+  data_moved_to_trash: boolean;
+  data_preserved: boolean;
+  message: string;
+}
+
+export interface ZcodeRepairPreviewDto {
+  repair_plan_id: string | null;
+  needs_repair: boolean;
+  setting_path: string | null;
+  old_data_base_dir: string | null;
+  new_data_base_dir: string | null;
+  history_impact: string;
+  zcode_running: boolean;
+  ownership_confirmed: boolean;
+  can_apply: boolean;
+  blockers: string[];
+  available_backups: Array<{ backup_id: string; created_at_ms: number; path: string }>;
+}
+
+export interface ZcodeRepairApplyResultDto {
+  ok: boolean;
+  backup_id: string | null;
+  rolled_back: boolean;
+  message: string;
+}
+
+export interface ZcodeRepairRestoreResultDto {
+  ok: boolean;
+  backup_id: string;
   message: string;
 }

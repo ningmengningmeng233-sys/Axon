@@ -34,7 +34,40 @@ export const FORBIDDEN_PATTERNS = [
   { name: 'wm_verify', re: /(?:^|\/)wm-verify(?:$|\/)/i },
   { name: 'gemini_db', re: /(?:^|\/)gemini\.db(?:\.[^/]*)?$/i },
   { name: 'webquota_usage.json', re: /(?:^|\/)webquota_usage\.json(?:\.[^/]*)?$/i },
+  { name: 'agent_rules_draft.json', re: /(?:^|\/)agent_rules_draft\.json(?:\.[^/]*)?$/i },
+  { name: 'agent_rules_backups', re: /(?:^|\/)agent_rules_backups(?:$|\/)/i },
+  { name: 'agent_rules_tx', re: /(?:^|\/)agent_rules_tx(?:$|\/)/i },
+  { name: 'multi_instances.json', re: /(?:^|\/)multi_instances\.json(?:\.[^/]*)?$/i },
+  { name: '.axon-instance-owner.json', re: /(?:^|\/)\.axon-instance-owner\.json(?:\.[^/]*)?$/i },
+  { name: 'prompts_dir', re: /(?:^|\/)prompts(?:\/|$)/i },
 ];
+
+const EDITION_MARKER_HEAD = Buffer.from('AXON_BUILD', 'ascii');
+const EDITION_MARKER_TAIL = Buffer.from('_EDITION=', 'ascii');
+const EDITION_PREFIX = Buffer.concat([EDITION_MARKER_HEAD, EDITION_MARKER_TAIL]);
+const EDITION_LITE_MARKER = Buffer.concat([EDITION_PREFIX, Buffer.from('lite\0', 'ascii')]);
+const EDITION_FULL_MARKER = Buffer.concat([EDITION_PREFIX, Buffer.from('full\0', 'ascii')]);
+
+/**
+ * Zero-execution static scan of an Axon executable (or Buffer) for the embedded
+ * `AXON_BUILD_EDITION=<lite|full>\0` marker defined in `src-tauri/src/updater/edition.rs`.
+ * Returns `'lite'`, `'full'`, or `null` when missing or ambiguous (fail-closed).
+ */
+export function detectBinaryEdition(exePathOrBuffer, fsOps = fs) {
+  let buf;
+  if (Buffer.isBuffer(exePathOrBuffer) || exePathOrBuffer instanceof Uint8Array) {
+    buf = Buffer.isBuffer(exePathOrBuffer)
+      ? exePathOrBuffer
+      : Buffer.from(exePathOrBuffer.buffer, exePathOrBuffer.byteOffset, exePathOrBuffer.byteLength);
+  } else {
+    buf = fsOps.readFileSync(exePathOrBuffer);
+  }
+  const hasLite = buf.includes(EDITION_LITE_MARKER);
+  const hasFull = buf.includes(EDITION_FULL_MARKER);
+  if (hasLite && !hasFull) return 'lite';
+  if (hasFull && !hasLite) return 'full';
+  return null;
+}
 
 export const LITE_ONLY_FORBIDDEN_PATTERNS = [
   { name: 'pinky_in_lite', re: /(?:^|\/)pinky(?:\.exe|ctl|$|\/)/i },
@@ -183,7 +216,9 @@ export function promoteStagedBatch({ outDir, stagingDir, artifactNames, sumsCont
 
 export function packageStagedBatch({
   outDir,
-  exePath,
+  exePath = null,
+  liteExePath = null,
+  fullExePath = null,
   version,
   gitCommit = 'unknown',
   releasePlatform = 'win-x64',
@@ -198,17 +233,44 @@ export function packageStagedBatch({
   fsOps = fs,
   logger = console,
 }) {
+  const isSplitEdition = Boolean(liteExePath || fullExePath);
+  if (isSplitEdition) {
+    assert.ok(liteExePath && fullExePath, 'Split-edition packaging requires both liteExePath and fullExePath');
+    const liteDetected = detectBinaryEdition(liteExePath, fsOps);
+    assert.equal(
+      liteDetected,
+      'lite',
+      `EDITION MISMATCH: lite binary (${path.basename(liteExePath)}) expected AXON_BUILD_EDITION=lite marker, detected ${String(liteDetected)}`,
+    );
+    const fullDetected = detectBinaryEdition(fullExePath, fsOps);
+    assert.equal(
+      fullDetected,
+      'full',
+      `EDITION MISMATCH: full binary (${path.basename(fullExePath)}) expected AXON_BUILD_EDITION=full marker, detected ${String(fullDetected)}`,
+    );
+  } else {
+    assert.ok(exePath, 'Single-EXE packaging requires exePath');
+  }
+
+  const effectiveLiteExe = isSplitEdition ? liteExePath : exePath;
+  const effectiveFullExe = isSplitEdition ? fullExePath : exePath;
+
   const { stagingDir, workDir, artifactsDir } = createStagingDir(outDir, fsOps);
   const artifactNames = [];
   let preserveStagingForBackup = false;
 
   try {
-    const sums = [`${sha256File(exePath, fsOps)}  Axon.exe`];
+    const sums = isSplitEdition
+      ? [
+          `${sha256File(effectiveLiteExe, fsOps)}  Axon-lite.exe`,
+          `${sha256File(effectiveFullExe, fsOps)}  Axon-full.exe`,
+        ]
+      : [`${sha256File(exePath, fsOps)}  Axon.exe`];
 
     // 1. Build & validate LITE ZIP inside same-volume staging dir
     const liteZipName = `智枢-v${version}-Windows轻量精简版.zip`;
     const liteZip = path.join(artifactsDir, liteZipName);
-    const liteMeta = buildLiteZip({ workDir, zipPath: liteZip, zipName: liteZipName }) || {};
+    const liteMeta = buildLiteZip({ workDir, zipPath: liteZip, zipName: liteZipName, exePath: effectiveLiteExe }) || {};
     const liteEntries = assertCleanZipFn(liteZip, { allowCloudflaredBin: false, allowExtensionDir: false });
     const liteZipBytes = fsOps.statSync(liteZip).size;
     assert.ok(
@@ -244,7 +306,7 @@ export function packageStagedBatch({
     if (buildFullZip) {
       fullZipName = `智枢-v${version}-Windows开箱即用版.zip`;
       const fullZip = path.join(artifactsDir, fullZipName);
-      const fullMeta = buildFullZip({ workDir, zipPath: fullZip, zipName: fullZipName }) || {};
+      const fullMeta = buildFullZip({ workDir, zipPath: fullZip, zipName: fullZipName, exePath: effectiveFullExe }) || {};
       const fullEntries = verifyFullZipFn
         ? verifyFullZipFn(fullZip, fullZipName, fullMeta)
         : assertCleanZipFn(fullZip, { allowCloudflaredBin: true, allowExtensionDir: true });
@@ -273,6 +335,7 @@ export function packageStagedBatch({
       liteZipBytes,
       extZipName,
       fullZipName,
+      splitEdition: isSplitEdition,
       artifactNames,
       sums,
     };
@@ -327,8 +390,7 @@ function listZipEntries(zipPath) {
   return out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 }
 
-function assertCleanZip(zipPath, { allowCloudflaredBin = false, allowExtensionDir = false } = {}) {
-  const entries = listZipEntries(zipPath);
+export function assertEntriesClean(entries, zipPath, { allowCloudflaredBin = false, allowExtensionDir = false } = {}) {
   const normEntries = entries.map((e) => e.replace(/\\/g, '/'));
   assert.ok(normEntries.some((e) => e.endsWith('Axon.exe')), `${zipPath} missing Axon.exe`);
   assert.ok(normEntries.some((e) => e.endsWith('portable.flag')), `${zipPath} missing portable.flag`);
@@ -380,6 +442,10 @@ function assertCleanZip(zipPath, { allowCloudflaredBin = false, allowExtensionDi
   return entries;
 }
 
+function assertCleanZip(zipPath, opts = {}) {
+  return assertEntriesClean(listZipEntries(zipPath), zipPath, opts);
+}
+
 function runCli() {
   const root = process.cwd();
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -408,19 +474,75 @@ function runCli() {
     );
   }
 
+  const liteExeOverride = getCliArgValue('--lite-exe');
+  const fullExeOverride = getCliArgValue('--full-exe');
+  const isSplitEdition = Boolean(liteExeOverride || fullExeOverride);
+  if (isSplitEdition) {
+    assert.ok(
+      liteExeOverride && fullExeOverride,
+      'Split-edition packaging requires BOTH --lite-exe <path> and --full-exe <path>',
+    );
+  }
   const exeOverride = getCliArgValue('--exe');
-  const exePath = exeOverride
-    ? path.resolve(root, exeOverride)
-    : path.join(root, 'release-portable', 'Axon.exe');
-  assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
+  const expectedEdition = getCliArgValue('--expected-edition');
+
+  const exePath = isSplitEdition
+    ? null
+    : exeOverride
+      ? path.resolve(root, exeOverride)
+      : path.join(root, 'release-portable', 'Axon.exe');
+  const liteExePath = isSplitEdition ? path.resolve(root, liteExeOverride) : null;
+  const fullExePath = isSplitEdition ? path.resolve(root, fullExeOverride) : null;
+
+  if (isSplitEdition) {
+    assert.ok(fs.existsSync(liteExePath), `Missing built lite binary at ${liteExePath}`);
+    assert.ok(fs.existsSync(fullExePath), `Missing built full binary at ${fullExePath}`);
+    const liteDetected = detectBinaryEdition(liteExePath);
+    assert.equal(
+      liteDetected,
+      'lite',
+      `EDITION MISMATCH: --lite-exe (${liteExePath}) must contain AXON_BUILD_EDITION=lite marker (got ${String(liteDetected)})`,
+    );
+    const fullDetected = detectBinaryEdition(fullExePath);
+    assert.equal(
+      fullDetected,
+      'full',
+      `EDITION MISMATCH: --full-exe (${fullExePath}) must contain AXON_BUILD_EDITION=full marker (got ${String(fullDetected)})`,
+    );
+  } else {
+    assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
+    const detected = detectBinaryEdition(exePath);
+    assert.ok(
+      detected === 'lite' || detected === 'full',
+      `EDITION MARKER MISSING/AMBIGUOUS: ${exePath} must contain exactly one AXON_BUILD_EDITION=<lite|full> marker (got ${String(detected)})`,
+    );
+    if (expectedEdition) {
+      assert.equal(
+        detected,
+        expectedEdition,
+        `EDITION MISMATCH: ${exePath} detected "${detected}", expected "${expectedEdition}"`,
+      );
+    }
+  }
 
   const litePolicy = liteSizePolicy(process.argv, process.env, MAX_LITE_ZIP_BYTES);
   const { publicDistAudit } = litePolicy;
 
-  deepBinaryPrivacyScan(exePath, [], {
-    includePublicDistRules: publicDistAudit,
-    workspaceRoot: root,
-  });
+  if (isSplitEdition) {
+    deepBinaryPrivacyScan(liteExePath, [], {
+      includePublicDistRules: publicDistAudit,
+      workspaceRoot: root,
+    });
+    deepBinaryPrivacyScan(fullExePath, [], {
+      includePublicDistRules: publicDistAudit,
+      workspaceRoot: root,
+    });
+  } else {
+    deepBinaryPrivacyScan(exePath, [], {
+      includePublicDistRules: publicDistAudit,
+      workspaceRoot: root,
+    });
+  }
 
   const thirdPartyPath = path.join(root, 'THIRD_PARTY_NOTICES.md');
   assert.ok(fs.existsSync(thirdPartyPath), `Missing required ${thirdPartyPath}`);
@@ -558,22 +680,27 @@ function runCli() {
   ];
   const wqBin = wqCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 5 * 1024 * 1024);
 
-  if (!cfBin) {
+  const shouldBuildFullZip = Boolean(cfBin || isSplitEdition);
+  if (!shouldBuildFullZip) {
     console.log('SKIPPED FULL ZIP: no verified cloudflared.exe found in release-dist/_cache/ or release-portable/data/bin/');
+  } else if (!cfBin && isSplitEdition) {
+    console.log('INFO: building split-edition FULL ZIP without cached cloudflared.exe');
   }
 
   packageStagedBatch({
     outDir,
     exePath,
+    liteExePath,
+    fullExePath,
     version,
     gitCommit,
     releasePlatform,
     litePolicy,
-    buildLiteZip: ({ workDir, zipPath }) => {
+    buildLiteZip: ({ workDir, zipPath, exePath: liteBin }) => {
       const liteStage = path.join(workDir, 'lite');
       const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
       fs.mkdirSync(liteAppDir, { recursive: true });
-      fs.copyFileSync(exePath, path.join(liteAppDir, 'Axon.exe'));
+      fs.copyFileSync(liteBin, path.join(liteAppDir, 'Axon.exe'));
       fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
       fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
       fs.copyFileSync(thirdPartyPath, path.join(liteAppDir, 'THIRD_PARTY_NOTICES.md'));
@@ -586,26 +713,29 @@ function runCli() {
       stageGeminiExtensionFolder(extStage);
       zipDir(extStage, zipPath);
     },
-    buildFullZip: cfBin
-      ? ({ workDir, zipPath }) => {
+    buildFullZip: shouldBuildFullZip
+      ? ({ workDir, zipPath, exePath: fullBin }) => {
           const fullStage = path.join(workDir, 'full');
           const fullAppDir = path.join(fullStage, APP_FOLDER_NAME);
-          const fullBinDir = path.join(fullAppDir, 'data', 'bin');
-          fs.mkdirSync(fullBinDir, { recursive: true });
-          fs.copyFileSync(exePath, path.join(fullAppDir, 'Axon.exe'));
+          fs.mkdirSync(fullAppDir, { recursive: true });
+          fs.copyFileSync(fullBin, path.join(fullAppDir, 'Axon.exe'));
           fs.writeFileSync(path.join(fullAppDir, 'portable.flag'), '');
           fs.writeFileSync(path.join(fullAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
           fs.copyFileSync(thirdPartyPath, path.join(fullAppDir, 'THIRD_PARTY_NOTICES.md'));
           copyTutorials(fullAppDir, { includeImages: true });
           stageGeminiExtensionFolder(fullAppDir);
-          fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
+          if (cfBin) {
+            const fullBinDir = path.join(fullAppDir, 'data', 'bin');
+            fs.mkdirSync(fullBinDir, { recursive: true });
+            fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
+          }
           if (wqBin) {
             const appBinDir = path.join(fullAppDir, 'bin');
             fs.mkdirSync(appBinDir, { recursive: true });
             fs.copyFileSync(wqBin, path.join(appBinDir, 'gemini-web2api-go.exe'));
           }
           zipDir(fullStage, zipPath);
-          return { hasWebquotaBin: Boolean(wqBin) };
+          return { hasWebquotaBin: Boolean(wqBin), hasCloudflared: Boolean(cfBin) };
         }
       : null,
     assertCleanZipFn: assertCleanZip,
@@ -623,7 +753,9 @@ function runCli() {
     },
     verifyFullZipFn: (fullZip) => {
       const fullEntries = assertCleanZip(fullZip, { allowCloudflaredBin: true, allowExtensionDir: true });
-      assert.ok(fullEntries.some((e) => e.replace(/\\/g, '/').endsWith('data/bin/cloudflared.exe')), 'full zip missing cloudflared.exe');
+      if (cfBin) {
+        assert.ok(fullEntries.some((e) => e.replace(/\\/g, '/').endsWith('data/bin/cloudflared.exe')), 'full zip missing cloudflared.exe');
+      }
       if (wqBin) {
         assert.ok(fullEntries.some((e) => e.replace(/\\/g, '/').endsWith('bin/gemini-web2api-go.exe')), 'full zip missing bin/gemini-web2api-go.exe');
       }

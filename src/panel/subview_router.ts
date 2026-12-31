@@ -14,10 +14,11 @@ import {
   type CommandPaletteItem,
   type ToolboxStateInput,
 } from './toolbox_view.ts';
+import type { MultiInstanceController } from './multi_instance_view.ts';
 import type { WebQuotaController } from './webquota_view.ts';
 import { type IconName } from '../shared/icons.ts';
 import { ipc, isTauriRuntime, type DashboardTab, type TunnelState } from '../shared/ipc.ts';
-import { basenameOfPath, byId, evOn, setAttr } from '../shared/format.ts';
+import { basenameOfPath, byId, domBtn, domEl, evOn, setAttr } from '../shared/format.ts';
 import { THEME_PRESETS } from '../shared/themes.ts';
 import { groupActivitiesFallback } from './logic.ts';
 import {
@@ -46,10 +47,15 @@ import {
   type PanelCtx,
 } from './ctx.ts';
 
-import { getToolboxCmdkKeywords } from '../shared/channel.ts';
+import {
+  getToolboxCmdkKeywords,
+  HAS_FEAT_MULTI_INSTANCE,
+  HAS_FEAT_RULES,
+} from '../shared/channel.ts';
 
 export type WebQuotaMod = typeof import('./webquota_view.ts');
 export type AnalyticsMod = typeof import('./analytics_views.ts');
+export type MultiInstanceMod = typeof import('./multi_instance_view.ts');
 
 export function initSubviewRouter(ctx: PanelCtx): void {
   const { modulesFlow, s } = ctx;
@@ -62,6 +68,9 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   let envShieldSpotlightTimer: number | null = null;
   let webQuotaView: WebQuotaController | null = null;
   let webQuotaModPromise: Promise<WebQuotaMod | null> | null = null;
+  let multiInstView: MultiInstanceController | null = null;
+  let multiInstModPromise: Promise<MultiInstanceMod | null> | null = null;
+  let multiInstStats = { running: 0, total: 0 };
   let analyticsModPromise: Promise<AnalyticsMod | null> | null = null;
   let hubWizard: HubWizardController | null = null;
   let hubWizardPromise: Promise<HubWizardController> | null = null;
@@ -155,6 +164,66 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     void ipc.openDashboardWindow(tab, modelHint ?? null).catch(failMsg('打开用量统计失败'));
   };
 
+  const openAgentRules = (instanceId: string | null = null, targetId: string | null = null) => {
+    const snap = appStore.get();
+    const enabled = HAS_FEAT_RULES && snap?.feat_agent_rules !== false;
+    if (!enabled) {
+      toast('当前为 Lite 精简版，未内置规则与提示词中心，请下载 Full 开箱版使用');
+      return;
+    }
+    if (!isTauriRuntime()) return toast('规则与提示词中心需在桌面端运行');
+    void ipc
+      .openDashboardRules({ instance_id: instanceId, target_id: targetId })
+      .catch(failMsg('打开规则与提示词中心失败'));
+  };
+
+  const renderMultiInstanceLiteGuide = (host: HTMLElement) => {
+    host.replaceChildren();
+    const box = domEl('section', 'home-card mi-lite-guide');
+    const title = domEl('div', 'mi-lite-title', '客户端多开管理器 · Full 开箱版专属');
+    const desc = domEl(
+      'p',
+      'mi-lite-desc',
+      '当前运行的 Lite 精简版为严守 6 MiB 体积上限未内置多开管理器。下载 Full 开箱版即可获得 16 款 AI 客户端隔离多开、桌面快捷启动与 ZCode 防串号修复。',
+    );
+    const acts = domEl('div', 'mi-lite-actions');
+    const backBtn = domBtn('micro-btn', '返回工具箱', () => switchPanelView('toolbox'));
+    acts.append(backBtn);
+    box.append(title, desc, acts);
+    host.append(box);
+  };
+
+  const ensureMultiInstanceView = async (): Promise<MultiInstanceController | null> => {
+    const host = byId('panel-multi-instance-view');
+    if (!host) return null;
+    const snap = appStore.get();
+    if (!HAS_FEAT_MULTI_INSTANCE || snap?.feat_multi_instance === false) {
+      renderMultiInstanceLiteGuide(host);
+      return null;
+    }
+    if (multiInstView) return multiInstView;
+    const mod = await loadLazy(
+      () => multiInstModPromise,
+      (p) => { multiInstModPromise = p; },
+      () => import('./multi_instance_view.ts'),
+      '加载多开管理器模块失败',
+      failMsg,
+    );
+    if (!mod) return null;
+    if (!multiInstView) {
+      multiInstView = mod.createMultiInstanceView(host, {
+        showToast: toast,
+        onOpenInstanceRules: (instanceId) => openAgentRules(instanceId, null),
+        onStatsChange: (running, total) => {
+          multiInstStats = { running, total };
+          renderAllToolboxes();
+        },
+        getRulesEnabled: () => HAS_FEAT_RULES && appStore.get()?.feat_agent_rules !== false,
+      });
+    }
+    return multiInstView;
+  };
+
   const toggleWatchdogInline = () => {
     if (watchdogBusy) return;
     const snap = appStore.get();
@@ -217,6 +286,10 @@ export function initSubviewRouter(ctx: PanelCtx): void {
       sessionGroupsCount: groupsCount,
       undoableCount: s.cps.filter((c) => !c.undone).length,
       appearanceLabel: presetMeta.label,
+      instancesRunningCount: multiInstStats.running,
+      instancesTotalCount: multiInstStats.total,
+      featAgentRules: HAS_FEAT_RULES && snap?.feat_agent_rules !== false,
+      featMultiInstance: HAS_FEAT_MULTI_INSTANCE && snap?.feat_multi_instance !== false,
     };
   };
 
@@ -231,6 +304,8 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     onToggleWatchdog: () => toggleWatchdogInline(),
     onOpenSessions: () => switchPanelView('sessions'),
     onOpenOrbRules: () => settingsCtrl.openSetGroup('window'),
+    onOpenAgentRules: () => openAgentRules(null, null),
+    onOpenMultiInstance: () => switchPanelView('multi-instance'),
     onOpenToolboxView: () => switchPanelView('toolbox'),
     onOpenApprovals: () => { if (isTauriRuntime()) void ipc.focusApprovalWindow().catch(fail); },
     onOpenCmdK: () => cmdPalette.open(),
@@ -384,6 +459,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
       ['panel-trends-view', 'trends'],
       ['panel-sessions-view', 'sessions'],
       ['panel-webquota-view', 'webquota'],
+      ['panel-multi-instance-view', 'multi-instance'],
       ['panel-toolbox-view', 'toolbox'],
     ];
 
@@ -475,6 +551,8 @@ export function initSubviewRouter(ctx: PanelCtx): void {
       });
     } else if (curView === 'sessions') {
       homeCtrl.renderSess();
+    } else if (curView === 'multi-instance') {
+      void ensureMultiInstanceView().then((v) => { if (uiStore.getView() === 'multi-instance') void v?.refresh(); });
     } else if (curView === 'toolbox') {
       renderAllToolboxes();
     }
@@ -500,10 +578,20 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   onClick('btn-sessions-dashboard', () => { bridgeCtrl.syncBridge(); switchPanelView('sessions'); });
   onClick('hero-delta-badge', openTrendsWithContext);
   onClick('btn-footer-dashboard', () => {
-    const tabMap: Record<ActivePanelView, 'overview' | 'trends' | 'clients' | 'projects' | 'sessions'> = {
-      home: 'overview', tools: 'clients', projects: 'projects', models: 'clients', trends: 'trends', sessions: 'sessions', webquota: 'overview', toolbox: 'overview',
+    const tabMap: Record<ActivePanelView, DashboardTab> = {
+      home: 'overview',
+      tools: 'clients',
+      projects: 'projects',
+      models: 'clients',
+      trends: 'trends',
+      sessions: 'sessions',
+      webquota: 'overview',
+      'multi-instance': 'rules',
+      toolbox: 'overview',
     };
-    openDashboard(tabMap[uiStore.getView()]);
+    const nextTab = tabMap[uiStore.getView()];
+    if (nextTab === 'rules') openAgentRules(null, null);
+    else openDashboard(nextTab);
   });
 
   onClick('btn-view-cycle', () => {
@@ -555,6 +643,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     renderSub: renderActiveSubview,
     goView: switchPanelView,
     openDashboard,
+    openAgentRules,
     openHub: openHubWizard,
     closeHub: () => { hubWizard?.close(); },
     isHubOpen: () => Boolean(hubWizard?.isOpen()),
@@ -570,6 +659,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
       if (webquotaPollTimer !== null) window.clearInterval(webquotaPollTimer);
       if (envShieldSpotlightTimer !== null) window.clearTimeout(envShieldSpotlightTimer);
       webQuotaView?.dispose();
+      multiInstView?.dispose();
     },
   });
 }

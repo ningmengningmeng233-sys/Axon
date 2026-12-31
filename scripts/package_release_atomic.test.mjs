@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { liteSizePolicy } from './lite_size_policy.mjs';
 import {
   MAX_LITE_ZIP_BYTES,
+  assertEntriesClean,
+  detectBinaryEdition,
   packageStagedBatch,
   sha256File,
 } from './package_release.mjs';
@@ -384,4 +386,152 @@ test('WO-01C workflow verification: accepts frozen pnpm exec tauri build and rej
       }),
     /--no-save|frozen-lockfile/,
   );
+});
+
+test('v2.6.0 split-edition packaging: detectBinaryEdition, SHA256SUMS split listing, and edition mismatch rejection', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'axon-split-pkg-'));
+  try {
+    const outDir = path.join(dir, 'release-dist');
+    fs.mkdirSync(outDir, { recursive: true });
+    const liteExe = path.join(dir, 'Axon-lite.exe');
+    const fullExe = path.join(dir, 'Axon-full.exe');
+    const noMarkerExe = path.join(dir, 'Axon-none.exe');
+    const bothMarkerExe = path.join(dir, 'Axon-both.exe');
+
+    const liteBytes = Buffer.concat([Buffer.from('MZ-LITE-PAYLOAD-'), Buffer.from('AXON_BUILD_EDITION=lite\0')]);
+    const fullBytes = Buffer.concat([Buffer.from('MZ-FULL-PAYLOAD-'), Buffer.from('AXON_BUILD_EDITION=full\0')]);
+    fs.writeFileSync(liteExe, liteBytes);
+    fs.writeFileSync(fullExe, fullBytes);
+    fs.writeFileSync(noMarkerExe, Buffer.from('MZ-NO-MARKER'));
+    fs.writeFileSync(
+      bothMarkerExe,
+      Buffer.concat([Buffer.from('AXON_BUILD_EDITION=lite\0'), Buffer.from('AXON_BUILD_EDITION=full\0')]),
+    );
+
+    assert.equal(detectBinaryEdition(liteExe), 'lite');
+    assert.equal(detectBinaryEdition(fullExe), 'full');
+    assert.equal(detectBinaryEdition(noMarkerExe), null);
+    assert.equal(detectBinaryEdition(bothMarkerExe), null);
+
+    // Reject swapped editions
+    assert.throws(
+      () =>
+        packageStagedBatch({
+          outDir,
+          liteExePath: fullExe,
+          fullExePath: liteExe,
+          version: '2.6.0',
+          litePolicy: liteSizePolicy(['--public-dist'], {}, MAX_LITE_ZIP_BYTES),
+          buildLiteZip: () => {},
+          buildExtZip: () => {},
+          assertCleanZipFn: () => [],
+          verifyExtZipFn: () => [],
+          logger: silentLogger,
+        }),
+      /EDITION MISMATCH.*lite binary.*detected full/,
+    );
+
+    // Reject missing marker
+    assert.throws(
+      () =>
+        packageStagedBatch({
+          outDir,
+          liteExePath: noMarkerExe,
+          fullExePath: fullExe,
+          version: '2.6.0',
+          litePolicy: liteSizePolicy(['--public-dist'], {}, MAX_LITE_ZIP_BYTES),
+          buildLiteZip: () => {},
+          buildExtZip: () => {},
+          assertCleanZipFn: () => [],
+          verifyExtZipFn: () => [],
+          logger: silentLogger,
+        }),
+      /EDITION MISMATCH.*detected null/,
+    );
+
+    // Reject ambiguous dual-marker binary
+    assert.throws(
+      () =>
+        packageStagedBatch({
+          outDir,
+          liteExePath: liteExe,
+          fullExePath: bothMarkerExe,
+          version: '2.6.0',
+          litePolicy: liteSizePolicy(['--public-dist'], {}, MAX_LITE_ZIP_BYTES),
+          buildLiteZip: () => {},
+          buildExtZip: () => {},
+          assertCleanZipFn: () => [],
+          verifyExtZipFn: () => [],
+          logger: silentLogger,
+        }),
+      /EDITION MISMATCH.*full binary.*detected null/,
+    );
+
+    // Positive split-edition run writes Axon-lite.exe and Axon-full.exe + both ZIPs in SHA256SUMS.txt
+    const usedLite = [];
+    const usedFull = [];
+    const res = packageStagedBatch({
+      outDir,
+      liteExePath: liteExe,
+      fullExePath: fullExe,
+      version: '2.6.0',
+      litePolicy: liteSizePolicy(['--public-dist'], {}, MAX_LITE_ZIP_BYTES),
+      buildLiteZip: ({ zipPath, exePath }) => {
+        usedLite.push(exePath);
+        fs.writeFileSync(zipPath, Buffer.from('LITE_ZIP_OK'));
+        return { tutorialCount: 1 };
+      },
+      buildExtZip: ({ zipPath }) => {
+        fs.writeFileSync(zipPath, Buffer.from('EXT_ZIP_OK'));
+      },
+      buildFullZip: ({ zipPath, exePath }) => {
+        usedFull.push(exePath);
+        fs.writeFileSync(zipPath, Buffer.from('FULL_ZIP_OK'));
+        return { hasWebquotaBin: false };
+      },
+      assertCleanZipFn: () => ['智枢/Axon.exe'],
+      verifyExtZipFn: () => ['智枢-网页桥扩展/chromium/manifest.json'],
+      verifyFullZipFn: () => ['智枢/Axon.exe'],
+      logger: silentLogger,
+    });
+    assert.equal(res.splitEdition, true);
+    assert.deepEqual(usedLite, [liteExe]);
+    assert.deepEqual(usedFull, [fullExe]);
+
+    const sumsText = fs.readFileSync(path.join(outDir, 'SHA256SUMS.txt'), 'utf8');
+    assert.match(sumsText, new RegExp(`${sha256File(liteExe)}  Axon-lite\\.exe`));
+    assert.match(sumsText, new RegExp(`${sha256File(fullExe)}  Axon-full\\.exe`));
+    assert.match(sumsText, /智枢-v2\.6\.0-Windows轻量精简版\.zip/);
+    assert.match(sumsText, /智枢-v2\.6\.0-Windows开箱即用版\.zip/);
+    assert.doesNotMatch(sumsText, /  Axon\.exe\r?\n/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v2.6.0 FORBIDDEN_PATTERNS block rules drafts, backups, tx logs, multi-instance registries, owner markers, and prompts/', () => {
+  const baseEntries = [
+    '智枢/Axon.exe',
+    '智枢/portable.flag',
+    '智枢/使用说明.txt',
+    '智枢/THIRD_PARTY_NOTICES.md',
+    '智枢/docs/新手教程/1-快速上手.txt',
+  ];
+  assertEntriesClean(baseEntries, 'clean.zip', { allowCloudflaredBin: false, allowExtensionDir: false });
+
+  const forbiddenSamples = [
+    ['agent_rules_draft.json', '智枢/agent_rules_draft.json'],
+    ['agent_rules_backups', '智枢/agent_rules_backups/snap-1.md'],
+    ['agent_rules_tx', '智枢/agent_rules_tx/tx-1.json'],
+    ['multi_instances.json', '智枢/multi_instances.json'],
+    ['.axon-instance-owner.json', '智枢/.axon-instance-owner.json'],
+    ['prompts_dir', '智枢/prompts/system.md'],
+  ];
+  for (const [ruleName, badEntry] of forbiddenSamples) {
+    assert.throws(
+      () => assertEntriesClean([...baseEntries, badEntry], 'leaky.zip'),
+      new RegExp(`PRIVACY VIOLATION \\(${ruleName.replace(/\./g, '\\.')}\\)`),
+      `expected ${badEntry} to trigger ${ruleName}`,
+    );
+  }
 });

@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "axon-core"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "base64 0.22.1",
  "dirs 7.0.0",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "axon-desktop"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "async-trait",
  "axon-core",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "axon-fingerprint"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "axon-core",
  "axum",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "axon-media-scrub"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "base64 0.22.1",
  "serde",

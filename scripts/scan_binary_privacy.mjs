@@ -232,6 +232,103 @@ export function scanBufferPrivacy(buf, extraNeedles = [], options = {}) {
 }
 
 /**
+ * Converts caller-supplied synthetic canary tokens into privacy rules with stable
+ * non-sensitive labels so reports never echo raw canary values.
+ *
+ * @param {Array<string | { name?: string, token: string }>} [canaries]
+ */
+export function buildCanaryPrivacyRules(canaries = []) {
+  if (!Array.isArray(canaries)) {
+    throw new TypeError('buildCanaryPrivacyRules expects an array of canary strings or { name, token } objects');
+  }
+  const out = [];
+  for (let idx = 0; idx < canaries.length; idx += 1) {
+    const item = canaries[idx];
+    const isObj = item && typeof item === 'object';
+    const rawToken = typeof item === 'string' ? item : isObj ? item.token : '';
+    const trimmed = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (trimmed.length < 4) {
+      throw new Error(`Invalid synthetic canary token at index ${idx}: must be a non-empty string with length >= 4`);
+    }
+    const rawLabel = isObj && typeof item.name === 'string' && item.name.trim()
+      ? item.name.trim()
+      : `synthetic_canary_${idx + 1}`;
+    const safeLabel = rawLabel.toLowerCase().includes(trimmed.toLowerCase())
+      ? `synthetic_canary_${idx + 1}`
+      : rawLabel;
+    out.push({ name: safeLabel, needle: trimmed.toLowerCase() });
+  }
+  return out;
+}
+
+/**
+ * Scans a binary or UTF-8/UTF-16LE text artifact (file path or Buffer/Uint8Array)
+ * strictly for injected synthetic canary tokens across ASCII, UTF-8, and UTF-16LE even/odd alignments.
+ *
+ * @param {string | Buffer | Uint8Array} target
+ * @param {Array<string | { name?: string, token: string }>} canaries
+ */
+export function scanArtifactForCanaries(target, canaries = []) {
+  const canaryRules = buildCanaryPrivacyRules(canaries);
+  if (canaryRules.length === 0) {
+    throw new Error('scanArtifactForCanaries requires at least one synthetic canary token');
+  }
+  let buf;
+  if (Buffer.isBuffer(target) || target instanceof Uint8Array) {
+    buf = Buffer.isBuffer(target) ? target : Buffer.from(target.buffer, target.byteOffset, target.byteLength);
+  } else if (typeof target === 'string' && target.trim()) {
+    const resolved = path.resolve(target);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`CANARY_SCAN_ERR: artifact file not found (${path.basename(resolved)})`);
+    }
+    buf = fs.readFileSync(resolved);
+  } else {
+    throw new TypeError('scanArtifactForCanaries expects a file path, Buffer, or Uint8Array');
+  }
+
+  const rawBuf = buf;
+  const ascii = rawBuf.toString('latin1').toLowerCase();
+  const needsUtf8 = canaryRules.some((r) => NON_ASCII_RE.test(r.needle));
+  const utf8 = needsUtf8 ? rawBuf.toString('utf8').toLowerCase() : '';
+  const evenByteLen = rawBuf.length & ~1;
+  const utf16Even = evenByteLen > 0 ? rawBuf.subarray(0, evenByteLen).toString('utf16le').toLowerCase() : '';
+  const oddSlice = rawBuf.length > 1 ? rawBuf.subarray(1) : Buffer.alloc(0);
+  const oddByteLen = oddSlice.length & ~1;
+  const utf16Odd = oddByteLen > 0 ? oddSlice.subarray(0, oddByteLen).toString('utf16le').toLowerCase() : '';
+
+  const leaks = [];
+  for (const rule of canaryRules) {
+    const isNonAscii = NON_ASCII_RE.test(rule.needle);
+    const ia = isNonAscii ? -1 : findInHaystack(ascii, rule);
+    const iu8 = isNonAscii ? findInHaystack(utf8, rule) : -1;
+    const iuEven = findInHaystack(utf16Even, rule);
+    const iuOdd = findInHaystack(utf16Odd, rule);
+    if (ia >= 0 || iu8 >= 0 || iuEven >= 0 || iuOdd >= 0) {
+      const encodings = [];
+      if (ia >= 0) encodings.push('ascii');
+      if (iu8 >= 0) encodings.push('utf8');
+      if (iuEven >= 0) encodings.push('utf16le-even');
+      if (iuOdd >= 0) encodings.push('utf16le-odd');
+      leaks.push({
+        needle: rule.name,
+        encodings,
+        asciiOffset: ia,
+        utf8Offset: iu8,
+        utf16EvenOffset: iuEven >= 0 ? iuEven * 2 : -1,
+        utf16OddOffset: iuOdd >= 0 ? 1 + iuOdd * 2 : -1,
+      });
+    }
+  }
+
+  return {
+    ok: leaks.length === 0,
+    leaks,
+    matchedNeedles: leaks.map((l) => l.needle),
+    ruleCount: canaryRules.length,
+  };
+}
+
+/**
  * Reads `binPath` from disk, merges static SSOT rules with dynamic runtime rules
  * (`workspace_root`, `user_home`, `env_CARGO_HOME`, `env_RUSTUP_HOME`, `env_CARGO_TARGET_DIR`,
  * `runtime_username`), runs `scanBufferPrivacy`, and throws using only stable rule names
@@ -239,7 +336,7 @@ export function scanBufferPrivacy(buf, extraNeedles = [], options = {}) {
  *
  * @param {string} binPath
  * @param {Array<string | { name: string, needle: string } | { name?: string, re: RegExp }>} [extraNeedles]
- * @param {{ includePublicDistRules?: boolean, workspaceRoot?: string, env?: NodeJS.ProcessEnv, homedir?: string, runtimeUsername?: string }} [options]
+ * @param {{ includePublicDistRules?: boolean, workspaceRoot?: string, env?: NodeJS.ProcessEnv, homedir?: string, runtimeUsername?: string, canaries?: Array<string | { name?: string, token: string }> }} [options]
  */
 export function deepBinaryPrivacyScan(binPath, extraNeedles = [], options = {}) {
   assert.ok(binPath && typeof binPath === 'string', 'deepBinaryPrivacyScan requires a non-empty binPath');
@@ -260,7 +357,10 @@ export function deepBinaryPrivacyScan(binPath, extraNeedles = [], options = {}) 
     homedir: options.homedir,
     runtimeUsername: options.runtimeUsername,
   });
-  const mergedExtras = [...runtimeRules, ...extraNeedles];
+  const canaryRules = options.canaries && options.canaries.length > 0
+    ? buildCanaryPrivacyRules(options.canaries)
+    : [];
+  const mergedExtras = [...runtimeRules, ...canaryRules, ...extraNeedles];
   const result = scanBufferPrivacy(buf, mergedExtras, {
     includePublicDistRules: options.includePublicDistRules,
   });
@@ -280,14 +380,31 @@ export function deepBinaryPrivacyScan(binPath, extraNeedles = [], options = {}) 
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  const targets = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
+  const args = process.argv.slice(2);
+  const targets = [];
+  const canaries = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--canary') {
+      if (i + 1 >= args.length) {
+        console.error('Usage: --canary <synthetic-token>');
+        process.exit(2);
+      }
+      canaries.push(args[i + 1]);
+      i += 1;
+    } else if (arg.startsWith('--canary=')) {
+      canaries.push(arg.slice('--canary='.length));
+    } else if (!arg.startsWith('--')) {
+      targets.push(arg);
+    }
+  }
   if (targets.length === 0) {
-    console.error('Usage: node scripts/scan_binary_privacy.mjs <bin-path> [more-bin-paths...]');
+    console.error('Usage: node scripts/scan_binary_privacy.mjs [--canary <token>]... <bin-path> [more-bin-paths...]');
     process.exit(2);
   }
   try {
     for (const target of targets) {
-      deepBinaryPrivacyScan(target);
+      deepBinaryPrivacyScan(target, [], canaries.length > 0 ? { canaries } : {});
     }
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));

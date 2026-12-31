@@ -102,3 +102,135 @@ pub fn verify_app_command_window(
         origin_err_code,
     )
 }
+
+#[inline(never)]
+pub fn verify_main_only_window_origin(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+    denied_msg: &str,
+    origin_err_code: FusionErrorCode,
+) -> Result<(), FusionError> {
+    if label != "main" {
+        return Err(FusionError::new(
+            FusionErrorCode::Denied,
+            denied_msg,
+            false,
+            "open_panel",
+        ));
+    }
+    verify_app_window_origin(label, url_str, is_dev, true, denied_msg, origin_err_code)
+}
+
+#[inline(never)]
+pub fn verify_main_only_window(
+    window: &tauri::WebviewWindow,
+    denied_msg: &str,
+    origin_err_code: FusionErrorCode,
+) -> Result<(), FusionError> {
+    let label = window.label();
+    let url = window.url().map_err(|_| {
+        FusionError::new(
+            origin_err_code,
+            "无法读取调用窗口来源地址，已拒绝执行",
+            false,
+            "reload_window",
+        )
+    })?;
+    verify_main_only_window_origin(
+        label,
+        url.as_str(),
+        cfg!(debug_assertions),
+        denied_msg,
+        origin_err_code,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{verify_app_window_origin, verify_main_only_window_origin};
+    use axon_core::ipc_error::FusionErrorCode;
+
+    #[test]
+    fn main_only_origin_accepts_bundled_main_and_rejects_dashboard_and_external() {
+        assert!(verify_main_only_window_origin(
+            "main",
+            "http://tauri.localhost/index.html",
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_ok());
+        assert!(verify_main_only_window_origin(
+            "main",
+            "tauri://localhost/",
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_ok());
+        assert!(verify_main_only_window_origin(
+            "dashboard",
+            "http://tauri.localhost/dashboard.html",
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_err());
+        assert!(verify_main_only_window_origin(
+            "main",
+            "http://tauri.localhost/dashboard.html",
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_err());
+        assert!(verify_main_only_window_origin(
+            "main",
+            "https://evil.example.com/index.html",
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_err());
+        assert!(verify_main_only_window_origin(
+            "ball",
+            "http://tauri.localhost/ball.html",
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dash_only_origin_rejects_main_and_accepts_bundled_dashboard() {
+        assert!(verify_app_window_origin(
+            "dashboard",
+            "http://tauri.localhost/dashboard.html",
+            false,
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_ok());
+        assert!(verify_app_window_origin(
+            "main",
+            "http://tauri.localhost/index.html",
+            false,
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_err());
+        assert!(verify_app_window_origin(
+            "dashboard",
+            "https://attacker.example/dashboard.html",
+            false,
+            false,
+            "denied",
+            FusionErrorCode::Denied,
+        )
+        .is_err());
+    }
+}

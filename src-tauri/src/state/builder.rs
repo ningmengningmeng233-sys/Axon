@@ -64,6 +64,10 @@ struct AssembleStateParams {
     driver: Arc<dyn PlatformDriver>,
     pinky_proxy: Arc<PinkyProxyRuntime>,
     ext: StateExt,
+    #[cfg(feature = "agent-rules")]
+    agent_rules: Arc<crate::agent_rules::AgentRulesManager>,
+    #[cfg(feature = "multi-instance")]
+    multi_instance: Arc<crate::multi_instance::MultiInstanceManager>,
 }
 
 fn assemble_state(p: AssembleStateParams) -> Result<AppRuntimeState, AppError> {
@@ -142,6 +146,14 @@ fn assemble_state(p: AssembleStateParams) -> Result<AppRuntimeState, AppError> {
         native_control_port: Arc::new(AtomicU16::new(0)),
         native_control: AsyncMutex::new(None),
         ext: p.ext,
+        #[cfg(feature = "agent-rules")]
+        agent_rules: p.agent_rules,
+        #[cfg(feature = "agent-rules")]
+        active_rules_session_id: Mutex::new(None),
+        #[cfg(feature = "agent-rules")]
+        pending_rules_close_req: Mutex::new(None),
+        #[cfg(feature = "multi-instance")]
+        multi_instance: p.multi_instance,
         #[cfg(all(windows, feature = "fusion-p1"))]
         cage_coordinator: crate::monitor::cage::CageQueryCoordinator::new(),
     })
@@ -178,6 +190,12 @@ impl AppRuntimeState {
         });
 
         let ext = StateExt::for_test(&tmp_dir);
+        #[cfg(feature = "agent-rules")]
+        let agent_rules = Arc::new(crate::agent_rules::AgentRulesManager::new(tmp_dir.clone()));
+        #[cfg(feature = "multi-instance")]
+        let multi_instance = Arc::new(crate::multi_instance::MultiInstanceManager::new(
+            tmp_dir.clone(),
+        ));
         let monitor = Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY));
 
         let mut cfg = AppConfig::default();
@@ -223,6 +241,10 @@ impl AppRuntimeState {
             driver,
             pinky_proxy: Arc::new(PinkyProxyRuntime::default()),
             ext,
+            #[cfg(feature = "agent-rules")]
+            agent_rules,
+            #[cfg(feature = "multi-instance")]
+            multi_instance,
         })
         .expect("AxonMcpService")
     }
@@ -344,6 +366,14 @@ impl AppRuntimeState {
         let bridge_fp_root = Some(paths.root.clone());
         let data_bin_dir = Some(paths.bin_dir.clone());
         let mcp_port = cfg.port;
+        #[cfg(feature = "agent-rules")]
+        let agent_rules = Arc::new(crate::agent_rules::AgentRulesManager::new(
+            paths.root.clone(),
+        ));
+        #[cfg(feature = "multi-instance")]
+        let multi_instance = Arc::new(crate::multi_instance::MultiInstanceManager::new(
+            paths.root.clone(),
+        ));
 
         assemble_state(AssembleStateParams {
             paths: Some(paths),
@@ -376,6 +406,10 @@ impl AppRuntimeState {
             driver,
             pinky_proxy,
             ext,
+            #[cfg(feature = "agent-rules")]
+            agent_rules,
+            #[cfg(feature = "multi-instance")]
+            multi_instance,
         })
     }
 }

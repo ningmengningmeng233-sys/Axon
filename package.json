@@ -1,13 +1,13 @@
 {
   "name": "axon",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/approve/approve.test.ts src/ball/ball_state.test.ts src/ball-menu/ball_menu.test.ts src/panel/ui_contract.test.ts src/shared/analytics.test.ts src/shared/glisse_glass.test.ts src/shared/i18n/i18n_parity.test.ts src/dashboard/charts.test.ts src/dashboard/cage.test.ts gemini-extension/tests/session_sync.test.mjs gemini-extension/tests/overlay_modular.test.mjs gemini-extension/tests/plan_sync.test.mjs gemini-extension/tests/plan_lifecycle.test.mjs gemini-extension/tests/plan_alignment.test.mjs gemini-extension/tests/workflow_isolation.test.mjs scripts/lite_size_policy.test.mjs scripts/package_release_atomic.test.mjs scripts/build_update_manifest.test.mjs"
+    "test": "node --test src/approve/approve.test.ts src/ball/ball_state.test.ts src/ball-menu/ball_menu.test.ts src/panel/ui_contract.test.ts src/shared/analytics.test.ts src/shared/glisse_glass.test.ts src/shared/i18n/i18n_parity.test.ts src/dashboard/charts.test.ts src/dashboard/cage.test.ts gemini-extension/tests/session_sync.test.mjs gemini-extension/tests/overlay_modular.test.mjs gemini-extension/tests/plan_sync.test.mjs gemini-extension/tests/plan_lifecycle.test.mjs gemini-extension/tests/plan_alignment.test.mjs gemini-extension/tests/workflow_isolation.test.mjs scripts/lite_size_policy.test.mjs scripts/package_release_atomic.test.mjs scripts/build_update_manifest.test.mjs src/dashboard/agent_rules_view.test.ts src/panel/multi_instance_view.test.ts scripts/check_ipc_parity.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0"

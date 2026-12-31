@@ -4,10 +4,14 @@
 //! 3. 下载连接中断 / HTTP 错误 / 超时 -> 拒装，清理临时文件，旧版 exe 原封不动
 //! 4. 原子替换失败与新版启动自检失败 -> 自动从 `.old` 回滚恢复 `Axon.exe`，`data/secrets.enc` 100% 无损
 
-use super::manifest::{verify_update_manifest_json, AssetKind, ManifestError};
+use super::edition::{BuildEdition, CURRENT_EDITION};
+use super::manifest::{
+    current_platform_arch, exact_edition_asset_key, verify_update_manifest_json,
+    verify_update_manifest_json_for_edition, AssetKind, ManifestError,
+};
 use super::swap::{
-    build_stored_zip_bytes, failed_exe_path, old_exe_path, part_download_path,
-    pending_marker_path, staged_exe_path, StartupCheckOutcome,
+    build_stored_zip_bytes, commit_portable_swap_with, failed_exe_path, old_exe_path,
+    part_download_path, pending_marker_path, staged_exe_path, StartupCheckOutcome, SwapError,
 };
 use super::{UpdateManager, UpdateStateKind};
 use crate::config::ProxyMode;
@@ -63,7 +67,7 @@ impl PortableSandbox {
         fs::write(exe_dir.join("portable.flag"), b"").unwrap();
 
         let exe_path = exe_dir.join("Axon.exe");
-        let old_exe_bytes = b"MZ\x90\x00AXON_PORTABLE_OLD_V2_3_0_BINARY_PAYLOAD".to_vec();
+        let old_exe_bytes = build_fake_exe_with_edition("OLD_V2_3_0", CURRENT_EDITION);
         fs::write(&exe_path, &old_exe_bytes).unwrap();
 
         let secrets_path = data_dir.join("secrets.enc");
@@ -193,6 +197,52 @@ async fn spawn_mock_update_server(
     (format!("http://127.0.0.1:{}", addr.port()), asset_hits, handle)
 }
 
+fn build_fake_exe_with_edition(tag: &str, edition: BuildEdition) -> Vec<u8> {
+    let mut out = b"MZ\x90\x00AXON_PORTABLE_".to_vec();
+    out.extend_from_slice(tag.as_bytes());
+    out.push(b'_');
+    out.extend_from_slice(&edition.marker_bytes_vec());
+    out.extend_from_slice(b"_TAIL_PAYLOAD");
+    out
+}
+
+fn build_manifest_json_for_edition(
+    kp: &Ed25519KeyPair,
+    version: &str,
+    asset_url: &str,
+    sha256: &str,
+    size: usize,
+    asset_kind: &str,
+    edition: BuildEdition,
+) -> String {
+    let (platform, arch) = current_platform_arch();
+    let key = exact_edition_asset_key(platform, arch, edition);
+    let mut assets = serde_json::Map::new();
+    assets.insert(
+        key,
+        serde_json::json!({
+            "url": asset_url,
+            "sha256": sha256,
+            "size": size,
+            "asset_kind": asset_kind,
+            "edition": edition.as_str(),
+            "platform": platform,
+            "arch": arch,
+        }),
+    );
+    let val = serde_json::json!({
+        "schema_version": 2,
+        "version": version,
+        "min_version": "2.0.0",
+        "published_at": "2026-12-31T08:00:00Z",
+        "channel": "public",
+        "notes": "v2.6.0 双轨绿色版一键升级与规则/多开模块。",
+        "release_url": "https://github.com/ningmengningmeng233-sys/Axon/releases/tag/v2.6.0",
+        "assets": assets,
+    });
+    sign_manifest_value(val, kp)
+}
+
 fn build_manifest_json_for_url(
     kp: &Ed25519KeyPair,
     version: &str,
@@ -201,23 +251,15 @@ fn build_manifest_json_for_url(
     size: usize,
     asset_kind: &str,
 ) -> String {
-    let val = serde_json::json!({
-        "schema_version": 1,
-        "version": version,
-        "min_version": "2.0.0",
-        "published_at": "2026-12-27T08:00:00Z",
-        "channel": "public",
-        "notes": "v2.4.0 绿色版一键升级与首屏减法。",
-        "assets": {
-            "windows_x64": {
-                "url": asset_url,
-                "sha256": sha256,
-                "size": size,
-                "asset_kind": asset_kind
-            }
-        }
-    });
-    sign_manifest_value(val, kp)
+    build_manifest_json_for_edition(
+        kp,
+        version,
+        asset_url,
+        sha256,
+        size,
+        asset_kind,
+        CURRENT_EDITION,
+    )
 }
 
 // ============================================================================
@@ -521,7 +563,7 @@ async fn fault_injection_4_swap_and_startup_self_check_failures_auto_rollback_pr
     let sb = PortableSandbox::new();
     let (kp, pub32) = gen_test_keypair();
 
-    let new_exe_bytes = b"MZ\x90\x00AXON_PORTABLE_NEW_V2_4_0_BINARY_PAYLOAD".to_vec();
+    let new_exe_bytes = build_fake_exe_with_edition("NEW_V2_4_0", CURRENT_EDITION);
     let new_zip_bytes = build_stored_zip_bytes(&[
         ("智枢/portable.flag", b""),
         ("智枢/Axon.exe", &new_exe_bytes),
@@ -690,7 +732,7 @@ async fn happy_path_upgrade_and_healthy_startup_cleans_old_backup_and_blocks_zip
     assert!(!staged_exe_path(&sb.exe_path).exists());
 
     // 3. 正向完整升级（Windows 环境下使用真实 Deflate 压缩 ZIP 验证 .NET 流式解压，其他平台用 Stored ZIP）
-    let new_exe_bytes = b"MZ\x90\x00AXON_GENUINE_RELEASE_V2_4_0_EXE".to_vec();
+    let new_exe_bytes = build_fake_exe_with_edition("GENUINE_RELEASE_V2_4_0", CURRENT_EDITION);
     let release_zip_bytes = create_test_release_zip(&sb.exe_dir, &new_exe_bytes);
     let zip_sha = sha256_hex(&release_zip_bytes);
 
@@ -816,7 +858,8 @@ fn startup_self_check_failure_with_missing_old_backup_reports_rollback_failed_er
     // 场景 A：合法 `.update_pending.json` 自检失败，但 `.old` 备份文件不存在
     let exe_sha = super::swap::sha256_file_hex(&sb.exe_path).unwrap();
     let marker = super::swap::UpdatePendingMarker {
-        schema_version: 1,
+        schema_version: 2,
+        edition: CURRENT_EDITION.as_str().into(),
         from_version: "2.3.0".into(),
         to_version: "2.4.0".into(),
         old_exe_sha256: "0".repeat(64),
@@ -1084,4 +1127,444 @@ fn github_release_parser_rejects_draft_prerelease_and_untrusted_html_url() {
     let parsed = parse_github_release_json(ok, false).expect("trusted release parses");
     assert_eq!(parsed.version_str, "2.4.0");
     assert!(parsed.notes.contains("智枢 v2.4.0"));
+}
+
+// ============================================================================
+// 裁决 1 双轨更新器必测 6 项回归用例
+// ============================================================================
+
+#[tokio::test]
+async fn dual_track_1_same_edition_upgrade_succeeds_for_lite_and_full() {
+    for edition in [BuildEdition::Lite, BuildEdition::Full] {
+        let sb = PortableSandbox::new();
+        let old_ed_exe = build_fake_exe_with_edition("OLD_251", edition);
+        fs::write(&sb.exe_path, &old_ed_exe).unwrap();
+
+        let (kp, pub32) = gen_test_keypair();
+        let new_exe = build_fake_exe_with_edition("NEW_260", edition);
+        let zip_bytes = build_stored_zip_bytes(&[("智枢/Axon.exe", &new_exe)]);
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let asset_url = format!("{}/axon-v2.6.0-{}.zip", base_url, edition.as_str());
+        let signed = build_manifest_json_for_edition(
+            &kp,
+            "2.6.0",
+            &asset_url,
+            &zip_sha,
+            zip_bytes.len(),
+            "portable_zip",
+            edition,
+        );
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let m = signed.clone().into_bytes();
+                let a = zip_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.contains("/latest.json") { m } else { a };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let manifest_url = format!("{}/latest.json", base_url);
+        let mgr = UpdateManager::new_for_test(
+            Some(sb.exe_path.clone()),
+            "2.5.1",
+            pub32,
+            manifest_url.clone(),
+            manifest_url.clone(),
+            true,
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+        )
+        .with_edition(edition);
+
+        let st = mgr
+            .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+            .await
+            .expect("same-edition check succeeds");
+        assert_eq!(st.state, UpdateStateKind::Available);
+        assert!(st.can_auto_apply);
+
+        let ready = mgr
+            .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+            .await
+            .expect("same-edition swap succeeds");
+        assert_eq!(ready.state, UpdateStateKind::Ready);
+        assert_eq!(fs::read(&sb.exe_path).unwrap(), new_exe);
+
+        // 验证 UpdatePendingMarker schema_version == 2 且记录准确 edition
+        let marker_raw = fs::read_to_string(pending_marker_path(&sb.exe_dir)).unwrap();
+        let marker: super::swap::UpdatePendingMarker = serde_json::from_str(&marker_raw).unwrap();
+        assert_eq!(marker.schema_version, 2);
+        assert_eq!(marker.edition, edition.as_str());
+
+        let booted = UpdateManager::new_for_test(
+            Some(sb.exe_path.clone()),
+            "2.6.0",
+            pub32,
+            manifest_url.clone(),
+            manifest_url,
+            true,
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+        )
+        .with_edition(edition);
+        assert_eq!(
+            booted.run_startup_self_check(None),
+            StartupCheckOutcome::HealthyUpgraded {
+                from_version: "2.5.1".into(),
+                to_version: "2.6.0".into(),
+            }
+        );
+        sb.assert_data_dir_intact();
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn dual_track_2_and_3_bidirectional_cross_edition_rejection_at_manifest_and_binary_layers() {
+    for (client_ed, wrong_ed) in [
+        (BuildEdition::Lite, BuildEdition::Full),
+        (BuildEdition::Full, BuildEdition::Lite),
+    ] {
+        let sb = PortableSandbox::new();
+        let orig_exe = build_fake_exe_with_edition("ORIG_251", client_ed);
+        fs::write(&sb.exe_path, &orig_exe).unwrap();
+        let (kp, pub32) = gen_test_keypair();
+        let (platform, arch) = current_platform_arch();
+
+        // A. 清单键名虽为 client_ed，但签名覆盖的 edition 字段声明为 wrong_ed -> 必须报 EditionMismatch
+        let key = exact_edition_asset_key(platform, arch, client_ed);
+        let mut assets = serde_json::Map::new();
+        assets.insert(
+            key,
+            serde_json::json!({
+                "url": "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/wrong.zip",
+                "sha256": "b".repeat(64),
+                "size": 1024,
+                "asset_kind": "portable_zip",
+                "edition": wrong_ed.as_str(),
+                "platform": platform,
+                "arch": arch,
+            }),
+        );
+        let bad_manifest = sign_manifest_value(
+            serde_json::json!({
+                "schema_version": 2,
+                "version": "2.6.0",
+                "min_version": "2.0.0",
+                "published_at": "2026-12-31T08:00:00Z",
+                "channel": "public",
+                "notes": "bad edition",
+                "assets": assets,
+            }),
+            &kp,
+        );
+        assert!(matches!(
+            verify_update_manifest_json_for_edition(
+                &bad_manifest,
+                &pub32,
+                true,
+                client_ed,
+                platform,
+                arch,
+            ),
+            Err(ManifestError::EditionMismatch(_))
+        ));
+
+        // B. 清单合法声明 client_ed，但 ZIP 内实际塞入 wrong_ed 版 EXE -> 解包后静态扫描必须拒装并清理暂存！
+        let wrong_exe = build_fake_exe_with_edition("WRONG_BIN", wrong_ed);
+        let wrong_zip = build_stored_zip_bytes(&[("智枢/Axon.exe", &wrong_exe)]);
+        let wrong_sha = sha256_hex(&wrong_zip);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let asset_url = format!("{}/sneaky.zip", base_url);
+        let signed = build_manifest_json_for_edition(
+            &kp,
+            "2.6.0",
+            &asset_url,
+            &wrong_sha,
+            wrong_zip.len(),
+            "portable_zip",
+            client_ed,
+        );
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let m = signed.clone().into_bytes();
+                let a = wrong_zip.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.contains("/latest.json") { m } else { a };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        // 预先植入旧暂存与旧 pending，确认被主动清理
+        fs::write(staged_exe_path(&sb.exe_path), b"stale_staged").unwrap();
+        fs::write(pending_marker_path(&sb.exe_dir), b"stale_pending").unwrap();
+
+        let manifest_url = format!("{}/latest.json", base_url);
+        let mgr = UpdateManager::new_for_test(
+            Some(sb.exe_path.clone()),
+            "2.5.1",
+            pub32,
+            manifest_url.clone(),
+            manifest_url,
+            true,
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+        )
+        .with_edition(client_ed);
+
+        let err = mgr
+            .download_verify_and_swap(&ProxyMode::Direct, None, |_| {})
+            .await
+            .expect_err("wrong-edition binary inside zip must be rejected");
+        assert!(matches!(err, crate::AppError::Security(_)));
+        assert_eq!(mgr.status().state, UpdateStateKind::Error);
+        assert!(!mgr.status().can_auto_apply);
+        sb.assert_no_temp_staging_leftovers();
+        assert!(!pending_marker_path(&sb.exe_dir).exists());
+        assert_eq!(fs::read(&sb.exe_path).unwrap(), orig_exe);
+        sb.assert_data_dir_intact();
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn dual_track_4_only_other_edition_available_rejects_forbids_generic_fallback_and_cleans_staging() {
+    let sb = PortableSandbox::new();
+    let (kp, pub32) = gen_test_keypair();
+    let (platform, arch) = current_platform_arch();
+
+    // 清单包含 Full 资产 + 通用键 windows_x64/default/any + 顶层 download_url，但故意缺少 Lite 资产！
+    let full_key = exact_edition_asset_key(platform, arch, BuildEdition::Full);
+    let mut assets = serde_json::Map::new();
+    assets.insert(
+        full_key,
+        serde_json::json!({
+            "url": "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/full.zip",
+            "sha256": "c".repeat(64),
+            "size": 2048,
+            "asset_kind": "portable_zip",
+            "edition": "full",
+            "platform": platform,
+            "arch": arch,
+        }),
+    );
+    for generic_key in ["windows_x64", "default", "any"] {
+        assets.insert(
+            generic_key.to_string(),
+            serde_json::json!({
+                "url": "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/generic.zip",
+                "sha256": "d".repeat(64),
+                "size": 2048,
+                "asset_kind": "portable_zip",
+                "edition": "full",
+                "platform": platform,
+                "arch": arch,
+            }),
+        );
+    }
+    let only_full_manifest = sign_manifest_value(
+        serde_json::json!({
+            "schema_version": 2,
+            "version": "2.6.0",
+            "min_version": "2.0.0",
+            "published_at": "2026-12-31T08:00:00Z",
+            "channel": "public",
+            "notes": "only full available",
+            "download_url": "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/top.zip",
+            "sha256": "e".repeat(64),
+            "assets": assets,
+        }),
+        &kp,
+    );
+
+    let (base_url, asset_hits, srv) = spawn_mock_update_server(
+        MockRouteReply::Full {
+            status: "200 OK",
+            content_type: "application/json",
+            body: only_full_manifest.into_bytes(),
+        },
+        MockRouteReply::Full {
+            status: "200 OK",
+            content_type: "application/zip",
+            body: b"SHOULD_NEVER_DOWNLOAD".to_vec(),
+        },
+    )
+    .await;
+
+    // 预先存在旧暂存和旧待自检标记，检查失败后必须被彻底清理
+    fs::write(part_download_path(&sb.exe_dir), b"old_part").unwrap();
+    fs::write(staged_exe_path(&sb.exe_path), b"old_staged").unwrap();
+    fs::write(pending_marker_path(&sb.exe_dir), b"old_pending").unwrap();
+
+    let manifest_url = format!("{}/latest.json", base_url);
+    let lite_mgr = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.5.1",
+        pub32,
+        manifest_url.clone(),
+        manifest_url,
+        true,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    )
+    .with_edition(BuildEdition::Lite);
+
+    let err = lite_mgr
+        .check_for_update(true, &ProxyMode::Direct, None, |_| {})
+        .await
+        .expect_err("Lite client must reject Full-only manifest without falling back to generic keys");
+    assert!(matches!(err, crate::AppError::Security(_)));
+    assert_eq!(lite_mgr.status().state, UpdateStateKind::Error);
+    assert!(!lite_mgr.status().can_auto_apply);
+    assert!(lite_mgr.status().download_url.is_none());
+    assert_eq!(asset_hits.load(Ordering::SeqCst), 0);
+    sb.assert_no_temp_staging_leftovers();
+    assert!(!pending_marker_path(&sb.exe_dir).exists());
+    sb.assert_old_exe_and_data_intact();
+    srv.abort();
+}
+
+#[test]
+fn dual_track_5_v2_manifest_omits_legacy_v251_auto_apply_keys_for_safe_remind_only_migration() {
+    let (kp, pub32) = gen_test_keypair();
+    let signed_v2 = build_manifest_json_for_edition(
+        &kp,
+        "2.6.0",
+        "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/axon-lite.zip",
+        &"f".repeat(64),
+        4096,
+        "portable_zip",
+        BuildEdition::Lite,
+    );
+
+    let parsed: serde_json::Value = serde_json::from_str(&signed_v2).unwrap();
+    // 裁决 1 铁律：schema_version == 2 必须故意不写顶层 download_url 与通用键 windows_x64/default/any，
+    // 确保现网 v2.5.1（仅认 schema_version == 1 且回退通用键）无法自动替换，而是安全走仅提醒迁移流程！
+    assert_eq!(parsed["schema_version"], 2);
+    assert!(parsed.get("download_url").is_none());
+    let assets = parsed["assets"].as_object().unwrap();
+    for legacy_key in ["windows_x64", "windows-x86_64", "win-x64", "windows", "default", "any"] {
+        assert!(
+            !assets.contains_key(legacy_key),
+            "v2 manifest must NOT contain legacy key '{}'",
+            legacy_key
+        );
+    }
+
+    // 模拟现网 v2.5.1 解析逻辑：只接受 schema_version == 1
+    let v251_accepts_auto_apply = parsed["schema_version"].as_u64() == Some(1);
+    assert!(
+        !v251_accepts_auto_apply,
+        "legacy v2.5.1 must reject v2 manifest and fall back to remind-only migration"
+    );
+
+    // 而新 v2.6.0 Lite 客户端能正常验签并精确匹配
+    let (platform, arch) = current_platform_arch();
+    let verified = verify_update_manifest_json_for_edition(
+        &signed_v2,
+        &pub32,
+        false,
+        BuildEdition::Lite,
+        platform,
+        arch,
+    )
+    .expect("v2.6.0 Lite verifies v2 manifest");
+    assert_eq!(verified.edition, BuildEdition::Lite);
+    assert_eq!(verified.version_str, "2.6.0");
+}
+
+#[test]
+fn dual_track_6_cached_wrong_edition_staged_and_pending_marker_reject_and_rollback() {
+    let sb = PortableSandbox::new();
+    let lite_orig = build_fake_exe_with_edition("ORIG_LITE_251", BuildEdition::Lite);
+    fs::write(&sb.exe_path, &lite_orig).unwrap();
+
+    // A. 预先暂存一份错版（Full）二进制，直接调用 commit_portable_swap_with 必须在动 Axon.exe 前拦截！
+    let wrong_staged = staged_exe_path(&sb.exe_path);
+    let full_bin = build_fake_exe_with_edition("WRONG_FULL_260", BuildEdition::Full);
+    fs::write(&wrong_staged, &full_bin).unwrap();
+    let swap_err = commit_portable_swap_with(
+        &sb.exe_path,
+        &wrong_staged,
+        "2.5.1",
+        "2.6.0",
+        BuildEdition::Lite,
+        |s, t| fs::rename(s, t),
+    )
+    .expect_err("commit_portable_swap_with must reject pre-staged wrong-edition binary");
+    assert!(matches!(swap_err, SwapError::EditionMismatch(_)));
+    assert!(!wrong_staged.exists(), "wrong-edition staged exe must be deleted");
+    assert!(!old_exe_path(&sb.exe_path).exists());
+    assert!(!pending_marker_path(&sb.exe_dir).exists());
+    assert_eq!(fs::read(&sb.exe_path).unwrap(), lite_orig);
+    sb.assert_data_dir_intact();
+
+    // B. 模拟启动自检时 `.update_pending.json` 声明的版别与当前运行版别不符 -> 自动从 `.old` 回滚恢复且无损 data/！
+    fs::write(old_exe_path(&sb.exe_path), &lite_orig).unwrap();
+    fs::write(&sb.exe_path, &full_bin).unwrap();
+    let bad_marker = super::swap::UpdatePendingMarker {
+        schema_version: 2,
+        edition: "full".into(),
+        from_version: "2.5.1".into(),
+        to_version: "2.6.0".into(),
+        old_exe_sha256: sha256_hex(&lite_orig),
+        new_exe_sha256: sha256_hex(&full_bin),
+        created_unix: 1_700_000_000,
+    };
+    fs::write(
+        pending_marker_path(&sb.exe_dir),
+        serde_json::to_vec_pretty(&bad_marker).unwrap(),
+    )
+    .unwrap();
+
+    let (_, pub32) = gen_test_keypair();
+    let lite_boot = UpdateManager::new_for_test(
+        Some(sb.exe_path.clone()),
+        "2.6.0",
+        pub32,
+        "http://127.0.0.1:1/latest.json".into(),
+        "http://127.0.0.1:1/latest.json".into(),
+        true,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .with_edition(BuildEdition::Lite);
+
+    let outcome = lite_boot.run_startup_self_check(None);
+    assert!(matches!(outcome, StartupCheckOutcome::RolledBack { .. }));
+    assert_eq!(lite_boot.status().state, UpdateStateKind::RolledBack);
+    assert_eq!(fs::read(&sb.exe_path).unwrap(), lite_orig);
+    assert!(!old_exe_path(&sb.exe_path).exists());
+    assert!(!pending_marker_path(&sb.exe_dir).exists());
+    sb.assert_data_dir_intact();
 }

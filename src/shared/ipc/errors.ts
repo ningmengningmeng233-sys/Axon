@@ -1,4 +1,5 @@
 const ERR_MAP: ReadonlyArray<readonly [RegExp, string]> = [
+  [/FeatureUnavailable/i, '当前为 Lite 精简版，未内置此模块，请下载 Full 开箱版使用'],
   [/tokscale[\s\S]*(?:timed out|timeout)|(?:本地|历史|用量)?扫描[\s\S]*(?:timed out|timeout)/i, '本机 AI 历史扫描超时（日志体量较大），与网络无关'],
   [/econnrefused|10061|connection refused/i, '连不上目标软件，请先确认程序已打开'],
   [/getaddrinfo|eai_again|enotfound/i, '域名解析失败，请检查网络连接或代理设置'],
@@ -52,6 +53,35 @@ export function extractErrorParts(e: unknown): { message: string; detail: string
 
 export function formatIpcError(e: unknown): string {
   return extractErrorParts(e).message;
+}
+
+export class FeatureUnavailableError extends Error {
+  readonly code = 'FeatureUnavailable';
+  readonly feature: 'agent-rules' | 'multi-instance';
+
+  constructor(feature: 'agent-rules' | 'multi-instance', message: string) {
+    super(message);
+    this.name = 'FeatureUnavailableError';
+    this.feature = feature;
+  }
+}
+
+export function createFeatureUnavailableError(
+  feature: 'agent-rules' | 'multi-instance',
+): FeatureUnavailableError {
+  const label = feature === 'agent-rules' ? '规则与提示词中心' : '客户端多开管理器';
+  return new FeatureUnavailableError(
+    feature,
+    `FeatureUnavailable: 当前为 Lite 精简版，未内置「${label}」，请下载 Full 开箱版使用`,
+  );
+}
+
+export function isFeatureUnavailableError(err: unknown): err is FeatureUnavailableError {
+  if (err instanceof FeatureUnavailableError) return true;
+  if (err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'FeatureUnavailable') {
+    return true;
+  }
+  return typeof err === 'string' && err.includes('FeatureUnavailable');
 }
 
 export type RecoveryActionKind =

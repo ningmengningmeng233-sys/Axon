@@ -5,6 +5,33 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { deepBinaryPrivacyScan } from './scan_binary_privacy.mjs';
 
+const EDITION_PROFILES = Object.freeze({
+  full: Object.freeze({
+    featRules: true,
+    featMulti: true,
+    buildEdition: 'full',
+    cargoFeatures: 'custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance',
+  }),
+  rules_only: Object.freeze({
+    featRules: true,
+    featMulti: false,
+    buildEdition: 'lite',
+    cargoFeatures: 'custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules',
+  }),
+  multi_only: Object.freeze({
+    featRules: false,
+    featMulti: true,
+    buildEdition: 'lite',
+    cargoFeatures: 'custom-protocol,fusion-b04,fusion-p1,private-ext,multi-instance',
+  }),
+  lite_base: Object.freeze({
+    featRules: false,
+    featMulti: false,
+    buildEdition: 'lite',
+    cargoFeatures: 'custom-protocol,fusion-b04,fusion-p1,private-ext',
+  }),
+});
+
 const root = process.cwd();
 const isWin = process.platform === 'win32';
 const npmCmd = isWin ? 'npm.cmd' : 'npm';
@@ -23,6 +50,25 @@ const dryRun = process.argv.includes('--dry-run');
 const frontendOnly = process.argv.includes('--frontend-only');
 const skipPackage = process.argv.includes('--skip-package');
 const useTauriCli = process.argv.includes('--tauri-cli');
+
+const editionKey = (getCliArgValue('--edition') || 'full').trim();
+const editionProfile = EDITION_PROFILES[editionKey];
+assert.ok(
+  editionProfile,
+  `Invalid --edition "${editionKey}" (expected one of: ${Object.keys(EDITION_PROFILES).join(', ')})`,
+);
+
+const liteExeArg = getCliArgValue('--lite-exe');
+const fullExeArg = getCliArgValue('--full-exe');
+const isSplitExePackaging = Boolean(liteExeArg || fullExeArg);
+if (isSplitExePackaging) {
+  assert.ok(
+    liteExeArg && fullExeArg,
+    'Split-edition packaging requires BOTH --lite-exe <path> and --full-exe <path>',
+  );
+}
+const liteExePath = liteExeArg ? path.resolve(root, liteExeArg) : null;
+const fullExePath = fullExeArg ? path.resolve(root, fullExeArg) : null;
 
 const outDir = path.resolve(root, getCliArgValue('--out-dir') || 'release-dist');
 const distPublicDir = path.join(root, 'dist-public');
@@ -134,7 +180,7 @@ function writeSha256Manifest(dir, extraFiles = []) {
 }
 
 console.log(
-  `[release_public] version=${pkg.version} mode=${dryRun ? 'dry-run' : frontendOnly ? 'frontend-only' : 'full'} outDir=${outDir} targetDir=${targetDir}`,
+  `[release_public] version=${pkg.version} edition=${editionKey} buildEdition=${editionProfile.buildEdition} featRules=${editionProfile.featRules} featMulti=${editionProfile.featMulti} mode=${dryRun ? 'dry-run' : frontendOnly ? 'frontend-only' : isSplitExePackaging ? 'split-package' : 'full'} outDir=${outDir} targetDir=${targetDir}`,
 );
 
 // Step 1: Clean dist-public
@@ -151,10 +197,13 @@ const frontendEnv = {
   VITE_FUSION_TIER: 'L3',
   VITE_ENABLE_B04: '1',
   VITE_ENABLE_P1: '1',
+  VITE_FEAT_RULES: editionProfile.featRules ? '1' : '0',
+  VITE_FEAT_MULTI_INSTANCE: editionProfile.featMulti ? '1' : '0',
+  VITE_AXON_EDITION: editionProfile.buildEdition,
 };
 runStep(npmCmd, ['run', 'build'], { env: frontendEnv });
 
-// Step 3: Run release bundle gate on dist-public/
+// Step 3: Run release bundle gate on dist-public/ (strict 1,228,800 B core / 184,320 B i18n-en)
 runStep(
   process.execPath,
   [
@@ -171,103 +220,127 @@ if (frontendOnly) {
   process.exit(0);
 }
 
-// Step 4: Compile full-capability sanitized public Rust binary (private-ext enabled, personal-gateways disabled + tauri.public.conf.json + remap-path-prefix)
+// Step 4: Compile sanitized public Rust binary (or validate supplied split-edition prebuilt EXEs)
 const rustEnv = {
   ...process.env,
   CARGO_TARGET_DIR: targetDir,
   TAURI_CONFIG: publicConfRaw,
   VITE_PUBLIC_DIST: '1',
+  VITE_FEAT_RULES: frontendEnv.VITE_FEAT_RULES,
+  VITE_FEAT_MULTI_INSTANCE: frontendEnv.VITE_FEAT_MULTI_INSTANCE,
+  VITE_AXON_EDITION: editionProfile.buildEdition,
+  AXON_BUILD_EDITION: editionProfile.buildEdition,
 };
 rustEnv.RUSTFLAGS = buildSanitizedRustflags(rustEnv);
-
-if (dryRun) {
-  console.log(`[release_public] (dry-run) TAURI_CONFIG=${publicConfRaw}`);
-  console.log(`[release_public] (dry-run) RUSTFLAGS=${rustEnv.RUSTFLAGS}`);
-} else {
-  // Touch build.rs so tauri-build re-evaluates TAURI_CONFIG & embeds ../dist-public
-  const buildRs = path.join(tauriDir, 'build.rs');
-  const now = new Date();
-  fs.utimesSync(buildRs, now, now);
-}
-
-if (useTauriCli) {
-  runStep(
-    npmCmd,
-    [
-      'exec',
-      '--',
-      'tauri',
-      'build',
-      '--config',
-      'src-tauri/tauri.public.conf.json',
-      '--',
-      '--locked',
-      '--no-default-features',
-      '--features',
-      'custom-protocol,fusion-b04,fusion-p1,private-ext',
-      '-j',
-      '2',
-    ],
-    { env: rustEnv },
-  );
-} else {
-  runStep(
-    'cargo',
-    [
-      'build',
-      '--release',
-      '--locked',
-      '--no-default-features',
-      '--features',
-      'custom-protocol,fusion-b04,fusion-p1,private-ext',
-      '-j',
-      '2',
-    ],
-    { cwd: tauriDir, env: rustEnv },
-  );
-}
 
 const exeCandidates = isWin
   ? [path.join(targetDir, 'release', 'Axon.exe'), path.join(targetDir, 'release', 'axon.exe')]
   : [path.join(targetDir, 'release', 'Axon'), path.join(targetDir, 'release', 'axon')];
 
-if (dryRun) {
-  console.log(`[release_public] (dry-run) deep privacy scan -> ${exeCandidates[0]}`);
-  if (!skipPackage) {
-    console.log(
-      `[release_public] (dry-run) package_release.mjs --require-remap --public-dist --exe ${exeCandidates[0]} --out-dir ${outDir}`,
+if (isSplitExePackaging) {
+  if (dryRun) {
+    console.log(`[release_public] (dry-run) skip cargo build (prebuilt --lite-exe=${liteExePath} --full-exe=${fullExePath})`);
+    console.log(`[release_public] (dry-run) deep privacy scan -> ${liteExePath} & ${fullExePath}`);
+    if (!skipPackage) {
+      console.log(
+        `[release_public] (dry-run) package_release.mjs --require-remap --public-dist --lite-exe ${liteExePath} --full-exe ${fullExePath} --out-dir ${outDir}`,
+      );
+    }
+    console.log('[release_public] dry-run OK.');
+    process.exit(0);
+  }
+  assert.ok(fs.existsSync(liteExePath), `Missing --lite-exe binary: ${liteExePath}`);
+  assert.ok(fs.existsSync(fullExePath), `Missing --full-exe binary: ${fullExePath}`);
+  deepBinaryPrivacyScan(liteExePath);
+  deepBinaryPrivacyScan(fullExePath);
+} else {
+  if (dryRun) {
+    console.log(`[release_public] (dry-run) AXON_BUILD_EDITION=${rustEnv.AXON_BUILD_EDITION}`);
+    console.log(`[release_public] (dry-run) CARGO_FEATURES=${editionProfile.cargoFeatures}`);
+    console.log(`[release_public] (dry-run) TAURI_CONFIG=${publicConfRaw}`);
+    console.log(`[release_public] (dry-run) RUSTFLAGS=${rustEnv.RUSTFLAGS}`);
+  } else {
+    const buildRs = path.join(tauriDir, 'build.rs');
+    const now = new Date();
+    fs.utimesSync(buildRs, now, now);
+  }
+
+  if (useTauriCli) {
+    runStep(
+      npmCmd,
+      [
+        'exec',
+        '--',
+        'tauri',
+        'build',
+        '--config',
+        'src-tauri/tauri.public.conf.json',
+        '--',
+        '--locked',
+        '--no-default-features',
+        '--features',
+        editionProfile.cargoFeatures,
+        '-j',
+        '2',
+      ],
+      { env: rustEnv },
+    );
+  } else {
+    runStep(
+      'cargo',
+      [
+        'build',
+        '--release',
+        '--locked',
+        '--no-default-features',
+        '--features',
+        editionProfile.cargoFeatures,
+        '-j',
+        '2',
+      ],
+      { cwd: tauriDir, env: rustEnv },
     );
   }
-  console.log('[release_public] dry-run OK.');
-  process.exit(0);
+
+  if (dryRun) {
+    console.log(`[release_public] (dry-run) deep privacy scan -> ${exeCandidates[0]}`);
+    if (!skipPackage) {
+      console.log(
+        `[release_public] (dry-run) package_release.mjs --require-remap --public-dist --expected-edition ${editionProfile.buildEdition} --exe ${exeCandidates[0]} --out-dir ${outDir}`,
+      );
+    }
+    console.log('[release_public] dry-run OK.');
+    process.exit(0);
+  }
 }
 
-const builtExe = exeCandidates.find((p) => fs.existsSync(p));
-assert.ok(builtExe, `Built public binary not found in ${path.join(targetDir, 'release')}`);
-console.log(`[release_public] built public binary: ${builtExe} (${fs.statSync(builtExe).size} bytes, sha256=${sha256File(builtExe)})`);
+const builtExe = isSplitExePackaging ? null : exeCandidates.find((p) => fs.existsSync(p));
+if (!isSplitExePackaging) {
+  assert.ok(builtExe, `Built public binary not found in ${path.join(targetDir, 'release')}`);
+  console.log(`[release_public] built public binary: ${builtExe} (${fs.statSync(builtExe).size} bytes, sha256=${sha256File(builtExe)})`);
+  // Step 5: Deep binary ASCII + UTF-16LE privacy audit (23 baseline rules)
+  deepBinaryPrivacyScan(builtExe);
+}
 
-// Step 5: Deep binary ASCII + UTF-16LE privacy audit
-deepBinaryPrivacyScan(builtExe);
-
-// Step 6: Package release ZIPs & SHA-256 manifest
+// Step 6: Package release ZIPs & SHA-256 manifest (hard 6 MiB gate enforced via --public-dist)
 if (!skipPackage && isWin) {
   const pkgEnv = {
     ...rustEnv,
     RELEASE_VERSION: pkg.version,
   };
-  runStep(
-    process.execPath,
-    [
-      path.join(root, 'scripts/package_release.mjs'),
-      '--require-remap',
-      '--public-dist',
-      '--exe',
-      builtExe,
-      '--out-dir',
-      outDir,
-    ],
-    { env: pkgEnv },
-  );
+  const pkgArgs = [
+    path.join(root, 'scripts/package_release.mjs'),
+    '--require-remap',
+    '--public-dist',
+    ...(isSplitExePackaging
+      ? ['--lite-exe', liteExePath, '--full-exe', fullExePath]
+      : ['--expected-edition', editionProfile.buildEdition, '--exe', builtExe]),
+    '--out-dir',
+    outDir,
+  ];
+  runStep(process.execPath, pkgArgs, { env: pkgEnv });
+} else {
+  writeSha256Manifest(outDir, isSplitExePackaging ? [liteExePath, fullExePath] : [builtExe]);
 }
-writeSha256Manifest(outDir, [builtExe]);
+
 console.log('[release_public] PUBLIC_RELEASE_ALL_OK');

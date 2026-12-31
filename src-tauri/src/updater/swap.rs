@@ -4,6 +4,7 @@
 //! `.update_pending.json`、`.update_rolled_back.json`）均仅位于 `exe_dir` 根目录，
 //! **全程绝不读写、列举或触碰 `data/` 目录**。
 
+use super::edition::{detect_binary_edition, BuildEdition};
 use super::manifest::AssetKind;
 use crate::config::{atomic_write_bytes, ProxyMode};
 use crate::crypto_util::{hex_encode, sha256_context};
@@ -31,6 +32,7 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatePendingMarker {
     pub schema_version: u32,
+    pub edition: String,
     pub from_version: String,
     pub to_version: String,
     pub old_exe_sha256: String,
@@ -71,6 +73,7 @@ pub enum SwapError {
     InsecureUrl(String),
     Network(String),
     Sha256Mismatch { expected: String, actual: String },
+    EditionMismatch(String),
     UnsafeArchive(String),
     Extraction(String),
     Io(String),
@@ -89,6 +92,9 @@ impl SwapError {
                     "升级包完整性校验失败（SHA-256 不匹配：期望 {}，实际 {}），已清理临时文件并保留当前版本",
                     exp_short, act_short
                 )
+            }
+            Self::EditionMismatch(m) => {
+                format!("升级包主程序版别校验未通过（{}），已清理暂存并拒绝安装", m)
             }
             Self::UnsafeArchive(m) => format!("升级压缩包安全检查未通过：{}", m),
             Self::Extraction(m) => format!("提取新版主程序失败：{}", m),
@@ -164,6 +170,41 @@ pub fn cleanup_staging_artifacts(target_exe: &Path) {
         let _ = fs::remove_file(part_download_path(exe_dir));
     }
     let _ = fs::remove_file(staged_exe_path(target_exe));
+}
+
+/// 清理旧下载暂存、暂存主程序与 `.update_pending.json`（仅限 `exe_dir` 根目录，绝不触碰 `data/`）。
+pub fn cleanup_stale_update_artifacts(target_exe: &Path) {
+    cleanup_staging_artifacts(target_exe);
+    if let Some(exe_dir) = target_exe.parent() {
+        let _ = fs::remove_file(pending_marker_path(exe_dir));
+    }
+}
+
+/// 零执行静态扫描暂存/目标主程序的 `AXON_BUILD_EDITION=<edition>\0` 标记，验证其严格等于 `expected_edition`。
+pub fn verify_binary_file_edition(path: &Path, expected_edition: BuildEdition) -> Result<(), SwapError> {
+    let meta = fs::metadata(path).map_err(|e| {
+        SwapError::EditionMismatch(format!("无法读取主程序元数据（{}）: {}", path.display(), e))
+    })?;
+    if meta.len() == 0 || meta.len() > MAX_EXTRACTED_EXE_BYTES {
+        return Err(SwapError::EditionMismatch(format!(
+            "主程序文件大小异常（{} 字节）",
+            meta.len()
+        )));
+    }
+    let bytes = fs::read(path).map_err(|e| {
+        SwapError::EditionMismatch(format!("无法读取主程序以核验版别: {}", e))
+    })?;
+    match detect_binary_edition(&bytes) {
+        Some(found) if found == expected_edition => Ok(()),
+        Some(found) => Err(SwapError::EditionMismatch(format!(
+            "期望 {} 版，但包内主程序为 {} 版",
+            expected_edition, found
+        ))),
+        None => Err(SwapError::EditionMismatch(format!(
+            "包内主程序缺少唯一有效的版别静态标记（期望 {} 版）",
+            expected_edition
+        ))),
+    }
 }
 
 /// 严格校验 ZIP 条目名称是否安全（防 Zip-Slip 路径穿越、盘符注入、绝对路径与控制字符）。
@@ -525,19 +566,22 @@ async fn send_asset_get_once(
     };
     client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "Axon-Updater/2.4")
+        .header(reqwest::header::USER_AGENT, "Axon-Updater/2.6")
         .send()
         .await
         .map_err(|e| (e, via_proxy))
 }
 
 /// 下载升级产物至 `exe_dir/.axon_update_download.part`，流式校验 SHA-256，
-/// 并根据 `asset_kind` 提取/就位为 `Axon.exe.staged`。任何一步失败均彻底清理 `.part` 与 `.staged`。
+/// 并根据 `asset_kind` 提取/就位为 `Axon.exe.staged`，随后零执行静态校验版别标记。
+/// 任何一步失败均彻底清理 `.part` 与 `.staged`（错版时同时清理 `.update_pending.json`）。
+#[allow(clippy::too_many_arguments)]
 pub async fn download_verify_and_stage_asset<P>(
     url: &str,
     expected_sha256: &str,
     expected_size: Option<u64>,
     asset_kind: AssetKind,
+    expected_edition: BuildEdition,
     target_exe: &Path,
     proxy_mode: &ProxyMode,
     allow_loopback_http: bool,
@@ -703,11 +747,17 @@ where
         }
     }
 
+    if let Err(err) = verify_binary_file_edition(&staged_path, expected_edition) {
+        cleanup_stale_update_artifacts(target_exe);
+        return Err(err);
+    }
+
     Ok(staged_path)
 }
 
 /// 原子替换绿色版主程序：
-/// 1. 写入 `.update_pending.json` 待自检标记；
+/// 0. 替换前再次零执行静态扫描 `staged_exe` 版别标记，防止错版缓存/暂存绕过；
+/// 1. 写入 `.update_pending.json`（`schema_version: 2`, 含 `edition`）待自检标记；
 /// 2. `Axon.exe` -> `Axon.exe.old`；
 /// 3. `promote_fn(Axon.exe.staged -> Axon.exe)`；
 /// 4. 若第 3 步失败，立即回滚 `Axon.exe.old` -> `Axon.exe`，清理 `.staged` 与 `.update_pending.json`！
@@ -716,6 +766,7 @@ pub fn commit_portable_swap_with<F>(
     staged_exe: &Path,
     from_version: &str,
     to_version: &str,
+    expected_edition: BuildEdition,
     promote_fn: F,
 ) -> Result<UpdatePendingMarker, SwapError>
 where
@@ -733,6 +784,12 @@ where
     }
     if !staged_exe.is_file() {
         return Err(SwapError::Io("未找到已校验的暂存主程序".into()));
+    }
+
+    if let Err(err) = verify_binary_file_edition(staged_exe, expected_edition) {
+        let _ = fs::remove_file(staged_exe);
+        cleanup_stale_update_artifacts(target_exe);
+        return Err(err);
     }
 
     let old_sha = sha256_file_hex(target_exe).map_err(SwapError::Io)?;
@@ -755,7 +812,8 @@ where
     }
 
     let marker = UpdatePendingMarker {
-        schema_version: 1,
+        schema_version: 2,
+        edition: expected_edition.as_str().to_string(),
         from_version: from_version.to_string(),
         to_version: to_version.to_string(),
         old_exe_sha256: old_sha,
@@ -887,6 +945,7 @@ pub fn restore_old_backup(
 pub fn startup_self_check_with<F>(
     target_exe: &Path,
     current_version: &str,
+    expected_edition: BuildEdition,
     health_fn: F,
 ) -> StartupCheckOutcome
 where
@@ -945,12 +1004,26 @@ where
     };
 
     let check_result = (|| -> Result<(), String> {
-        if marker.schema_version != 1 {
-            return Err(format!("不支持的自检标记版本 {}", marker.schema_version));
+        if marker.schema_version != 2 {
+            return Err(format!(
+                "不支持的自检标记版本 {}（需要 schema_version == 2）",
+                marker.schema_version
+            ));
+        }
+        let marker_edition = BuildEdition::parse(&marker.edition).ok_or_else(|| {
+            format!("待自检标记包含未知版别 '{}'", marker.edition)
+        })?;
+        if marker_edition != expected_edition {
+            return Err(format!(
+                "待自检标记版别（{}）与当前运行版别（{}）不一致",
+                marker_edition, expected_edition
+            ));
         }
         if !target_exe.is_file() {
             return Err("未找到升级后的主程序文件".into());
         }
+        verify_binary_file_edition(target_exe, expected_edition)
+            .map_err(|e| e.user_message())?;
         let actual_sha = sha256_file_hex(target_exe)?;
         if !actual_sha.eq_ignore_ascii_case(&marker.new_exe_sha256) {
             return Err("升级后的主程序 SHA-256 与自检标记不一致".into());

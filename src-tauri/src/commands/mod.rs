@@ -1,5 +1,7 @@
 use crate::AppError;
 
+#[cfg(feature = "agent-rules")]
+pub(crate) mod agent_rules;
 pub(crate) mod app;
 pub(crate) mod approval;
 pub(crate) mod ball;
@@ -9,10 +11,14 @@ pub(crate) mod fingerprint;
 pub(crate) mod gemini_bridge;
 pub(crate) mod hub;
 pub(crate) mod monitor;
+#[cfg(feature = "multi-instance")]
+pub(crate) mod multi_instance;
 pub(crate) mod relay;
 pub(crate) mod tunnel;
 pub(crate) mod workspace;
 
+#[cfg(feature = "agent-rules")]
+pub use agent_rules::*;
 pub use app::*;
 pub use approval::*;
 pub use ball::*;
@@ -22,6 +28,8 @@ pub use fingerprint::*;
 pub use gemini_bridge::*;
 pub use hub::*;
 pub use monitor::*;
+#[cfg(feature = "multi-instance")]
+pub use multi_instance::*;
 pub use relay::*;
 pub use tunnel::*;
 pub use workspace::*;

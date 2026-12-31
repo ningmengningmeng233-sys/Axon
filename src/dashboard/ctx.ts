@@ -161,7 +161,18 @@ export function isDashboardTab(value: string | undefined): value is DashboardTab
     || value === 'projects'
     || value === 'fingerprint'
     || value === 'sessions'
+    || value === 'rules'
   );
+}
+
+/** 判定空用量占位层是否显示：rules / sessions / fingerprint 页签在无任何统计数据时也必须可正常打开。 */
+export function shouldShowDashboardEmpty(
+  tab: DashboardTab,
+  hasUsageData: boolean,
+  refreshing: boolean,
+  loading: boolean,
+): boolean {
+  return !hasUsageData && tab !== 'sessions' && tab !== 'fingerprint' && tab !== 'rules' && !refreshing && !loading;
 }
 
 export function isTrendRange(value: string | undefined): value is TrendRange {

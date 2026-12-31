@@ -19,7 +19,7 @@ use crate::mcp::tools::McpToolsPolicy;
 use crate::state::{now_unix_secs, AppRuntimeState};
 use crate::tunnel::TunnelState;
 use crate::windows::{
-    apply_surface_appearance, hide_and_schedule_dashboard_reclaim, open_or_focus_main_panel,
+    apply_surface_appearance, open_or_focus_main_panel, request_dashboard_close_or_hide,
     request_graceful_exit, show_or_create_window_bg,
 };
 use crate::AppError;
@@ -668,7 +668,7 @@ pub fn open_dashboard_window(
             matches!(
                 t.as_str(),
                 "overview" | "trends" | "clients" | "projects" | "fingerprint" | "sessions"
-            )
+            ) || (cfg!(feature = "agent-rules") && t == "rules")
         });
     let clean_model = model_hint
         .map(|m| m.trim().to_string())
@@ -696,7 +696,7 @@ pub fn open_dashboard_window(
 
 pub fn close_dashboard_window(app: AppHandle) -> Result<(), AppError> {
     if let Some(win) = app.get_webview_window("dashboard") {
-        hide_and_schedule_dashboard_reclaim(&app, &win);
+        request_dashboard_close_or_hide(&app, &win);
     }
     Ok(())
 }

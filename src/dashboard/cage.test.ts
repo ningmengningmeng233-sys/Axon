@@ -404,9 +404,11 @@ test('helper predicates, 4-theme CSS variables >=12px, sanitization, and no 7th 
   assert.doesNotMatch(cageSrc, /\bany\b|@ts-ignore/);
   assert.doesNotMatch(cageSrc, /C:\\Users|127\.0\.0\.1/);
 
-  // Exactly 6 top-level dashboard tabs (no 7th tab)
-  const tabs = [...dashHtml.matchAll(/data-tab="([^"]+)"/g)];
-  assert.equal(tabs.length, 6);
+  // Cage remains mounted inside #overviewPane (never adds a cage top-level tab); v2.6.0 adds approved 'rules' tab (total 7)
+  const tabs = [...dashHtml.matchAll(/data-tab="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(tabs.length, 7);
+  assert.ok(tabs.includes('rules'));
+  assert.ok(!tabs.includes('cage'));
 
   // Mounted inside #overviewPane only
   assert.match(dashMain, /createDashboardCageSection/);

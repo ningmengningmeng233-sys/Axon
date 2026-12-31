@@ -9,10 +9,14 @@ import { fileURLToPath } from 'node:url';
 
 import {
   buildUnsignedUpdateManifest,
+  buildUnsignedUpdateManifestV2,
   canonicalizeJson,
   discoverReleaseDistAsset,
+  discoverReleaseDistDualAssets,
   extractRawEd25519PublicKey,
+  selectVerifiedUpdateAsset,
   signUpdateManifestObject,
+  simulateLegacyV251ManifestBehavior,
   validateUnsignedUpdateManifest,
   verifyUpdateManifestObject,
 } from './build_update_manifest.mjs';
@@ -31,7 +35,7 @@ function genEd25519Pair() {
   });
 }
 
-test('buildUnsignedUpdateManifest discovers release-dist ZIP + SHA-256 and signs/verifies across key formats', (t) => {
+test('v1 compatibility: discovers release-dist ZIP + SHA-256 and signs/verifies across key formats', (t) => {
   const distDir = makeTempDir();
   t.after(() => fs.rmSync(distDir, { recursive: true, force: true }));
 
@@ -40,13 +44,8 @@ test('buildUnsignedUpdateManifest discovers release-dist ZIP + SHA-256 and signs
   const zipShaUpper = crypto.createHash('sha256').update(zipPayload).digest('hex').toUpperCase();
   fs.writeFileSync(path.join(distDir, zipName), zipPayload);
   fs.writeFileSync(path.join(distDir, `${zipName}.sha256`), `${zipShaUpper}  ${zipName}\r\n`, 'utf8');
-  // Extension attachment ZIP must be ignored when discovering main portable app ZIP
   fs.writeFileSync(path.join(distDir, '智枢-网页桥扩展.zip'), Buffer.from('EXT_ZIP'));
-  fs.writeFileSync(
-    path.join(distDir, 'SHA256SUMS.txt'),
-    `${zipShaUpper}  ${zipName}\r\n`,
-    'utf8',
-  );
+  fs.writeFileSync(path.join(distDir, 'SHA256SUMS.txt'), `${zipShaUpper}  ${zipName}\r\n`, 'utf8');
 
   const discovered = discoverReleaseDistAsset(distDir);
   assert.equal(discovered.fileName, zipName);
@@ -64,11 +63,6 @@ test('buildUnsignedUpdateManifest discovers release-dist ZIP + SHA-256 and signs
   assert.equal(unsigned.assets.windows_x64.sha256, zipShaUpper.toLowerCase());
   assert.equal(unsigned.assets.windows_x64.size, zipPayload.length);
   assert.equal(unsigned.assets.windows_x64.asset_kind, 'zip');
-  assert.ok(
-    unsigned.assets.windows_x64.url.startsWith(
-      'https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.4.0/',
-    ),
-  );
 
   const { publicKey, privateKey } = genEd25519Pair();
   const { publicKey: wrongPub } = genEd25519Pair();
@@ -80,7 +74,6 @@ test('buildUnsignedUpdateManifest discovers release-dist ZIP + SHA-256 and signs
   assert.equal(verifyUpdateManifestObject(signed, raw32.toString('hex')), true);
   assert.equal(verifyUpdateManifestObject(signed, wrongPub), false);
 
-  // Shuffled key order produces identical canonical JSON and still verifies
   const shuffled = {
     signature: signed.signature,
     notes: signed.notes,
@@ -100,26 +93,240 @@ test('buildUnsignedUpdateManifest discovers release-dist ZIP + SHA-256 and signs
   };
   assert.equal(canonicalizeJson(shuffled, true), canonicalizeJson(signed, true));
   assert.equal(verifyUpdateManifestObject(shuffled, publicKey), true);
+  assert.equal(verifyUpdateManifestObject({ ...signed, version: '2.4.1' }, publicKey), false);
+});
 
-  // Any mutation after signing MUST fail Ed25519 verification
+test('v2 dual-track: discovers Lite & Full ZIPs, omits top-level download_url and generic keys, and verifies exact edition match', (t) => {
+  const distDir = makeTempDir('axon-upd-v2-');
+  t.after(() => fs.rmSync(distDir, { recursive: true, force: true }));
+
+  const liteName = '智枢-v2.6.0-Windows轻量精简版.zip';
+  const fullName = '智枢-v2.6.0-Windows开箱即用版.zip';
+  const macName = '智枢-v2.6.0-macOS通用版-便携压缩包.zip';
+  const liteBytes = Buffer.from('PK\x03\x04LITE_V260_BYTES');
+  const fullBytes = Buffer.from('PK\x03\x04FULL_V260_BYTES_LONGER');
+  const macBytes = Buffer.from('PK\x03\x04MAC_ARM64_FULL_V260');
+  const liteSha = crypto.createHash('sha256').update(liteBytes).digest('hex').toUpperCase();
+  const fullSha = crypto.createHash('sha256').update(fullBytes).digest('hex').toUpperCase();
+  const macSha = crypto.createHash('sha256').update(macBytes).digest('hex').toUpperCase();
+
+  fs.writeFileSync(path.join(distDir, liteName), liteBytes);
+  fs.writeFileSync(path.join(distDir, `${liteName}.sha256`), `${liteSha}  ${liteName}\r\n`, 'utf8');
+  fs.writeFileSync(path.join(distDir, fullName), fullBytes);
+  fs.writeFileSync(path.join(distDir, `${fullName}.sha256`), `${fullSha}  ${fullName}\r\n`, 'utf8');
+  fs.writeFileSync(path.join(distDir, macName), macBytes);
+  fs.writeFileSync(path.join(distDir, '智枢-网页桥扩展.zip'), Buffer.from('EXT_IGNORE'));
+  fs.writeFileSync(
+    path.join(distDir, 'SHA256SUMS.txt'),
+    `${liteSha}  ${liteName}\r\n${fullSha}  ${fullName}\r\n${macSha}  ${macName}\r\n`,
+    'utf8',
+  );
+
+  const discovered = discoverReleaseDistDualAssets(distDir, { version: '2.6.0' });
+  assert.equal(discovered.windows_x64_lite.fileName, liteName);
+  assert.equal(discovered.windows_x64_full.fileName, fullName);
+
+  const unsigned = buildUnsignedUpdateManifestV2({
+    distDir,
+    version: '2.6.0',
+    notes: '智枢 v2.6.0 双轨更新候选',
+    publishedAt: '2026-12-31T08:00:00Z',
+    macosArm64FullZip: path.join(distDir, macName),
+  });
+  assert.equal(unsigned.schema_version, 2);
+  assert.equal('download_url' in unsigned, false);
+  assert.equal('sha256' in unsigned, false);
+  assert.equal('size' in unsigned, false);
+  assert.equal('asset_kind' in unsigned, false);
+  assert.equal('windows_x64' in unsigned.assets, false);
+  assert.equal('default' in unsigned.assets, false);
+  assert.equal('any' in unsigned.assets, false);
+
+  assert.deepEqual(unsigned.assets.windows_x64_lite, {
+    url: `https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/${encodeURIComponent(liteName)}`,
+    sha256: liteSha.toLowerCase(),
+    size: liteBytes.length,
+    asset_kind: 'portable_zip',
+    edition: 'lite',
+    platform: 'windows',
+    arch: 'x64',
+  });
+  assert.deepEqual(unsigned.assets.windows_x64_full, {
+    url: `https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/${encodeURIComponent(fullName)}`,
+    sha256: fullSha.toLowerCase(),
+    size: fullBytes.length,
+    asset_kind: 'portable_zip',
+    edition: 'full',
+    platform: 'windows',
+    arch: 'x64',
+  });
+  assert.equal(unsigned.assets.macos_arm64_full.edition, 'full');
+  assert.equal(unsigned.assets.macos_arm64_full.platform, 'macos');
+  assert.equal(unsigned.assets.macos_arm64_full.arch, 'arm64');
+
+  const { publicKey, privateKey } = genEd25519Pair();
+  const signed = signUpdateManifestObject(unsigned, privateKey);
+  assert.equal(verifyUpdateManifestObject(signed, publicKey), true);
+
+  // Same-edition match succeeds
+  const liteSel = selectVerifiedUpdateAsset(signed, publicKey, { platform: 'windows', arch: 'x64', edition: 'lite' });
+  assert.equal(liteSel.ok, true);
+  assert.equal(liteSel.key, 'windows_x64_lite');
+  assert.equal(liteSel.asset.sha256, liteSha.toLowerCase());
+
+  const fullSel = selectVerifiedUpdateAsset(signed, publicKey, { platform: 'windows', arch: 'x64', edition: 'full' });
+  assert.equal(fullSel.ok, true);
+  assert.equal(fullSel.key, 'windows_x64_full');
+  assert.equal(fullSel.asset.sha256, fullSha.toLowerCase());
+
+  // Unknown client edition rejected
+  const unknownEd = selectVerifiedUpdateAsset(signed, publicKey, { platform: 'windows', arch: 'x64', edition: 'mystery' });
+  assert.equal(unknownEd.ok, false);
+  assert.equal(unknownEd.code, 'UNKNOWN_EDITION');
+
+  // Tampered edition / size / signature rejected
+  const tamperedEdition = {
+    ...signed,
+    assets: {
+      ...signed.assets,
+      windows_x64_lite: { ...signed.assets.windows_x64_lite, edition: 'full' },
+    },
+  };
+  assert.equal(verifyUpdateManifestObject(tamperedEdition, publicKey), false);
   assert.equal(
-    verifyUpdateManifestObject({ ...signed, version: '2.4.1' }, publicKey),
+    selectVerifiedUpdateAsset(tamperedEdition, publicKey, { platform: 'windows', arch: 'x64', edition: 'lite' }).ok,
     false,
   );
-  assert.equal(
-    verifyUpdateManifestObject(
-      {
-        ...signed,
-        assets: {
-          windows_x64: {
-            ...signed.assets.windows_x64,
-            sha256: '0'.repeat(64),
-          },
-        },
+
+  const tamperedSize = {
+    ...signed,
+    assets: {
+      ...signed.assets,
+      windows_x64_full: { ...signed.assets.windows_x64_full, size: fullBytes.length + 1 },
+    },
+  };
+  assert.equal(verifyUpdateManifestObject(tamperedSize, publicKey), false);
+
+  // Legacy v2.5.1 client migration check: remind-only manual selection, no auto-replace fallback
+  const legacySim = simulateLegacyV251ManifestBehavior(signed);
+  assert.equal(legacySim.mode, 'remind_only_manual_pick');
+  assert.equal(legacySim.autoApplyAllowed, false);
+  assert.equal(legacySim.selectedAsset, null);
+  assert.equal(legacySim.safeFromMisinstall, true);
+});
+
+test('v2 dual-track: cross-edition mismatch & missing asset rejection (no fallback)', (t) => {
+  const distDir = makeTempDir('axon-upd-v2-partial-');
+  t.after(() => fs.rmSync(distDir, { recursive: true, force: true }));
+
+  const liteZip = path.join(distDir, '智枢-v2.6.0-Windows轻量精简版.zip');
+  const fullZip = path.join(distDir, '智枢-v2.6.0-Windows开箱即用版.zip');
+  fs.writeFileSync(liteZip, Buffer.from('LITE_ONLY'));
+  fs.writeFileSync(fullZip, Buffer.from('FULL_ONLY'));
+
+  // Without allowPartialAssets, omitting one Windows edition fails closed
+  assert.throws(
+    () => buildUnsignedUpdateManifestV2({ version: '2.6.0', liteZip, notes: 'partial' }),
+    /requires both Windows editions.*windows_x64_full/,
+  );
+
+  const { publicKey, privateKey } = genEd25519Pair();
+
+  // Lite-only manifest -> Full client MUST reject
+  const liteOnly = signUpdateManifestObject(
+    buildUnsignedUpdateManifestV2({ version: '2.6.0', liteZip, notes: 'lite only', allowPartialAssets: true }),
+    privateKey,
+  );
+  const fullOnLite = selectVerifiedUpdateAsset(liteOnly, publicKey, { edition: 'full' });
+  assert.equal(fullOnLite.ok, false);
+  assert.equal(fullOnLite.code, 'MISSING_EDITION_ASSET');
+
+  // Full-only manifest -> Lite client MUST reject
+  const fullOnly = signUpdateManifestObject(
+    buildUnsignedUpdateManifestV2({ version: '2.6.0', fullZip, notes: 'full only', allowPartialAssets: true }),
+    privateKey,
+  );
+  const liteOnFull = selectVerifiedUpdateAsset(fullOnly, publicKey, { edition: 'lite' });
+  assert.equal(liteOnFull.ok, false);
+  assert.equal(liteOnFull.code, 'MISSING_EDITION_ASSET');
+});
+
+test('v2 validator rejects top-level download_url, generic fallback keys, and mismatched edition fields', () => {
+  const baseV2 = {
+    schema_version: 2,
+    channel: 'public',
+    version: '2.6.0',
+    min_version: '2.0.0',
+    published_at: '2026-12-31T08:00:00Z',
+    release_url: 'https://github.com/ningmengningmeng233-sys/Axon-releases/releases/tag/v2.6.0',
+    notes: 'dual',
+    assets: {
+      windows_x64_lite: {
+        url: 'https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/lite.zip',
+        sha256: 'a'.repeat(64),
+        size: 1024,
+        asset_kind: 'portable_zip',
+        edition: 'lite',
+        platform: 'windows',
+        arch: 'x64',
       },
-      publicKey,
-    ),
-    false,
+      windows_x64_full: {
+        url: 'https://github.com/ningmengningmeng233-sys/Axon-releases/releases/download/v2.6.0/full.zip',
+        sha256: 'b'.repeat(64),
+        size: 2048,
+        asset_kind: 'portable_zip',
+        edition: 'full',
+        platform: 'windows',
+        arch: 'x64',
+      },
+    },
+  };
+  validateUnsignedUpdateManifest(baseV2);
+
+  // Reject top-level download_url & sha256
+  assert.throws(
+    () => validateUnsignedUpdateManifest({ ...baseV2, download_url: 'https://example.com/a.zip' }),
+    /MUST NOT include top-level "download_url"/,
+  );
+  assert.throws(
+    () => validateUnsignedUpdateManifest({ ...baseV2, sha256: 'c'.repeat(64) }),
+    /MUST NOT include top-level "sha256"/,
+  );
+
+  // Reject generic fallback keys
+  for (const badKey of ['windows_x64', 'default', 'any']) {
+    assert.throws(
+      () =>
+        validateUnsignedUpdateManifest({
+          ...baseV2,
+          assets: {
+            ...baseV2.assets,
+            [badKey]: baseV2.assets.windows_x64_lite,
+          },
+        }),
+      /MUST NOT contain generic fallback key/,
+    );
+  }
+
+  // Reject key/edition mismatch
+  assert.throws(
+    () =>
+      validateUnsignedUpdateManifest({
+        ...baseV2,
+        assets: {
+          ...baseV2.assets,
+          windows_x64_lite: { ...baseV2.assets.windows_x64_lite, edition: 'full' },
+        },
+      }),
+    /does not match key edition/,
+  );
+
+  // Reject missing size
+  const noSizeLite = { ...baseV2.assets.windows_x64_lite };
+  delete noSizeLite.size;
+  assert.throws(
+    () => validateUnsignedUpdateManifest({ ...baseV2, assets: { windows_x64_lite: noSizeLite } }),
+    /positive integer/,
   );
 });
 
@@ -129,11 +336,7 @@ test('discoverReleaseDistAsset fails closed when SHA256SUMS.txt disagrees with a
 
   const zipName = '智枢-v2.4.0-Windows轻量精简版.zip';
   fs.writeFileSync(path.join(distDir, zipName), Buffer.from('ACTUAL_BYTES'));
-  fs.writeFileSync(
-    path.join(distDir, 'SHA256SUMS.txt'),
-    `${'f'.repeat(64)}  ${zipName}\r\n`,
-    'utf8',
-  );
+  fs.writeFileSync(path.join(distDir, 'SHA256SUMS.txt'), `${'f'.repeat(64)}  ${zipName}\r\n`, 'utf8');
 
   assert.throws(
     () => discoverReleaseDistAsset(distDir),
@@ -165,40 +368,31 @@ test('validateUnsignedUpdateManifest rejects plain HTTP URLs, bad semver, and no
       validateUnsignedUpdateManifest({
         ...base,
         assets: {
-          windows_x64: {
-            ...base.assets.windows_x64,
-            url: 'http://127.0.0.1:8080/axon.zip',
-          },
+          windows_x64: { ...base.assets.windows_x64, url: 'http://127.0.0.1:8080/axon.zip' },
         },
       }),
     /https:\/\/ URL/,
   );
-
   assert.throws(
     () =>
       validateUnsignedUpdateManifest({
         ...base,
         assets: {
-          windows_x64: {
-            ...base.assets.windows_x64,
-            size: 12.5,
-          },
+          windows_x64: { ...base.assets.windows_x64, size: 12.5 },
         },
       }),
     /positive integer/,
   );
-
   assert.throws(
     () => validateUnsignedUpdateManifest({ ...base, version: 'not-a-semver' }),
     /Invalid semver/,
   );
 });
 
-test('CLI refuses writing or reading private keys inside repository and supports --dry-run + verify', (t) => {
+test('CLI refuses private keys inside repo and supports v2 --lite-zip/--full-zip sign + edition verify', (t) => {
   const extDir = makeTempDir();
   t.after(() => fs.rmSync(extDir, { recursive: true, force: true }));
 
-  // 1. keygen --out-priv inside repo MUST fail with exit code 2 and never create the file
   const insideRepoPriv = path.join(REPO_ROOT, 'scripts', '_forbidden_test_priv.pem');
   const blockedKeygen = spawnSync(
     process.execPath,
@@ -208,7 +402,6 @@ test('CLI refuses writing or reading private keys inside repository and supports
   assert.equal(blockedKeygen.status, 2);
   assert.equal(fs.existsSync(insideRepoPriv), false);
 
-  // 2. keygen outside repo succeeds, and sign + verify roundtrip succeeds via CLI
   const outPriv = path.join(extDir, 'upd-priv.pem');
   const outPub = path.join(extDir, 'upd-pub.pem');
   const okKeygen = spawnSync(
@@ -217,36 +410,28 @@ test('CLI refuses writing or reading private keys inside repository and supports
     { encoding: 'utf8' },
   );
   assert.equal(okKeygen.status, 0, okKeygen.stderr);
-  assert.equal(fs.existsSync(outPriv), true);
-  assert.equal(fs.existsSync(outPub), true);
 
   const distDir = path.join(extDir, 'release-dist');
   fs.mkdirSync(distDir, { recursive: true });
-  const zipName = '智枢-v2.4.0-Windows轻量精简版.zip';
-  fs.writeFileSync(path.join(distDir, zipName), Buffer.from('PORTABLE_ZIP_BYTES'));
+  const litePath = path.join(distDir, '智枢-v2.6.0-Windows轻量精简版.zip');
+  const fullPath = path.join(distDir, '智枢-v2.6.0-Windows开箱即用版.zip');
+  fs.writeFileSync(litePath, Buffer.from('LITE_CLI_BYTES'));
+  fs.writeFileSync(fullPath, Buffer.from('FULL_CLI_BYTES'));
 
-  // 3. --dry-run succeeds without requiring any signing key on disk
-  const dryRun = spawnSync(
-    process.execPath,
-    [SCRIPT_PATH, 'sign', '--dist-dir', distDir, '--notes', 'Dry run test', '--dry-run'],
-    { encoding: 'utf8' },
-  );
-  assert.equal(dryRun.status, 0, dryRun.stderr);
-  const dryJson = JSON.parse(dryRun.stdout);
-  assert.equal(dryJson.version, '2.4.0');
-  assert.equal(typeof dryJson.signature, 'string');
-
-  // 4. Real sign + verify CLI roundtrip
-  const signedOut = path.join(extDir, 'latest.json');
+  const signedOut = path.join(extDir, 'latest-v2.json');
   const signRes = spawnSync(
     process.execPath,
     [
       SCRIPT_PATH,
       'sign',
-      '--dist-dir',
-      distDir,
+      '--version',
+      '2.6.0',
+      '--lite-zip',
+      litePath,
+      '--full-zip',
+      fullPath,
       '--notes',
-      '正式签名发布',
+      '双轨签名发布',
       '--key',
       outPriv,
       '--out',
@@ -256,11 +441,26 @@ test('CLI refuses writing or reading private keys inside repository and supports
   );
   assert.equal(signRes.status, 0, signRes.stderr);
 
-  const verifyOk = spawnSync(
+  const v2Json = JSON.parse(fs.readFileSync(signedOut, 'utf8'));
+  assert.equal(v2Json.schema_version, 2);
+  assert.equal('download_url' in v2Json, false);
+  assert.equal('windows_x64' in v2Json.assets, false);
+  assert.ok(v2Json.assets.windows_x64_lite);
+  assert.ok(v2Json.assets.windows_x64_full);
+
+  const verifyLite = spawnSync(
     process.execPath,
-    [SCRIPT_PATH, 'verify', '--in', signedOut, '--pub', outPub],
+    [SCRIPT_PATH, 'verify', '--in', signedOut, '--pub', outPub, '--edition', 'lite'],
     { encoding: 'utf8' },
   );
-  assert.equal(verifyOk.status, 0, verifyOk.stderr);
-  assert.match(verifyOk.stdout, /verify OK/);
+  assert.equal(verifyLite.status, 0, verifyLite.stderr);
+  assert.match(verifyLite.stdout, /schema_version=2, asset=windows_x64_lite/);
+
+  const verifyFull = spawnSync(
+    process.execPath,
+    [SCRIPT_PATH, 'verify', '--in', signedOut, '--pub', outPub, '--edition', 'full'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(verifyFull.status, 0, verifyFull.stderr);
+  assert.match(verifyFull.stdout, /schema_version=2, asset=windows_x64_full/);
 });

@@ -3,6 +3,8 @@ use crate::platform::registry::WindowRegistry;
 use crate::state::AppRuntimeState;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "agent-rules")]
+use tauri::Emitter;
 use tauri::{AppHandle, Manager};
 
 struct CreatingGuard {
@@ -18,7 +20,50 @@ impl Drop for CreatingGuard {
     }
 }
 
+/// 隐藏仪表板但保留活跃/脏规则草稿：不挂起 WebView，且取消/阻断 15 秒销毁定时器，确保 20s 后重开立即可恢复。
+#[cfg(feature = "agent-rules")]
+pub(crate) fn hide_dashboard_preserving_draft(app: &AppHandle, win: &tauri::WebviewWindow) {
+    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+        st.windows.bump_dashboard_close_gen();
+    }
+    crate::platform::hide_window_native(win);
+}
+
+/// 关闭仪表板统一入口（窗口 X 关闭与 `close_dashboard_window` 共用）：
+/// 若存在受保护草稿或活跃规则编辑会话，先向 `"dashboard"` 定向发出 `dashboard://close-check`
+/// 握手，等待前端冲刷最后字符并调 `agent_rules_draft_close_ack`，绝不先挂起或直接隐藏。
+pub(crate) fn request_dashboard_close_or_hide(app: &AppHandle, win: &tauri::WebviewWindow) {
+    #[cfg(feature = "agent-rules")]
+    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+        let active_session = st
+            .active_rules_session_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if st.agent_rules.has_protected_draft() || active_session.is_some() {
+            let close_req_id = uuid::Uuid::new_v4().to_string();
+            if let Ok(mut pending) = st.pending_rules_close_req.lock() {
+                *pending = Some(close_req_id.clone());
+            }
+            let payload = crate::dto::DashboardCloseCheckPayload {
+                close_req_id,
+                session_id: active_session,
+            };
+            let _ = app.emit_to("dashboard", crate::events::EVENT_DASHBOARD_CLOSE_CHECK, payload);
+            return;
+        }
+    }
+    hide_and_schedule_dashboard_reclaim(app, win);
+}
+
 pub(crate) fn hide_and_schedule_dashboard_reclaim(app: &AppHandle, win: &tauri::WebviewWindow) {
+    #[cfg(feature = "agent-rules")]
+    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+        if st.agent_rules.has_protected_draft() {
+            hide_dashboard_preserving_draft(app, win);
+            return;
+        }
+    }
     crate::platform::hide_window_native(win);
     crate::platform::suspend_hidden_webview(win);
     crate::platform::trim_working_set();
@@ -35,8 +80,20 @@ pub(crate) fn hide_and_schedule_dashboard_reclaim(app: &AppHandle, win: &tauri::
         if reg.dashboard_close_gen() != gen {
             return;
         }
+        #[cfg(feature = "agent-rules")]
+        if let Some(st) = app_reclaim.try_state::<Arc<AppRuntimeState>>() {
+            if st.agent_rules.has_protected_draft() {
+                return;
+            }
+        }
         if let Some(dwin) = app_reclaim.get_webview_window("dashboard") {
             if !dwin.is_visible().unwrap_or(false) {
+                #[cfg(feature = "agent-rules")]
+                if let Some(st) = app_reclaim.try_state::<Arc<AppRuntimeState>>() {
+                    if let Ok(mut active) = st.active_rules_session_id.lock() {
+                        *active = None;
+                    }
+                }
                 let _ = dwin.destroy();
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 crate::platform::trim_working_set();
@@ -170,7 +227,7 @@ pub(crate) fn show_or_create_window_bg(
                 }
             }
             if label == "dashboard" {
-                hide_and_schedule_dashboard_reclaim(&app, &existing);
+                request_dashboard_close_or_hide(&app, &existing);
             } else {
                 crate::platform::hide_window_native(&existing);
                 crate::platform::suspend_hidden_webview(&existing);
@@ -181,6 +238,13 @@ pub(crate) fn show_or_create_window_bg(
         if label == "dashboard" {
             if let Some(ref reg) = reg_opt {
                 reg.bump_dashboard_close_gen();
+            }
+            #[cfg(feature = "agent-rules")]
+            if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                st.agent_rules.invalidate_plans_on_reopen();
+                if let Ok(mut pending) = st.pending_rules_close_req.lock() {
+                    *pending = None;
+                }
             }
         }
         crate::platform::resume_webview(&existing, label == "edge-dock");
@@ -324,6 +388,13 @@ pub(crate) fn show_or_create_window_bg(
                             crate::platform::center_window_inside_work_area(&built);
                         }
                         "dashboard" => {
+                            #[cfg(feature = "agent-rules")]
+                            {
+                                st.agent_rules.invalidate_plans_on_reopen();
+                                if let Ok(mut pending) = st.pending_rules_close_req.lock() {
+                                    *pending = None;
+                                }
+                            }
                             crate::platform::apply_ui_zoom(&built, zoom_u8);
                             crate::platform::center_window_inside_work_area(&built);
                         }

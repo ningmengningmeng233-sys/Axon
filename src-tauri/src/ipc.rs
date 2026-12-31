@@ -509,6 +509,68 @@ pub(crate) fn invoke_handler(
             "preview_worktree_merge" => async_arm!(invoke, "preview_worktree_merge", AllowWin::MainOrDash, commands::preview_worktree_merge, s, (jstr "sandboxId")),
             "apply_worktree_merge" => async_arm!(invoke, "apply_worktree_merge", AllowWin::MainOnly, commands::apply_worktree_merge, s, (jstr "sandboxId"), (jstr "confirmationId")),
             "discard_worktree_sandbox" => async_arm!(invoke, "discard_worktree_sandbox", AllowWin::MainOnly, commands::discard_worktree_sandbox, s, (jstr "sandboxId")),
+            // ── v2.6.0 规则与提示词中心（#[cfg(feature = "agent-rules")]，17 命令；被裁剪时无业务桩） ──
+            #[cfg(feature = "agent-rules")]
+            "open_dashboard_rules" => sync_arm!(invoke, "open_dashboard_rules", AllowWin::MainOnly, res, commands::open_dashboard_rules, a, w, s, (jostr "instance_id"), (jostr "target_id")),
+            #[cfg(feature = "agent-rules")]
+            "consume_dashboard_rules_nav" => sync_arm!(invoke, "consume_dashboard_rules_nav", AllowWin::DashOnly, res, commands::consume_dashboard_rules_nav, w, s),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_get_state" => async_arm!(invoke, "agent_rules_get_state", AllowWin::DashOnly, commands::agent_rules_get_state, w, s),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_read_target" => async_arm!(invoke, "agent_rules_read_target", AllowWin::DashOnly, commands::agent_rules_read_target, w, s, (jstr "target_id")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_register_custom_target" => async_arm!(invoke, "agent_rules_register_custom_target", AllowWin::DashOnly, commands::agent_rules_register_custom_target, w, s, (jstr "path"), (jostr "label"), (jostr "format_hint")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_remove_custom_target" => sync_arm!(invoke, "agent_rules_remove_custom_target", AllowWin::DashOnly, res, commands::agent_rules_remove_custom_target, w, s, (jstr "target_id")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_preview_plan" => async_arm!(invoke, "agent_rules_preview_plan", AllowWin::DashOnly, commands::agent_rules_preview_plan, w, s, (jstr "action"), (j "target_ids"), (jstr "draft_content"), (jostr "profile_id"), (j "repair_span")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_commit_plan" => async_arm!(invoke, "agent_rules_commit_plan", AllowWin::DashOnly, commands::agent_rules_commit_plan, w, s, (jstr "plan_id")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_recover_transaction" => async_arm!(invoke, "agent_rules_recover_transaction", AllowWin::DashOnly, commands::agent_rules_recover_transaction, w, s, (jstr "tx_id"), (jstr "action")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_list_backups" => async_arm!(invoke, "agent_rules_list_backups", AllowWin::DashOnly, commands::agent_rules_list_backups, w, s, (jstr "target_id")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_preview_restore" => async_arm!(invoke, "agent_rules_preview_restore", AllowWin::DashOnly, commands::agent_rules_preview_restore, w, s, (jstr "target_id"), (jstr "backup_id")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_preset_action" => async_arm!(invoke, "agent_rules_preset_action", AllowWin::DashOnly, commands::agent_rules_preset_action, w, s, (jstr "action"), (jostr "dir_path"), (jostr "dir_id"), (jostr "file_path"), (jostr "preset_id"), (jostr "name"), (jostr "content"), (j "page"), (j "page_size")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_scan_workspace" => async_arm!(invoke, "agent_rules_scan_workspace", AllowWin::DashOnly, commands::agent_rules_scan_workspace, w, s, (j "roots"), (j "max_depth"), (jstr "scan_id")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_cancel_scan" => sync_arm!(invoke, "agent_rules_cancel_scan", AllowWin::DashOnly, res, commands::agent_rules_cancel_scan, w, s, (jstr "scan_id")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_draft_sync" => sync_arm!(invoke, "agent_rules_draft_sync", AllowWin::DashOnly, res, commands::agent_rules_draft_sync, w, s, (jstr "session_id"), (jstr "target_key"), (j "version"), (jstr "content"), (jbool "dirty"), (jbool "ime_composing"), (j "persist_enabled")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_draft_close_ack" => sync_arm!(invoke, "agent_rules_draft_close_ack", AllowWin::DashOnly, res, commands::agent_rules_draft_close_ack, a, w, s, (jstr "close_req_id"), (jstr "session_id"), (j "ack_version"), (jbool "allow_hide"), (jostr "reason")),
+            #[cfg(feature = "agent-rules")]
+            "agent_rules_draft_clear" => sync_arm!(invoke, "agent_rules_draft_clear", AllowWin::DashOnly, res, commands::agent_rules_draft_clear, w, s, (jstr "session_id"), (j "version")),
+            // ── v2.6.0 客户端多开管理器（#[cfg(feature = "multi-instance")]，13 命令；被裁剪时无业务桩） ──
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_list_summary" => async_arm!(invoke, "multi_instance_list_summary", AllowWin::MainOrDash, commands::multi_instance_list_summary, w, s),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_catalog" => async_arm!(invoke, "multi_instance_catalog", AllowWin::MainOnly, commands::multi_instance_catalog, w, s),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_list" => async_arm!(invoke, "multi_instance_list", AllowWin::MainOnly, commands::multi_instance_list, w, s),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_preflight" => async_arm!(invoke, "multi_instance_preflight", AllowWin::MainOnly, commands::multi_instance_preflight, w, s, (jstr "adapter_id"), (jstr "name"), (jstr "root_dir"), (jostr "binary_path"), (j "custom_args"), (j "custom_env")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_create" => async_arm!(invoke, "multi_instance_create", AllowWin::MainOnly, commands::multi_instance_create, w, s, (jstr "adapter_id"), (jstr "name"), (jstr "root_dir"), (jostr "binary_path"), (j "custom_args"), (j "custom_env"), (jbool "create_shortcut")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_update" => async_arm!(invoke, "multi_instance_update", AllowWin::MainOnly, commands::multi_instance_update, w, s, (jstr "instance_id"), (j "action"), (jostr "name"), (jostr "binary_path"), (jostr "root_dir")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_launch" => async_arm!(invoke, "multi_instance_launch", AllowWin::MainOnly, commands::multi_instance_launch, w, s, (jstr "instance_id"), (jostr "workspace_dir")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_health_check" => async_arm!(invoke, "multi_instance_health_check", AllowWin::MainOnly, commands::multi_instance_health_check, w, s, (jostr "instance_id")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_shortcut_action" => async_arm!(invoke, "multi_instance_shortcut_action", AllowWin::MainOnly, commands::multi_instance_shortcut_action, w, s, (jstr "instance_id"), (j "action")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_remove" => async_arm!(invoke, "multi_instance_remove", AllowWin::MainOnly, commands::multi_instance_remove, w, s, (jstr "instance_id"), (jbool "move_data_to_trash")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_zcode_repair_preview" => async_arm!(invoke, "multi_instance_zcode_repair_preview", AllowWin::MainOnly, commands::multi_instance_zcode_repair_preview, w, s, (jostr "instance_id")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_zcode_repair_apply" => async_arm!(invoke, "multi_instance_zcode_repair_apply", AllowWin::MainOnly, commands::multi_instance_zcode_repair_apply, w, s, (jstr "repair_plan_id")),
+            #[cfg(feature = "multi-instance")]
+            "multi_instance_zcode_repair_restore" => async_arm!(invoke, "multi_instance_zcode_repair_restore", AllowWin::MainOnly, commands::multi_instance_zcode_repair_restore, w, s, (jstr "backup_id")),
             #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", AllowWin::DashOnly, commands::cage_status_once, w, s),
             _ => crate::ext::dispatch_ipc(invoke),
         }
@@ -566,9 +628,9 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_table_attaches_explicit_window_policy_to_all_156_commands() {
+    fn dispatch_table_attaches_explicit_window_policy_to_all_186_commands() {
         let policies = declared_dispatch_policies();
-        assert_eq!(policies.len(), 156, "expected exactly 156 IPC commands with ACL policies");
+        assert_eq!(policies.len(), 186, "expected exactly 186 IPC commands with ACL policies");
     }
 
     #[test]
@@ -852,6 +914,73 @@ mod tests {
                 "dashboard must not invoke MainOnly command '{}'",
                 main_only_wt_cmd
             );
+        }
+    }
+
+    #[test]
+    fn v260_rules_and_multi_instance_acl_boundaries_are_enforced() {
+        let policies = declared_dispatch_policies();
+        let low_priv = ["ball", "ball-menu", "edge-dock", "approve", "untrusted", ""];
+
+        let dash_only_rules = [
+            "consume_dashboard_rules_nav",
+            "agent_rules_get_state",
+            "agent_rules_read_target",
+            "agent_rules_register_custom_target",
+            "agent_rules_remove_custom_target",
+            "agent_rules_preview_plan",
+            "agent_rules_commit_plan",
+            "agent_rules_recover_transaction",
+            "agent_rules_list_backups",
+            "agent_rules_preview_restore",
+            "agent_rules_preset_action",
+            "agent_rules_scan_workspace",
+            "agent_rules_cancel_scan",
+            "agent_rules_draft_sync",
+            "agent_rules_draft_close_ack",
+            "agent_rules_draft_clear",
+        ];
+        for cmd in dash_only_rules {
+            let pol = policies[cmd];
+            assert_eq!(pol, AllowWin::DashOnly, "'{}' must be DashOnly", cmd);
+            assert!(is_window_allowed("dashboard", pol));
+            assert!(!is_window_allowed("main", pol), "main must be rejected on '{}'", cmd);
+            for win in low_priv {
+                assert!(!is_window_allowed(win, pol), "'{}' must be rejected on '{}'", win, cmd);
+            }
+        }
+
+        let main_only_cmds = [
+            "open_dashboard_rules",
+            "multi_instance_catalog",
+            "multi_instance_list",
+            "multi_instance_preflight",
+            "multi_instance_create",
+            "multi_instance_update",
+            "multi_instance_launch",
+            "multi_instance_health_check",
+            "multi_instance_shortcut_action",
+            "multi_instance_remove",
+            "multi_instance_zcode_repair_preview",
+            "multi_instance_zcode_repair_apply",
+            "multi_instance_zcode_repair_restore",
+        ];
+        for cmd in main_only_cmds {
+            let pol = policies[cmd];
+            assert_eq!(pol, AllowWin::MainOnly, "'{}' must be MainOnly", cmd);
+            assert!(is_window_allowed("main", pol));
+            assert!(!is_window_allowed("dashboard", pol), "dashboard must be rejected on '{}'", cmd);
+            for win in low_priv {
+                assert!(!is_window_allowed(win, pol), "'{}' must be rejected on '{}'", win, cmd);
+            }
+        }
+
+        let summary_pol = policies["multi_instance_list_summary"];
+        assert_eq!(summary_pol, AllowWin::MainOrDash);
+        assert!(is_window_allowed("main", summary_pol));
+        assert!(is_window_allowed("dashboard", summary_pol));
+        for win in low_priv {
+            assert!(!is_window_allowed(win, summary_pol));
         }
     }
 }

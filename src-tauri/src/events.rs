@@ -30,6 +30,8 @@ pub const EVENT_MCP_CONNECTED: &str = "mcp://client-connected";
 pub const EVENT_REMOTE_CONFIG_UPDATED: &str = "axon://remote-config-updated";
 pub const EVENT_UPDATE_STATUS: &str = "axon://update-status";
 pub const EVENT_LOCALE_CHANGED: &str = "axon://locale-changed";
+pub const EVENT_DASHBOARD_RULES_NAV: &str = "dashboard://rules-nav";
+pub const EVENT_DASHBOARD_CLOSE_CHECK: &str = "dashboard://close-check";
 
 pub(crate) fn sync_keep_awake(state: &AppRuntimeState) {
     let keep_pref = state

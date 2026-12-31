@@ -1,5 +1,6 @@
-//! 升级清单（`latest.json`）Ed25519 验签、平台产物解析、HTTPS 强制校验与四模式代理拉取。
+//! 升级清单（`latest.json` v2 双轨版别）Ed25519 验签、平台与版别精确匹配、HTTPS 强制校验与四模式代理拉取。
 
+use super::edition::{BuildEdition, CURRENT_EDITION};
 use crate::config::ProxyMode;
 use crate::infra::http::{
     build_probe_http_client, classify_reqwest_probe_error, is_loopback_url,
@@ -45,6 +46,7 @@ pub const ALLOW_LOOPBACK_HTTP_DEFAULT: bool =
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
     #[default]
+    #[serde(alias = "portable_zip")]
     Zip,
     Exe,
 }
@@ -57,6 +59,12 @@ pub struct UpdateAsset {
     pub size: Option<u64>,
     #[serde(default)]
     pub asset_kind: AssetKind,
+    #[serde(default)]
+    pub edition: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +80,8 @@ pub struct UpdateManifest {
     pub channel: String,
     #[serde(default, alias = "release_notes")]
     pub notes: String,
+    #[serde(default)]
+    pub release_url: Option<String>,
     #[serde(default)]
     pub assets: HashMap<String, UpdateAsset>,
     #[serde(default)]
@@ -97,6 +107,8 @@ pub struct VerifiedUpdateTarget {
     pub sha256: String,
     pub size: Option<u64>,
     pub asset_kind: AssetKind,
+    pub edition: BuildEdition,
+    pub release_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +117,7 @@ pub enum ManifestError {
     InvalidJson(String),
     InvalidSchema(String),
     Signature(String),
+    EditionMismatch(String),
     UnsupportedPlatform(String),
     InsecureUrl(String),
     Network(String),
@@ -117,7 +130,14 @@ impl ManifestError {
             Self::InvalidJson(_) => "更新清单格式损坏，无法解析".to_string(),
             Self::InvalidSchema(m) => format!("更新清单字段无效：{}", m),
             Self::Signature(_) => "更新清单数字签名校验未通过，已拒绝升级以保护安全".to_string(),
-            Self::UnsupportedPlatform(_) => "当前系统平台暂无匹配的自动升级包".to_string(),
+            Self::EditionMismatch(m) => format!("更新包版别与当前安装版别不匹配：{}", m),
+            Self::UnsupportedPlatform(m) => {
+                if m.trim().is_empty() {
+                    "当前系统平台与版别暂无匹配的自动升级包".to_string()
+                } else {
+                    m.clone()
+                }
+            }
             Self::InsecureUrl(_) => "更新下载地址未采用安全 HTTPS 协议，已拦截".to_string(),
             Self::Network(m) => format!("获取更新清单失败：{}", m),
         }
@@ -318,47 +338,115 @@ fn sanitize_notes(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn platform_asset_keys() -> &'static [&'static str] {
-    if cfg!(target_os = "windows") {
-        &["windows_x64", "windows-x86_64", "win-x64", "windows", "default", "any"]
+pub fn current_platform_arch() -> (&'static str, &'static str) {
+    let platform = if cfg!(target_os = "windows") {
+        "windows"
     } else if cfg!(target_os = "macos") {
-        if cfg!(target_arch = "aarch64") {
-            &["macos_arm64", "darwin-aarch64", "macos", "default", "any"]
-        } else {
-            &["macos_x64", "darwin-x86_64", "macos", "default", "any"]
-        }
+        "macos"
     } else {
-        &["linux_x64", "linux-x86_64", "linux", "default", "any"]
-    }
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    (platform, arch)
 }
 
-fn select_platform_asset(manifest: &UpdateManifest) -> Option<UpdateAsset> {
-    for key in platform_asset_keys() {
-        if let Some(asset) = manifest.assets.get(*key) {
-            return Some(asset.clone());
-        }
-    }
-    if cfg!(test) {
-        if let Some(asset) = manifest.assets.get("windows_x64") {
-            return Some(asset.clone());
-        }
-    }
-    if let (Some(ref url), Some(ref sha)) = (&manifest.download_url, &manifest.sha256) {
-        return Some(UpdateAsset {
-            url: url.clone(),
-            sha256: sha.clone(),
-            size: manifest.size,
-            asset_kind: manifest.asset_kind.unwrap_or_default(),
-        });
-    }
-    None
+pub fn exact_edition_asset_key(platform: &str, arch: &str, edition: BuildEdition) -> String {
+    format!("{}_{}_{}", platform, arch, edition.as_str())
 }
 
-/// 严格先执行 canonical JSON + Ed25519 验签，再校验版本、SHA-256 与 HTTPS URL。
+/// 严格按 `(platform, arch, expected_edition)` 精确查键（例如 `windows_x64_lite` / `windows_x64_full`）。
+///
+/// 裁决 1 铁律：严禁回退至通用键（`windows_x64` / `default` / `any`）、清单中第一份 ZIP 或顶层 `download_url`！
+fn select_edition_asset_strict(
+    manifest: &UpdateManifest,
+    platform: &str,
+    arch: &str,
+    expected_edition: BuildEdition,
+) -> Result<UpdateAsset, ManifestError> {
+    let exact_key = exact_edition_asset_key(platform, arch, expected_edition);
+    let Some(asset) = manifest.assets.get(&exact_key) else {
+        let other_key = exact_edition_asset_key(platform, arch, expected_edition.other());
+        if manifest.assets.contains_key(&other_key) {
+            return Err(ManifestError::EditionMismatch(format!(
+                "清单仅提供 {} 版资产（{}），缺少当前 {} 版资产（{}），已拒绝跨版自动更新",
+                expected_edition.other(),
+                other_key,
+                expected_edition,
+                exact_key
+            )));
+        }
+        return Err(ManifestError::UnsupportedPlatform(format!(
+            "未找到当前平台与版别（{}）对应的升级包配置",
+            exact_key
+        )));
+    };
+
+    let declared_ed = asset
+        .edition
+        .as_deref()
+        .and_then(BuildEdition::parse)
+        .ok_or_else(|| {
+            ManifestError::EditionMismatch(format!(
+                "资产 {} 缺少签名覆盖的有效 edition 字段（期望 {}）",
+                exact_key, expected_edition
+            ))
+        })?;
+    if declared_ed != expected_edition {
+        return Err(ManifestError::EditionMismatch(format!(
+            "期望 {} 版，但资产 {} 声明为 {} 版",
+            expected_edition, exact_key, declared_ed
+        )));
+    }
+
+    if let Some(ref declared_plat) = asset.platform {
+        if !declared_plat.trim().eq_ignore_ascii_case(platform) {
+            return Err(ManifestError::UnsupportedPlatform(format!(
+                "资产 {} 声明平台 '{}' 与当前平台 '{}' 不一致",
+                exact_key, declared_plat, platform
+            )));
+        }
+    }
+    if let Some(ref declared_arch) = asset.arch {
+        if !declared_arch.trim().eq_ignore_ascii_case(arch) {
+            return Err(ManifestError::UnsupportedPlatform(format!(
+                "资产 {} 声明架构 '{}' 与当前架构 '{}' 不一致",
+                exact_key, declared_arch, arch
+            )));
+        }
+    }
+
+    Ok(asset.clone())
+}
+
+/// 严格先执行 canonical JSON + Ed25519 验签，再按当前构建身份精确匹配 `schema_version == 2` 资产。
 pub fn verify_update_manifest_json(
     raw: &str,
     pubkey: &[u8; 32],
     allow_loopback_http: bool,
+) -> Result<VerifiedUpdateTarget, ManifestError> {
+    let (platform, arch) = current_platform_arch();
+    verify_update_manifest_json_for_edition(
+        raw,
+        pubkey,
+        allow_loopback_http,
+        CURRENT_EDITION,
+        platform,
+        arch,
+    )
+}
+
+/// 指定目标 `(expected_edition, platform, arch)` 的严格双轨清单验签与解析函数。
+pub fn verify_update_manifest_json_for_edition(
+    raw: &str,
+    pubkey: &[u8; 32],
+    allow_loopback_http: bool,
+    expected_edition: BuildEdition,
+    platform: &str,
+    arch: &str,
 ) -> Result<VerifiedUpdateTarget, ManifestError> {
     if raw.len() > UPDATE_MANIFEST_MAX_BYTES {
         return Err(ManifestError::TooLarge);
@@ -386,9 +474,9 @@ pub fn verify_update_manifest_json(
 
     let manifest: UpdateManifest = serde_json::from_value(val)
         .map_err(|e| ManifestError::InvalidSchema(e.to_string()))?;
-    if manifest.schema_version != 1 {
+    if manifest.schema_version != 2 {
         return Err(ManifestError::InvalidSchema(format!(
-            "不支持的 schema_version: {}",
+            "不支持的 schema_version: {}（双轨更新器需要 schema_version == 2）",
             manifest.schema_version
         )));
     }
@@ -405,9 +493,7 @@ pub fn verify_update_manifest_json(
         None => None,
     };
 
-    let asset = select_platform_asset(&manifest).ok_or_else(|| {
-        ManifestError::UnsupportedPlatform("未找到当前平台对应的升级包配置".into())
-    })?;
+    let asset = select_edition_asset_strict(&manifest, platform, arch, expected_edition)?;
     let clean_url = sanitize_fetch_url(&asset.url, allow_loopback_http).ok_or_else(|| {
         ManifestError::InsecureUrl(format!("不安全的下载链接: {}", asset.url))
     })?;
@@ -419,6 +505,11 @@ pub fn verify_update_manifest_json(
         }
     }
 
+    let release_url = manifest
+        .release_url
+        .as_deref()
+        .and_then(|u| sanitize_github_release_html_url(u, allow_loopback_http));
+
     Ok(VerifiedUpdateTarget {
         version_str: version.to_string(),
         version,
@@ -429,6 +520,8 @@ pub fn verify_update_manifest_json(
         sha256: clean_sha256,
         size: asset.size,
         asset_kind: asset.asset_kind,
+        edition: expected_edition,
+        release_url,
     })
 }
 
@@ -452,7 +545,7 @@ async fn send_manifest_get_once(
     };
     client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "Axon-Updater/2.4")
+        .header(reqwest::header::USER_AGENT, "Axon-Updater/2.6")
         .send()
         .await
         .map_err(|e| (e, via_proxy))
@@ -464,6 +557,7 @@ async fn fetch_single_manifest_url(
     pubkey: &[u8; 32],
     allow_loopback_http: bool,
     timeout: Duration,
+    expected_edition: BuildEdition,
 ) -> Result<VerifiedUpdateTarget, ManifestError> {
     let clean_url = sanitize_fetch_url(url, allow_loopback_http)
         .ok_or_else(|| ManifestError::InsecureUrl(format!("不安全的清单地址: {}", url)))?;
@@ -528,10 +622,18 @@ async fn fetch_single_manifest_url(
 
     let raw =
         String::from_utf8(buf).map_err(|e| ManifestError::InvalidJson(e.to_string()))?;
-    verify_update_manifest_json(&raw, pubkey, allow_loopback_http)
+    let (platform, arch) = current_platform_arch();
+    verify_update_manifest_json_for_edition(
+        &raw,
+        pubkey,
+        allow_loopback_http,
+        expected_edition,
+        platform,
+        arch,
+    )
 }
 
-/// 按主源 -> 备源顺序拉取并验签 `latest.json`（每源严格超时 `timeout`，默认 5s）。
+/// 按主源 -> 备源顺序拉取并验签 `latest.json`（使用当前编译版别身份，每源严格超时 `timeout`，默认 5s）。
 pub async fn fetch_verified_manifest_from_urls(
     urls: &[&str],
     proxy_mode: &ProxyMode,
@@ -539,8 +641,29 @@ pub async fn fetch_verified_manifest_from_urls(
     allow_loopback_http: bool,
     timeout: Duration,
 ) -> Result<VerifiedUpdateTarget, ManifestError> {
+    fetch_verified_manifest_from_urls_for_edition(
+        urls,
+        proxy_mode,
+        pubkey,
+        allow_loopback_http,
+        timeout,
+        CURRENT_EDITION,
+    )
+    .await
+}
+
+/// 按主源 -> 备源顺序拉取并按指定版别身份验签 `latest.json`。
+pub async fn fetch_verified_manifest_from_urls_for_edition(
+    urls: &[&str],
+    proxy_mode: &ProxyMode,
+    pubkey: &[u8; 32],
+    allow_loopback_http: bool,
+    timeout: Duration,
+    expected_edition: BuildEdition,
+) -> Result<VerifiedUpdateTarget, ManifestError> {
     let mut last_err = ManifestError::Network("未配置更新清单地址".into());
     let mut saw_signature_err: Option<ManifestError> = None;
+    let mut saw_edition_err: Option<ManifestError> = None;
 
     for (idx, raw_url) in urls.iter().enumerate() {
         let trimmed = raw_url.trim();
@@ -559,6 +682,7 @@ pub async fn fetch_verified_manifest_from_urls(
                 pubkey,
                 allow_loopback_http,
                 timeout,
+                expected_edition,
             ),
         )
         .await;
@@ -567,6 +691,10 @@ pub async fn fetch_verified_manifest_from_urls(
             Ok(Ok(verified)) => return Ok(verified),
             Ok(Err(err @ ManifestError::Signature(_))) => {
                 saw_signature_err = Some(err.clone());
+                last_err = err;
+            }
+            Ok(Err(err @ ManifestError::EditionMismatch(_))) => {
+                saw_edition_err = Some(err.clone());
                 last_err = err;
             }
             Ok(Err(err)) => {
@@ -580,6 +708,9 @@ pub async fn fetch_verified_manifest_from_urls(
 
     if let Some(sig_err) = saw_signature_err {
         return Err(sig_err);
+    }
+    if let Some(ed_err) = saw_edition_err {
+        return Err(ed_err);
     }
     Err(last_err)
 }
@@ -603,7 +734,7 @@ async fn send_github_release_get_once(
     };
     client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "Axon-Updater/2.4")
+        .header(reqwest::header::USER_AGENT, "Axon-Updater/2.6")
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await

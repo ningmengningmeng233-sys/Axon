@@ -1,8 +1,27 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { HAS_FEAT_MULTI_INSTANCE, HAS_FEAT_RULES } from '../channel.ts';
+import { createFeatureUnavailableError } from './errors.ts';
 import type {
   AccountRealQuotaDto,
   ActivitySessionGroup,
+  AgentRuleBackupItemDto,
+  AgentRuleCommitResultDto,
+  AgentRuleDraftClearReq,
+  AgentRuleDraftCloseAckReq,
+  AgentRuleDraftCloseAckResp,
+  AgentRuleDraftSyncAckDto,
+  AgentRuleDraftSyncReq,
+  AgentRulePresetActionReq,
+  AgentRulePresetActionResp,
+  AgentRulePreviewPlanDto,
+  AgentRulePreviewPlanReq,
+  AgentRuleReadTargetDto,
+  AgentRuleRecoverTxResultDto,
+  AgentRuleRegisterCustomReq,
+  AgentRuleScanWorkspaceResultDto,
+  AgentRulesStateDto,
+  AgentRuleTargetDto,
   AppStateSnapshot,
   AppearanceConfig,
   ApprovalRequestPayload,
@@ -21,6 +40,7 @@ import type {
   CustomApiPlanConfig,
   CustomApiPlanView,
   CustomPlanTestResult,
+  DashboardRulesNavHintDto,
   DashboardTab,
   DelegateOverviewDto,
   DeleteCustomApiPlanOptions,
@@ -50,7 +70,20 @@ import type {
   LimitProviderStatus,
   MonitorConfig,
   MonitorSnapshot,
+  MultiInstanceAdapterDto,
+  MultiInstanceCreateReq,
+  MultiInstanceCreateResultDto,
+  MultiInstanceHealthReportDto,
+  MultiInstanceLaunchResultDto,
+  MultiInstancePreflightReq,
+  MultiInstancePreflightResultDto,
+  MultiInstanceRecordDto,
+  MultiInstanceRemoveResultDto,
+  MultiInstanceShortcutResultDto,
+  MultiInstanceSummaryDto,
+  MultiInstanceUpdateReq,
   NetDiagReport,
+  OpenDashboardRulesReq,
   OwnerNoteItem,
   PeriodMonitorStats,
   PickedShortcutTarget,
@@ -87,6 +120,9 @@ import type {
   WorktreeMergePreviewDto,
   WorktreeSandboxItemDto,
   WqAction,
+  ZcodeRepairApplyResultDto,
+  ZcodeRepairPreviewDto,
+  ZcodeRepairRestoreResultDto,
 } from './types.ts';
 
 export function isTauriRuntime(): boolean {
@@ -107,6 +143,46 @@ export async function listenEvent<T>(eventName: string, handler: (payload: T) =>
 
 const z = <T>(cmd: string) => () => invokeCmd<T>(cmd);
 const c = invokeCmd;
+const rejectFeat = <T>(feat: 'agent-rules' | 'multi-instance'): Promise<T> =>
+  Promise.reject(createFeatureUnavailableError(feat));
+
+/** 分版 IPC 命令归属清单（供 scripts/check_ipc_parity.mjs 按版核对，零差额）。 */
+export const IPC_FEATURE_COMMAND_GROUPS = {
+  'agent-rules': [
+    'open_dashboard_rules',
+    'consume_dashboard_rules_nav',
+    'agent_rules_get_state',
+    'agent_rules_read_target',
+    'agent_rules_register_custom_target',
+    'agent_rules_remove_custom_target',
+    'agent_rules_preview_plan',
+    'agent_rules_commit_plan',
+    'agent_rules_recover_transaction',
+    'agent_rules_list_backups',
+    'agent_rules_preview_restore',
+    'agent_rules_preset_action',
+    'agent_rules_scan_workspace',
+    'agent_rules_cancel_scan',
+    'agent_rules_draft_sync',
+    'agent_rules_draft_close_ack',
+    'agent_rules_draft_clear',
+  ],
+  'multi-instance': [
+    'multi_instance_list_summary',
+    'multi_instance_catalog',
+    'multi_instance_list',
+    'multi_instance_preflight',
+    'multi_instance_create',
+    'multi_instance_update',
+    'multi_instance_launch',
+    'multi_instance_health_check',
+    'multi_instance_shortcut_action',
+    'multi_instance_remove',
+    'multi_instance_zcode_repair_preview',
+    'multi_instance_zcode_repair_apply',
+    'multi_instance_zcode_repair_restore',
+  ],
+} as const;
 
 function createEmptyPeriodStats(period: UsagePeriodKey): PeriodMonitorStats {
   return {
@@ -507,6 +583,248 @@ export const ipc = {
     c<WorktreeActionResultDto>('apply_worktree_merge', { sandboxId, confirmationId }),
   discardWorktreeSandbox: (sandboxId: string) =>
     c<WorktreeActionResultDto>('discard_worktree_sandbox', { sandboxId }),
+
+  // ── v2.6.0 规则与提示词中心（@feature:agent-rules，共 17 个命令） ──
+  // @feature:agent-rules
+  openDashboardRules: (req?: OpenDashboardRulesReq) =>
+    HAS_FEAT_RULES
+      ? c<void>('open_dashboard_rules', {
+          instance_id: req?.instance_id ?? null,
+          target_id: req?.target_id ?? null,
+        })
+      : rejectFeat<void>('agent-rules'),
+  // @feature:agent-rules
+  consumeDashboardRulesNav: () =>
+    HAS_FEAT_RULES
+      ? c<DashboardRulesNavHintDto | null>('consume_dashboard_rules_nav')
+      : rejectFeat<DashboardRulesNavHintDto | null>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesGetState: () =>
+    HAS_FEAT_RULES
+      ? c<AgentRulesStateDto>('agent_rules_get_state')
+      : rejectFeat<AgentRulesStateDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesReadTarget: (targetId: string) =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleReadTargetDto>('agent_rules_read_target', { target_id: targetId })
+      : rejectFeat<AgentRuleReadTargetDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesRegisterCustomTarget: (req: AgentRuleRegisterCustomReq) =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleTargetDto>('agent_rules_register_custom_target', {
+          path: req.path,
+          label: req.label ?? null,
+          format_hint: req.format_hint ?? null,
+        })
+      : rejectFeat<AgentRuleTargetDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesRemoveCustomTarget: (targetId: string) =>
+    HAS_FEAT_RULES
+      ? c<boolean>('agent_rules_remove_custom_target', { target_id: targetId })
+      : rejectFeat<boolean>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesPreviewPlan: (req: AgentRulePreviewPlanReq) =>
+    HAS_FEAT_RULES
+      ? c<AgentRulePreviewPlanDto>('agent_rules_preview_plan', {
+          action: req.action,
+          target_ids: req.target_ids,
+          draft_content: req.draft_content,
+          profile_id: req.profile_id ?? null,
+          repair_span: req.repair_span ?? null,
+        })
+      : rejectFeat<AgentRulePreviewPlanDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesCommitPlan: (planId: string) =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleCommitResultDto>('agent_rules_commit_plan', { plan_id: planId })
+      : rejectFeat<AgentRuleCommitResultDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesRecoverTransaction: (txId: string, action: 'rollback_safe' | 'dismiss') =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleRecoverTxResultDto>('agent_rules_recover_transaction', { tx_id: txId, action })
+      : rejectFeat<AgentRuleRecoverTxResultDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesListBackups: (targetId: string) =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleBackupItemDto[]>('agent_rules_list_backups', { target_id: targetId })
+      : rejectFeat<AgentRuleBackupItemDto[]>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesPreviewRestore: (targetId: string, backupId: string) =>
+    HAS_FEAT_RULES
+      ? c<AgentRulePreviewPlanDto>('agent_rules_preview_restore', {
+          target_id: targetId,
+          backup_id: backupId,
+        })
+      : rejectFeat<AgentRulePreviewPlanDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesPresetAction: (req: AgentRulePresetActionReq) =>
+    HAS_FEAT_RULES
+      ? c<AgentRulePresetActionResp>('agent_rules_preset_action', {
+          action: req.action,
+          dir_path: req.dir_path ?? null,
+          dir_id: req.dir_id ?? null,
+          file_path: req.file_path ?? null,
+          preset_id: req.preset_id ?? null,
+          name: req.name ?? null,
+          content: req.content ?? null,
+          page: req.page ?? null,
+          page_size: req.page_size ?? null,
+        })
+      : rejectFeat<AgentRulePresetActionResp>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesScanWorkspace: (roots: string[], scanId: string, maxDepth = 3) =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleScanWorkspaceResultDto>('agent_rules_scan_workspace', {
+          roots,
+          max_depth: maxDepth,
+          scan_id: scanId,
+        })
+      : rejectFeat<AgentRuleScanWorkspaceResultDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesCancelScan: (scanId: string) =>
+    HAS_FEAT_RULES
+      ? c<boolean>('agent_rules_cancel_scan', { scan_id: scanId })
+      : rejectFeat<boolean>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesDraftSync: (req: AgentRuleDraftSyncReq) =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleDraftSyncAckDto>('agent_rules_draft_sync', {
+          session_id: req.session_id,
+          target_key: req.target_key,
+          version: req.version,
+          content: req.content,
+          dirty: req.dirty,
+          ime_composing: req.ime_composing,
+          persist_enabled: req.persist_enabled ?? false,
+        })
+      : rejectFeat<AgentRuleDraftSyncAckDto>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesDraftCloseAck: (req: AgentRuleDraftCloseAckReq) =>
+    HAS_FEAT_RULES
+      ? c<AgentRuleDraftCloseAckResp>('agent_rules_draft_close_ack', {
+          close_req_id: req.close_req_id,
+          session_id: req.session_id,
+          ack_version: req.ack_version,
+          allow_hide: req.allow_hide,
+          reason: req.reason ?? null,
+        })
+      : rejectFeat<AgentRuleDraftCloseAckResp>('agent-rules'),
+  // @feature:agent-rules
+  agentRulesDraftClear: (req: AgentRuleDraftClearReq) =>
+    HAS_FEAT_RULES
+      ? c<boolean>('agent_rules_draft_clear', {
+          session_id: req.session_id,
+          version: req.version,
+        })
+      : rejectFeat<boolean>('agent-rules'),
+
+  // ── v2.6.0 客户端多开管理器（@feature:multi-instance，共 13 个命令） ──
+  // @feature:multi-instance
+  multiInstanceListSummary: () =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceSummaryDto[]>('multi_instance_list_summary')
+      : rejectFeat<MultiInstanceSummaryDto[]>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceCatalog: () =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceAdapterDto[]>('multi_instance_catalog')
+      : rejectFeat<MultiInstanceAdapterDto[]>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceList: () =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceRecordDto[]>('multi_instance_list')
+      : rejectFeat<MultiInstanceRecordDto[]>('multi-instance'),
+  // @feature:multi-instance
+  multiInstancePreflight: (req: MultiInstancePreflightReq) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstancePreflightResultDto>('multi_instance_preflight', {
+          adapter_id: req.adapter_id,
+          name: req.name,
+          root_dir: req.root_dir,
+          binary_path: req.binary_path ?? null,
+          custom_args: req.custom_args ?? null,
+          custom_env: req.custom_env ?? null,
+        })
+      : rejectFeat<MultiInstancePreflightResultDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceCreate: (req: MultiInstanceCreateReq) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceCreateResultDto>('multi_instance_create', {
+          adapter_id: req.adapter_id,
+          name: req.name,
+          root_dir: req.root_dir,
+          binary_path: req.binary_path ?? null,
+          custom_args: req.custom_args ?? null,
+          custom_env: req.custom_env ?? null,
+          create_shortcut: req.create_shortcut,
+        })
+      : rejectFeat<MultiInstanceCreateResultDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceUpdate: (req: MultiInstanceUpdateReq) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceRecordDto>('multi_instance_update', {
+          instance_id: req.instance_id,
+          action: req.action,
+          name: req.name ?? null,
+          binary_path: req.binary_path ?? null,
+          root_dir: req.root_dir ?? null,
+        })
+      : rejectFeat<MultiInstanceRecordDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceLaunch: (instanceId: string, workspaceDir?: string | null) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceLaunchResultDto>('multi_instance_launch', {
+          instance_id: instanceId,
+          workspace_dir: workspaceDir ?? null,
+        })
+      : rejectFeat<MultiInstanceLaunchResultDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceHealthCheck: (instanceId?: string | null) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceHealthReportDto>('multi_instance_health_check', {
+          instance_id: instanceId ?? null,
+        })
+      : rejectFeat<MultiInstanceHealthReportDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceShortcutAction: (
+    instanceId: string,
+    action: 'create' | 'rebuild' | 'inspect' | 'remove',
+  ) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceShortcutResultDto>('multi_instance_shortcut_action', {
+          instance_id: instanceId,
+          action,
+        })
+      : rejectFeat<MultiInstanceShortcutResultDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceRemove: (instanceId: string, moveDataToTrash: boolean) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<MultiInstanceRemoveResultDto>('multi_instance_remove', {
+          instance_id: instanceId,
+          move_data_to_trash: moveDataToTrash,
+        })
+      : rejectFeat<MultiInstanceRemoveResultDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceZcodeRepairPreview: (instanceId?: string | null) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<ZcodeRepairPreviewDto>('multi_instance_zcode_repair_preview', {
+          instance_id: instanceId ?? null,
+        })
+      : rejectFeat<ZcodeRepairPreviewDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceZcodeRepairApply: (repairPlanId: string) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<ZcodeRepairApplyResultDto>('multi_instance_zcode_repair_apply', {
+          repair_plan_id: repairPlanId,
+        })
+      : rejectFeat<ZcodeRepairApplyResultDto>('multi-instance'),
+  // @feature:multi-instance
+  multiInstanceZcodeRepairRestore: (backupId: string) =>
+    HAS_FEAT_MULTI_INSTANCE
+      ? c<ZcodeRepairRestoreResultDto>('multi_instance_zcode_repair_restore', {
+          backup_id: backupId,
+        })
+      : rejectFeat<ZcodeRepairRestoreResultDto>('multi-instance'),
 };
 
 export const envShieldSnapshot = ipc.envShieldSnapshot;

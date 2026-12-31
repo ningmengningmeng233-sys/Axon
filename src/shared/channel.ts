@@ -1,11 +1,31 @@
 import type { BallServiceLight, HubServiceProfile } from './ipc/types.ts';
 
+declare const __AXON_FEAT_RULES__: boolean | undefined;
+declare const __AXON_FEAT_MULTI_INSTANCE__: boolean | undefined;
+declare const __AXON_EDITION__: 'lite' | 'full' | undefined;
+
+export type BuildEdition = 'lite' | 'full';
+
 /**
- * 前端构建渠道单一真源（全前端唯一允许读取 `__AXON_PUBLIC_DIST__` 的模块）。
- * Vite `define` 在构建期将其折叠为布尔常量以支持死代码消除（DCE）。
+ * 前端构建渠道与分版特性单一真源（全前端唯一允许读取 `__AXON_PUBLIC_DIST__`、
+ * `__AXON_FEAT_RULES__`、`__AXON_FEAT_MULTI_INSTANCE__`、`__AXON_EDITION__` 的模块）。
+ * Vite `define` 在构建期将其折叠为布尔/字面量常量以支持死代码消除（DCE）。
  */
 export const IS_PUBLIC_DIST: boolean =
   typeof __AXON_PUBLIC_DIST__ !== 'undefined' && __AXON_PUBLIC_DIST__;
+
+export const HAS_FEAT_RULES: boolean =
+  typeof __AXON_FEAT_RULES__ === 'undefined' ? true : Boolean(__AXON_FEAT_RULES__);
+
+export const HAS_FEAT_MULTI_INSTANCE: boolean =
+  typeof __AXON_FEAT_MULTI_INSTANCE__ === 'undefined' ? true : Boolean(__AXON_FEAT_MULTI_INSTANCE__);
+
+export const BUILD_EDITION: BuildEdition =
+  typeof __AXON_EDITION__ === 'string' && (__AXON_EDITION__ === 'lite' || __AXON_EDITION__ === 'full')
+    ? __AXON_EDITION__
+    : HAS_FEAT_RULES && HAS_FEAT_MULTI_INSTANCE
+      ? 'full'
+      : 'lite';
 
 export function isPrivateServiceId(serviceId: string): boolean {
   if (IS_PUBLIC_DIST) return false;
@@ -148,8 +168,8 @@ export function formatLocalGatewaysBadge(
 
 export function getToolboxCmdkPlaceholder(): string {
   return IS_PUBLIC_DIST
-    ? '搜本地网关 / 网页额度 / 环境隔离 / 远程连接 / 模型校验 / 换肤…'
-    : '搜 hark / C1 / Magpie / 网页额度 / 防封 / 验真 / 换肤…';
+    ? '搜规则中心 / 多开管理 / 网页额度 / 本地网关 / 远程连接 / 换肤…'
+    : '搜规则 / 多开 / hark / C1 / Magpie / 网页额度 / 验真 / 换肤…';
 }
 
 export function getToolboxCmdkKeywords(): Record<string, string> {
@@ -165,6 +185,8 @@ export function getToolboxCmdkKeywords(): Record<string, string> {
         watchdog: 'watchdog 开关',
         'undo-sessions': 'undo sessions 记录',
         'orb-rules': 'orb rules 规矩 ignore 窗口',
+        'agent-rules': 'agent rules prompts agents.md claude.md gemini.md mdc 规则 提示词 预设 快照',
+        'multi-instance': 'multi instance launcher zcode cursor vscode cli 多开 分身 实例 快捷方式',
       }
     : {
         dreamskin: 'dreamskin prism 换肤 壁纸 动态 玻璃 17420',
@@ -177,5 +199,7 @@ export function getToolboxCmdkKeywords(): Record<string, string> {
         watchdog: 'watchdog 开关',
         'undo-sessions': 'undo sessions 记录',
         'orb-rules': 'orb rules 规矩 ignore 窗口',
+        'agent-rules': 'agent rules prompts agents.md claude.md gemini.md mdc 规则 提示词 预设 快照',
+        'multi-instance': 'multi instance launcher zcode cursor vscode cli 多开 分身 实例 快捷方式',
       };
 }

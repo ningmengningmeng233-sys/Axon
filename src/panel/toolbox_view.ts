@@ -3,6 +3,8 @@ import {
   formatLocalGatewaysBadge,
   getLocalGatewaysCardDesc,
   getToolboxCmdkPlaceholder,
+  HAS_FEAT_MULTI_INSTANCE,
+  HAS_FEAT_RULES,
 } from '../shared/channel.ts';
 import { renderIcon, type IconName } from '../shared/icons.ts';
 import {
@@ -23,7 +25,9 @@ export type ToolboxCardId =
   | 'fingerprint'
   | 'watchdog'
   | 'undo-sessions'
-  | 'orb-rules';
+  | 'orb-rules'
+  | 'agent-rules'
+  | 'multi-instance';
 export type ToolboxTone = 'ok' | 'warn' | 'info' | 'idle';
 export type ToolboxHealthTarget = 'approvals' | 'hub-wizard' | 'webquota' | 'env-shield' | null;
 type ToolboxTint = 'emerald' | 'teal' | 'sky' | 'indigo' | 'amber' | 'violet';
@@ -55,6 +59,10 @@ export interface ToolboxStateInput {
   sessionGroupsCount: number;
   undoableCount: number;
   appearanceLabel: string;
+  instancesRunningCount?: number;
+  instancesTotalCount?: number;
+  featAgentRules?: boolean;
+  featMultiInstance?: boolean;
 }
 
 export interface ToolboxActions {
@@ -68,6 +76,8 @@ export interface ToolboxActions {
   onToggleWatchdog: () => void;
   onOpenSessions: () => void;
   onOpenOrbRules: () => void;
+  onOpenAgentRules?: () => void;
+  onOpenMultiInstance?: () => void;
   onOpenToolboxView?: () => void;
   onOpenApprovals?: () => void;
   onOpenCmdK?: () => void;
@@ -140,6 +150,8 @@ const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, st
   ['watchdog', 'bolt', '任务完成提醒', '完成提醒', '长任务结束后自动推送桌面通知与提示音', 'emerald'],
   ['undo-sessions', 'refresh', '变更历史与撤回', '变更撤回', '按步骤对比文件改动，随时一键恢复至修改前', 'amber'],
   ['orb-rules', 'sparkle', '外观与访问规则', '外观与规则', '自定义界面主题、悬浮球样式与敏感路径保护规则', 'violet'],
+  ['agent-rules', 'terminal', '规则与提示词中心', '规则中心', '统一编辑多 Agent 全局与工作区规则、预设库与快照回滚', 'sky'],
+  ['multi-instance', 'apps', '客户端多开管理器', '多开管理', '为 16 款 AI IDE 与 CLI 创建隔离账号实例与桌面快启', 'teal'],
 ];
 
 export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
@@ -194,6 +206,19 @@ export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
       ? ['可一键接入', 'ok']
       : ['一键接入', 'info'];
 
+  const rulesEnabled = i.featAgentRules ?? i.appSnap?.feat_agent_rules ?? HAS_FEAT_RULES;
+  const multiEnabled = i.featMultiInstance ?? i.appSnap?.feat_multi_instance ?? HAS_FEAT_MULTI_INSTANCE;
+  const rulesSt: [string, ToolboxTone] = rulesEnabled ? ['宽窗编辑', 'info'] : ['Full 开箱版', 'idle'];
+  const runningInst = i.instancesRunningCount ?? 0;
+  const totalInst = i.instancesTotalCount ?? 0;
+  const multiSt: [string, ToolboxTone] = !multiEnabled
+    ? ['Full 开箱版', 'idle']
+    : runningInst > 0
+      ? [`运行中 · ${runningInst} 实例`, 'ok']
+      : totalInst > 0
+        ? [`已建 ${totalInst} 实例`, 'info']
+        : ['16 款适配', 'idle'];
+
   const pairs: Record<ToolboxCardId, readonly [string, ToolboxTone]> = {
     dreamskin: dsSt,
     'agy-lab': agySt,
@@ -210,6 +235,8 @@ export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
           ? [`${i.undoableCount} 处可还原`, 'ok']
           : ['待机', 'idle'],
     'orb-rules': [i.appearanceLabel || '默认皮肤', 'info'],
+    'agent-rules': rulesSt,
+    'multi-instance': multiSt,
   };
   return CARDS.map(([id, icon, title, shortTitle, desc, tint]) => ({
     id, icon, title, shortTitle, desc, tint, status: pairs[id][0], tone: pairs[id][1],
@@ -267,7 +294,11 @@ export const fireToolboxCard = (id: ToolboxCardId, a: ToolboxActions): void =>
                   ? a.onToggleWatchdog
                   : id === 'undo-sessions'
                     ? a.onOpenSessions
-                    : a.onOpenOrbRules)();
+                    : id === 'agent-rules'
+                      ? (a.onOpenAgentRules ?? a.onOpenOrbRules)
+                      : id === 'multi-instance'
+                        ? (a.onOpenMultiInstance ?? a.onOpenToolboxView ?? a.onOpenOrbRules)
+                        : a.onOpenOrbRules)();
 
 const defHealth = (items: ReadonlyArray<ToolboxItemState>): ToolboxHealthSummary => {
   const ok = items.filter((x) => x.tone === 'ok').length;

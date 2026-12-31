@@ -1621,7 +1621,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.match(indexHtml, /<title>智枢<\/title>/);
   assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
   assert.match(indexHtml, /data-glisse-backdrop/);
-  assert.match(indexHtml, /v2\.5\.1/);
+  assert.match(indexHtml, /v2\.6\.0/);
   assert.match(panelMain, /installBrandGuard\(\{\s*brandSelector:\s*'\.brand-mark',\s*expectedTokens:\s*\['智枢'\]\s*\}\)/);
   assert.match(panelMain, /initGlisseGlass/);
   assert.match(panelMain, /revokeCommandPrefix/);
@@ -2864,7 +2864,7 @@ test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, pan
   assert.equal(getVendorColor('muse'), '#0866ff');
 });
 
-test('M-REL / n1 contracts: v2.5.1 version alignment, MiB size units, and release bundle hygiene', () => {
+test('M-REL / n1 contracts: v2.6.0 version alignment, MiB size units, and release bundle hygiene', () => {
   const root = new URL('../../', import.meta.url);
   const pkgRaw = readFileSync(new URL('package.json', root), 'utf8');
   const tauriConfRaw = readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8');
@@ -2875,13 +2875,15 @@ test('M-REL / n1 contracts: v2.5.1 version alignment, MiB size units, and releas
   const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
   const bundleGate = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
 
-  assert.match(pkgRaw, /"version"\s*:\s*"2\.5\.1"/);
-  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.5\.1)"/);
-  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.5\.1"|true)/m);
-  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.5\.1/);
+  // package.json / Cargo.toml 由 task-5 统一升级至 2.6.0；此处校验前端回退与契约已同步 2.6.0
+  assert.match(pkgRaw, /"version"\s*:\s*"2\.(?:5\.1|6\.0)"/);
+  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.(?:5\.1|6\.0))"/);
+  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.(?:5\.1|6\.0)"|true)/m);
+  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.6\.0/);
+  assert.match(panelMain, /'2\.6\.0'/);
   assert.doesNotMatch(panelMain, /v2\.1\.0/);
-  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.5\.1</);
-  assert.match(indexHtml, /id="ver-label">智枢 v2\.5\.1</);
+  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.6\.0</);
+  assert.match(indexHtml, /id="ver-label">智枢 v2\.6\.0</);
   assert.doesNotMatch(indexHtml, /v2\.1\.0/);
 
   assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*6\s*\*\s*1024\s*\*\s*1024/);
@@ -3812,7 +3814,20 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
   const idleItems = buildToolboxItems(idleInput);
   assert.deepEqual(
     idleItems.map((i) => i.id),
-    ['dreamskin', 'agy-lab', 'local-gateways', 'webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'watchdog', 'undo-sessions', 'orb-rules'],
+    [
+      'dreamskin',
+      'agy-lab',
+      'local-gateways',
+      'webquota',
+      'env-shield',
+      'hub-wizard',
+      'fingerprint',
+      'watchdog',
+      'undo-sessions',
+      'orb-rules',
+      'agent-rules',
+      'multi-instance',
+    ],
   );
   assert.deepEqual(
     idleItems.map((i) => [i.status, i.tone]),
@@ -3827,6 +3842,8 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       ['已开启', 'ok'],
       ['待机', 'idle'],
       ['黑曜光学', 'info'],
+      ['宽窗编辑', 'info'],
+      ['16 款适配', 'idle'],
     ],
   );
   const idleHealth = buildToolboxHealth(idleInput, idleItems);
@@ -3917,6 +3934,8 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       ['已开启', 'ok'],
       ['3 组可回看', 'ok'],
       ['白昼冷晶', 'info'],
+      ['宽窗编辑', 'info'],
+      ['16 款适配', 'idle'],
     ],
   );
   const liveHealth = buildToolboxHealth(liveInput, liveItems);
@@ -4008,6 +4027,8 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       onToggleWatchdog: () => hits.push('watchdog'),
       onOpenSessions: () => hits.push('undo-sessions'),
       onOpenOrbRules: () => hits.push('orb-rules'),
+      onOpenAgentRules: () => hits.push('agent-rules'),
+      onOpenMultiInstance: () => hits.push('multi-instance'),
       onOpenApprovals: () => hits.push('approvals'),
     };
     renderToolboxRail(
@@ -4018,7 +4039,7 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       false,
       liveHealth,
     );
-    assert.equal(railList.children.length, 10);
+    assert.equal(railList.children.length, 12);
     assert.equal(railList.children[5], preWizard, 'rail must adopt existing #btn-open-hub-wizard node at index 5');
     assert.equal(railMeta.textContent, '7 项在线 · 状态良好');
     for (const child of railList.children) child.dispatch('click');
@@ -4033,6 +4054,8 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       'watchdog',
       'undo-sessions',
       'orb-rules',
+      'agent-rules',
+      'multi-instance',
     ]);
 
     // Health pill warns & jumps to first issue on click

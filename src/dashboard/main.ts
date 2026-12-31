@@ -1,5 +1,6 @@
 /* Lucian UX/UI Prompt #039,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { HAS_FEAT_RULES } from '../shared/channel.ts';
 import { initWindowLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { byId, closestEl, domEl, evOn, getUsagePeriodLabel, localTodayKey, setAttr } from '../shared/format.ts';
 import { initGlisseGlass, isReducedMotion } from '../shared/glisse_glass.ts';
@@ -11,12 +12,14 @@ import {
   listenEvent,
   TAURI_EVENTS,
   type AppearanceUpdatedPayload,
+  type DashboardCloseCheckPayload,
   type DashboardTabPayload,
   type MonitorSnapshot,
 } from '../shared/ipc.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import { applyAppearanceToDocument, syncCustomBackground } from '../shared/themes.ts';
 import { attachSlidingIndicator, bindGroupKeyNav } from '../shared/ui_moments.ts';
+import type { AgentRulesController } from './agent_rules_view.ts';
 import type { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createDashboardCageSection, type DashboardCageController } from './cage.ts';
 import { bindClientsProjectsEvents, renderClients, renderProjects } from './clients_projects_view.ts';
@@ -32,6 +35,7 @@ import {
   isExportFormat,
   renderDashSkinMenu,
   resolveExportPeriod,
+  shouldShowDashboardEmpty,
   showToast,
   state,
   syncWorkspaceMap,
@@ -48,12 +52,15 @@ export { buildDashboardErrorBannerModel, buildLimitCardErrorHint, type Dashboard
 type FingerprintController = ReturnType<typeof createFingerprintController>;
 type BridgeFingerprintController = ReturnType<typeof createBridgeFingerprintController>;
 
-const TABS = ['overview', 'trends', 'clients', 'projects', 'fingerprint', 'sessions'] as const;
+const TABS = ['overview', 'trends', 'clients', 'projects', 'fingerprint', 'sessions', 'rules'] as const;
 let uiMomentDisposers: Array<() => void> = [];
 let fpCtrl: FingerprintController | null = null;
 let fpCtrlPromise: Promise<FingerprintController> | null = null;
 let bridgeFpCtrl: BridgeFingerprintController | null = null;
 let bridgeFpCtrlPromise: Promise<BridgeFingerprintController> | null = null;
+let rulesCtrl: AgentRulesController | null = null;
+let rulesCtrlPromise: Promise<AgentRulesController | null> | null = null;
+let featAgentRulesRuntime = HAS_FEAT_RULES;
 let wqDashCtrl: DashboardWebQuotaController | null = null;
 let cageDashCtrl: DashboardCageController | null = null;
 let bridgeFpPending = false;
@@ -96,6 +103,42 @@ function ensureBridgeFpCtrl(): Promise<BridgeFingerprintController> {
       }));
 }
 
+function renderRulesLiteGuide(host: HTMLElement): void {
+  if (host.dataset.liteGuide === '1') return;
+  host.dataset.liteGuide = '1';
+  host.replaceChildren();
+  const card = domEl('div', 'dash-empty-card ar-lite-card');
+  card.append(
+    domEl('div', 'dash-empty-title', '规则与提示词中心 · Full 开箱版专属'),
+    domEl(
+      'p',
+      'dash-empty-desc',
+      '当前运行的 Lite 精简版为严守 6 MiB 体积上限未内置规则中心。下载 Full 开箱版即可统一管理多 Agent 规则、本地预设库、多文件 Diff 预演与 30 份历史快照回滚。',
+    ),
+  );
+  host.append(card);
+}
+
+function ensureRulesCtrl(): Promise<AgentRulesController | null> {
+  const host = byId('rulesPane');
+  if (!host) return Promise.resolve(null);
+  if (!HAS_FEAT_RULES || !featAgentRulesRuntime) {
+    renderRulesLiteGuide(host);
+    return Promise.resolve(null);
+  }
+  if (rulesCtrl) return Promise.resolve(rulesCtrl);
+  return (rulesCtrlPromise ??= import('./agent_rules_view.ts')
+    .then((m) => {
+      rulesCtrl = m.createAgentRulesController(host, { showToast });
+      return rulesCtrl;
+    })
+    .catch((err) => {
+      rulesCtrlPromise = null;
+      showToast(`加载规则中心失败：${formatIpcError(err)}`);
+      return null;
+    }));
+}
+
 const refreshBridgeFp = () => void ensureBridgeFpCtrl().then((c) => c.refresh());
 const syncOverviewWidgets = (active: boolean) => { wqDashCtrl?.setActive(active); cageDashCtrl?.setActive(active); };
 
@@ -117,10 +160,11 @@ function renderAll(): void {
 
   const emptyEl = byId('dashEmpty');
   if (emptyEl) {
-    emptyEl.hidden = !(!hasAnyUsageData() && state.tab !== 'sessions' && state.tab !== 'fingerprint' && !state.rf && !state.sn.loading);
+    emptyEl.hidden = !shouldShowDashboardEmpty(state.tab, hasAnyUsageData(), state.rf, state.sn.loading);
   }
 
   fpCtrl?.setViewActive?.(state.tab === 'fingerprint');
+  rulesCtrl?.setViewActive?.(state.tab === 'rules');
   syncOverviewWidgets(state.tab === 'overview' && !document.hidden);
 
   if (state.tab === 'overview') renderOverview();
@@ -133,6 +177,13 @@ function renderAll(): void {
       ctrl.setViewActive?.(state.tab === 'fingerprint');
       if (state.tab === 'fingerprint') ctrl.render(state.sn);
     });
+  } else if (state.tab === 'rules') {
+    // 严守 P0-07：切页不回跳，统计刷新绝不重渲染或覆盖正在编辑的草稿！
+    if (!rulesCtrl) {
+      void ensureRulesCtrl().then((ctrl) => {
+        if (ctrl && state.tab === 'rules') ctrl.setViewActive(true);
+      });
+    }
   } else renderSessions();
 }
 
@@ -174,6 +225,8 @@ function disposeAllDashboard(): void {
   for (const d of uiMomentDisposers) { try { d(); } catch {} }
   uiMomentDisposers = [];
   fpCtrl?.dispose?.();
+  rulesCtrl?.dispose?.();
+  rulesCtrl = null;
   wqDashCtrl?.dispose();
   wqDashCtrl = null;
   cageDashCtrl?.dispose();
@@ -320,12 +373,9 @@ async function boot(): Promise<void> {
   }
 
   try {
-    const [appState, snapshot, sessions] = await Promise.all([
-      ipc.getAppState(),
-      ipc.getMonitorSnapshot(),
-      ipc.getActivitySessions(50),
-    ]);
+    const appState = await ipc.getAppState();
     const cfg = appState.config;
+    featAgentRulesRuntime = HAS_FEAT_RULES && appState.feat_agent_rules !== false;
     syncConfigLocale(cfg.ui_locale);
     dashPrefs.ap = cfg.appearance ?? {};
     dashPrefs.sb = cfg.show_ball ?? true;
@@ -336,10 +386,23 @@ async function boot(): Promise<void> {
     void syncCustomBackground(dashPrefs.ap.background_image_rev ?? null, ipc.getBackgroundImage, document);
     renderDashSkinMenu();
     syncWorkspaceMap(appState);
+  } catch (err) {
+    if (state.tab !== 'rules') {
+      showToast(`初始化用量统计失败：${formatIpcError(err)}`);
+    }
+  }
+
+  try {
+    const [snapshot, sessions] = await Promise.all([
+      ipc.getMonitorSnapshot(),
+      ipc.getActivitySessions(50),
+    ]);
     state.sn = snapshot;
     state.se = sessions;
   } catch (err) {
-    showToast(`初始化用量统计失败：${formatIpcError(err)}`);
+    if (state.tab !== 'rules') {
+      showToast(`初始化用量统计失败：${formatIpcError(err)}`);
+    }
   }
 
   renderAll();
@@ -351,6 +414,32 @@ async function boot(): Promise<void> {
     if (hint) void ensureFpCtrl().then((c) => c.ensureLoaded().then(() => c.prefillModel(hint)));
   };
 
+  const handleRulesNavSignal = async () => {
+    state.tab = 'rules';
+    renderAll();
+    const ctrl = await ensureRulesCtrl();
+    if (!ctrl) return;
+    ctrl.setViewActive(true);
+    await ctrl.consumeNavHint();
+  };
+
+  const handleCloseCheckEvent = async (payload: DashboardCloseCheckPayload) => {
+    if (!payload?.close_req_id || !HAS_FEAT_RULES || !featAgentRulesRuntime) return;
+    if (rulesCtrl) {
+      await rulesCtrl.handleCloseCheck(payload);
+      return;
+    }
+    try {
+      await ipc.agentRulesDraftCloseAck({
+        close_req_id: payload.close_req_id,
+        session_id: payload.session_id ?? '',
+        ack_version: 0,
+        allow_hide: true,
+        reason: 'rules_not_mounted',
+      });
+    } catch {}
+  };
+
   const unlisteners = await Promise.all([
     listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (sn) => {
       const limitsSig = sn.limits.map((l) => `${l.id}:${l.status}:${l.updated_at_ms}:${l.windows.length}:${l.unavailable_reason ?? ''}:${l.error_message ?? ''}`).join(',');
@@ -360,6 +449,11 @@ async function boot(): Promise<void> {
       if (document.hidden) { dirtyDash = true; return; }
       if (sig === lastMonitorSig) return;
       lastMonitorSig = sig;
+      // 严守 P0-07：在 rules 页签时只更新顶栏状态，绝不触碰编辑器或导致切页回跳
+      if (state.tab === 'rules') {
+        updateHeaderStatus();
+        return;
+      }
       renderAll();
     }),
     listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
@@ -367,7 +461,10 @@ async function boot(): Promise<void> {
       applyAppearanceToDocument(p.appearance, p.theme, document);
       void syncCustomBackground(p.appearance.background_image_rev ?? null, ipc.getBackgroundImage, document);
       if (document.hidden) dirtyDash = true;
-      else { renderDashSkinMenu(); renderAll(); }
+      else {
+        renderDashSkinMenu();
+        if (state.tab !== 'rules') renderAll();
+      }
     }),
     listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (v) => {
       dashPrefs.sb = Boolean(v);
@@ -386,6 +483,12 @@ async function boot(): Promise<void> {
         if (p.tab === 'sessions') openSessionsSync();
       }
       if (p.tab === 'fingerprint') prefillFp(p.model_hint);
+    }),
+    listenEvent<unknown>(TAURI_EVENTS.DASHBOARD_RULES_NAV, () => {
+      void handleRulesNavSignal();
+    }),
+    listenEvent<DashboardCloseCheckPayload>(TAURI_EVENTS.DASHBOARD_CLOSE_CHECK, (payload) => {
+      void handleCloseCheckEvent(payload);
     }),
     listenEvent(TAURI_EVENTS.ACTIVITY_EVENT, () => {
       if (state.tab !== 'sessions') return;
@@ -408,6 +511,20 @@ async function boot(): Promise<void> {
     }),
   ]);
 
+  // 冷启动兜底：检查是否由主窗定向导航到规则中心（防事件先于监听器到达）
+  if (HAS_FEAT_RULES && featAgentRulesRuntime) {
+    void ipc.consumeDashboardRulesNav().then(async (hint) => {
+      if (!hint) return;
+      state.tab = 'rules';
+      renderAll();
+      const ctrl = await ensureRulesCtrl();
+      if (ctrl) {
+        ctrl.setViewActive(true);
+        await ctrl.applyNavHint(hint);
+      }
+    }).catch(() => {});
+  }
+
   let lastDashDay = localTodayKey();
   const dayTickTimer = window.setInterval(() => {
     if (document.hidden) return;
@@ -423,7 +540,14 @@ async function boot(): Promise<void> {
     if (document.visibilityState === 'visible') {
       fpCtrl?.setViewActive?.(state.tab === 'fingerprint');
       syncOverviewWidgets(state.tab === 'overview' && !document.hidden);
-      if (dirtyDash) { dirtyDash = false; renderDashSkinMenu(); renderAll(); }
+      if (state.tab === 'rules') {
+        void rulesCtrl?.onWindowReopen();
+      }
+      if (dirtyDash) {
+        dirtyDash = false;
+        renderDashSkinMenu();
+        if (state.tab !== 'rules') renderAll();
+      }
       if (dirtyDashSessions) { dirtyDashSessions = false; if (state.tab === 'sessions') void loadSessions(); }
       if (bridgeFpPending && state.tab === 'sessions') { bridgeFpPending = false; refreshBridgeFp(); }
       const nowKey = localTodayKey();

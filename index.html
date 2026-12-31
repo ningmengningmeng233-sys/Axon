@@ -277,6 +277,7 @@
         <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="远端会话与评估"></div>
         <div id="panel-webquota-view" class="view-stage subview-stage" hidden aria-label="网页额度管理"></div>
         <div id="panel-toolbox-view" class="view-stage subview-stage" hidden aria-label="整合工具箱"></div>
+        <div id="panel-multi-instance-view" class="view-stage subview-stage" hidden aria-label="客户端多开管理器"></div>
       </div>
       <aside id="panel-toolbox-rail" class="toolbox-rail" aria-label="整合工具箱">
         <div class="tb-rail-head">
@@ -284,7 +285,7 @@
             <span class="micro-label">工具箱</span>
             <button id="btn-open-cmdk" class="tb-cmdk-btn" type="button" title="快捷指令面板 (Ctrl+K)" aria-keyshortcuts="Control+K"><kbd class="tb-keycap is-wide"><span class="tb-keytop">Ctrl</span></kbd><kbd class="tb-keycap"><span class="tb-keytop">K</span></kbd></button>
           </div>
-          <button id="tb-rail-meta" class="tb-health-pill" type="button">10 项能力</button>
+          <button id="tb-rail-meta" class="tb-health-pill" type="button">12 项能力</button>
         </div>
         <div id="toolbox-rail-list" class="tb-list">
           <button id="btn-open-hub-wizard" class="tb-card" type="button" data-tb-id="hub-wizard"></button>
@@ -310,6 +311,7 @@
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24"><path d="M3 20h18M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>记录</span></button>
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="webquota"><svg viewBox="0 0 24 24"><path d="M12 2.5c1.2 5.2 4.3 8.3 9.5 9.5-5.2 1.2-8.3 4.3-9.5 9.5-1.2-5.2-4.3-8.3-9.5-9.5 5.2-1.2 8.3-4.3 9.5-9.5Z"/></svg><span>网页额度</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="multi-instance"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="8.5" height="7" rx="1.5"/><rect x="12.5" y="4" width="8.5" height="7" rx="1.5"/><rect x="3" y="13" width="8.5" height="7" rx="1.5"/><rect x="12.5" y="13" width="8.5" height="7" rx="1.5"/></svg><span>多开管理</span></button>
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="toolbox"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span>工具箱</span></button>
         </div>
       </div>
@@ -346,7 +348,7 @@
             <button class="settings-nav-item" type="button" data-settings-nav="labs">实验室 / 高级</button>
           </div>
           <div class="settings-sidebar-foot">
-            <span id="sidebar-ver-label" class="sidebar-ver-label">智枢 v2.5.1</span>
+            <span id="sidebar-ver-label" class="sidebar-ver-label">智枢 v2.6.0</span>
             <span class="foot-links">
               <a id="sidebar-link-whats-new" href="#">新版功能</a> ·
               <a id="sidebar-link-open-log" href="#">日志</a> ·
@@ -360,7 +362,7 @@
         <div id="settings-search-empty" class="empty-quiet" hidden>未找到匹配的设置项，换个关键词试试</div>
         <div id="settings-sections-host" style="display:contents"></div>
         <div class="drawer-foot">
-          <span id="ver-label">智枢 v2.5.1</span>
+          <span id="ver-label">智枢 v2.6.0</span>
           <span class="foot-links">
             <a id="link-whats-new" href="#">新版功能</a> ·
             <a id="link-open-log" href="#">日志</a> ·

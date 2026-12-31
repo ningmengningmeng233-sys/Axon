@@ -2,7 +2,7 @@ use crate::approval_flow::handle_approve_window_close_requested;
 use crate::ball::handle_ball_native_drop;
 use crate::events::{emit_ball_done, emit_ball_state, EVENT_BALL_DROP_HOVER};
 use crate::state::AppRuntimeState;
-use crate::windows::hide_and_schedule_dashboard_reclaim;
+use crate::windows::request_dashboard_close_or_hide;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, Window, WindowEvent};
 
@@ -71,11 +71,11 @@ fn handle_close_requested(window: &Window, api: &tauri::CloseRequestApi) {
             let _ = window.hide();
         }
     } else if label == "dashboard" {
-        // Hide & suspend immediately; auto-destroy after 15s idle to reclaim ~150MB RAM
+        // 先拦截关闭：若有受保护规则草稿或活跃会话，发定向 dashboard://close-check 握手冲刷；否则隐藏并 15s 回收
         api.prevent_close();
         let app = window.app_handle();
         if let Some(dwin) = app.get_webview_window("dashboard") {
-            hide_and_schedule_dashboard_reclaim(app, &dwin);
+            request_dashboard_close_or_hide(app, &dwin);
         } else {
             let _ = window.hide();
         }

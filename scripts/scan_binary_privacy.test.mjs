@@ -7,8 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   PRIVACY_SCAN_RULES,
+  buildCanaryPrivacyRules,
   buildRuntimePrivacyRules,
   deepBinaryPrivacyScan,
+  scanArtifactForCanaries,
   scanBufferPrivacy,
 } from './scan_binary_privacy.mjs';
 
@@ -324,6 +326,77 @@ test('runtime privacy rules cover workspace, home, cargo/rustup/target env, and 
     const hookRes = scanBufferPrivacy(makeAsciiBuf('flag=e2e-test-hooks'), [], { includePublicDistRules: false });
     assert.equal(hookRes.ok, false);
     assert.deepEqual(hookRes.matchedNeedles, ['e2e-test-hooks']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('baseline 23 privacy rules remain intact and synthetic canary detector catches ASCII/UTF-8/UTF-16LE leaks without echoing token', () => {
+  assert.equal(PRIVACY_SCAN_RULES.length, 17, 'expected 17 static privacy rules');
+  const runtimeRules = buildRuntimePrivacyRules({
+    workspaceRoot: 'D:\\SampleWs\\Axon',
+    homedir: 'C:\\Users\\SampleOperator',
+    env: {
+      CARGO_HOME: 'D:\\SampleCargo',
+      RUSTUP_HOME: 'D:\\SampleRustup',
+      CARGO_TARGET_DIR: 'D:\\SampleTarget',
+    },
+    runtimeUsername: 'SampleOperator',
+  });
+  const runtimeNames = new Set(runtimeRules.map((r) => r.name));
+  assert.equal(runtimeNames.size, 6, 'expected 6 unique runtime privacy rules (17 + 6 = 23 total)');
+
+  assert.throws(() => buildCanaryPrivacyRules(['']), /Invalid synthetic canary/);
+  assert.throws(() => buildCanaryPrivacyRules(['ab']), /Invalid synthetic canary/);
+
+  const canaryAscii = 'SYNTHETIC_CANARY_ALPHA_9f8e7d6c';
+  const canaryUtf8 = '合成金丝雀标记_AXON_CANARY';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'axon-canary-'));
+  try {
+    const cleanText = path.join(tmpDir, 'clean.txt');
+    fs.writeFileSync(cleanText, 'ordinary release text without markers\n', 'utf8');
+    assert.equal(scanArtifactForCanaries(cleanText, [canaryAscii, canaryUtf8]).ok, true);
+
+    const leakedText = path.join(tmpDir, 'leaked.txt');
+    fs.writeFileSync(leakedText, `header\nline=${canaryUtf8}\nfooter\n`, 'utf8');
+    const textHit = scanArtifactForCanaries(leakedText, [
+      { name: 'canary_ascii', token: canaryAscii },
+      { name: 'canary_utf8', token: canaryUtf8 },
+    ]);
+    assert.equal(textHit.ok, false);
+    assert.deepEqual(textHit.matchedNeedles, ['canary_utf8']);
+    assert.ok(textHit.leaks[0].encodings.includes('utf8'));
+
+    const leakedBinOdd = path.join(tmpDir, 'leaked-odd.bin');
+    fs.writeFileSync(leakedBinOdd, makeUtf16OddBuf(`blob=${canaryAscii}`));
+    assert.throws(
+      () => deepBinaryPrivacyScan(leakedBinOdd, [], { canaries: [canaryAscii] }),
+      (err) => {
+        assert.match(err.message, /synthetic_canary_1/);
+        assert.equal(err.message.toLowerCase().includes(canaryAscii.toLowerCase()), false, 'must not echo canary token');
+        return true;
+      },
+    );
+
+    // If caller accidentally sets label containing the raw token, sanitize it to synthetic_canary_N
+    const sanitizedRules = buildCanaryPrivacyRules([{ name: `leak-${canaryAscii}`, token: canaryAscii }]);
+    assert.equal(sanitizedRules[0].name, 'synthetic_canary_1');
+
+    // CLI --canary support
+    const cliHit = spawnSync(process.execPath, [scannerCliPath, '--canary', canaryAscii, leakedBinOdd], {
+      encoding: 'utf8',
+    });
+    assert.equal(cliHit.status, 1);
+    assert.match(cliHit.stderr, /synthetic_canary_1/);
+    assert.equal(cliHit.stderr.toLowerCase().includes(canaryAscii.toLowerCase()), false);
+    assert.equal(cliHit.stderr.includes(tmpDir), false);
+
+    const cliClean = spawnSync(process.execPath, [scannerCliPath, `--canary=${canaryAscii}`, cleanText], {
+      encoding: 'utf8',
+    });
+    assert.equal(cliClean.status, 0, cliClean.stderr);
+    assert.match(cliClean.stdout, /DEEP_BINARY_PRIVACY_SCAN_OK/);
+    assert.match(cliClean.stdout, /24 rules|23 rules|22 rules|21 rules/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -198,6 +198,9 @@ impl AppRuntimeState {
             onboarding_profile,
             update_policy,
             ui_locale,
+            build_edition: crate::updater::edition::CURRENT_EDITION.as_str().to_string(),
+            feat_agent_rules: cfg!(feature = "agent-rules"),
+            feat_multi_instance: cfg!(feature = "multi-instance"),
         }
     }
 
