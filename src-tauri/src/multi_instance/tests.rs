@@ -551,7 +551,12 @@ fn lifecycle_crud_relocate_binary_rebind_and_detach_preserve_data() {
         verify_owner_marker(&root2, &id, "claude-code"),
         OwnershipVerifyState::Verified
     );
-    assert_eq!(moved.record.root_dir, root2.to_string_lossy());
+    assert_eq!(
+        moved.record.root_dir,
+        super::store::normalize_path_for_compare(&root2)
+            .unwrap()
+            .to_string_lossy()
+    );
 
     // 在数据目录中放一份测试数据，验证默认解除关联完整保留数据
     let marker_user_file = root2.join(".claude").join("keep-me.txt");

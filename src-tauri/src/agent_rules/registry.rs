@@ -472,12 +472,26 @@ pub fn is_protected_path(candidate: &Path, data_dir: &Path) -> bool {
     false
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn path_chain_has_symlink(path: &Path) -> bool {
     let mut cur = Some(path);
     while let Some(p) = cur {
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
-                return true;
+        if !is_macos_system_root_symlink(p) {
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    return true;
+                }
             }
         }
         cur = p.parent();
@@ -496,7 +510,7 @@ pub fn resolve_canonical_preserving_tail(path: &Path) -> Result<(PathBuf, bool),
 
     // Check symlink status on the leaf itself if it exists as a link.
     if let Ok(meta) = fs::symlink_metadata(&stripped) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() && !is_macos_system_root_symlink(&stripped) {
             // Dangling or cyclic symlinks fail canonicalize -> rejected as unsafe symlink.
             let real = fs::canonicalize(&stripped).map_err(|_| {
                 AppError::Security(format!(
@@ -515,7 +529,8 @@ pub fn resolve_canonical_preserving_tail(path: &Path) -> Result<(PathBuf, bool),
     let mut cur = stripped.as_path();
     loop {
         if let Ok(meta) = fs::symlink_metadata(cur) {
-            let is_symlink = chain_symlink || meta.file_type().is_symlink();
+            let is_symlink =
+                chain_symlink || (meta.file_type().is_symlink() && !is_macos_system_root_symlink(cur));
             let base = fs::canonicalize(cur).map_err(|_| {
                 AppError::Security(format!(
                     "unsafe or broken symlink ancestor rejected: {}",
