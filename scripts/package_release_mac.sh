@@ -159,11 +159,9 @@ cat > "${README_TXT}" << EOF
 ==========================================================================
 
 【收到后怎么打开？（超简单，2 步搞定）】
-1. 如果你拿到的是 .dmg 安装镜像：
-   - 双击打开镜像后，把「智枢.app」直接拖到旁边的「Applications（应用程序）」文件夹里。
-   - 也可以直接右键点击「首次打开点我（一键解除苹果拦截）.command」-> 选「打开」，它会自动帮你装进应用程序、解除系统拦截并启动！
-2. 如果你拿到的是 .zip 压缩包：
-   - 双击解压后，推荐把「智枢.app」拖到「应用程序」文件夹，或在桌面运行。
+1. 双击打开这个唯一完整的 .dmg 安装镜像，把「智枢.app」直接拖到旁边的「Applications（应用程序）」文件夹里。
+2. 也可以直接右键点击「首次打开点我（一键解除苹果拦截）.command」-> 选「打开」，它会自动帮你装进应用程序、解除系统拦截并启动！
+3. 如需连接 Gemini 网页版，本镜像内已直接附带「智枢-网页桥扩展」文件夹（含 chromium / firefox），无需另外下载扩展包。
 
 【如果提示「无法验证开发者」或「已损坏，无法打开」怎么办？】
 因为暂未购买苹果商业开发者公证证书，macOS 对从微信/QQ/浏览器下载的软件会默认拦一下。任选下面一种方法即可（仅首次需要一次）：
@@ -184,7 +182,7 @@ cat > "${README_TXT}" << EOF
    * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「不同意」「始终允许此文件夹 / 允许同类命令」「同意这一次」），45 秒内点同意同轮直出结果。
    * 需要立刻暂停远程操作时，点「断开」（提示「立刻断开云端连接」），恢复点「已断开 · 点此恢复」。
 3. 点「复制」，将生成的连接地址粘贴到你的云电脑（如 Muse）或桌面 AI 客户端即可！
-   * 更多进阶能力：在主面板「工具箱」按需开启「本地网关」「网页额度中继（含媒体隐私清洗）」「环境隔离与沙盒」「远程连接」「模型校验与测速」「任务完成提醒」「变更历史与撤回」「外观与访问规则」，以及「4 大引擎中心」；配套提供独立「智枢-网页桥扩展.zip」（免装 Python），Pinky 手机控制与 WebQuota 网关均按需下载不塞入轻量包。
+   * 更多进阶能力：在主面板「工具箱」按需开启「本地网关」「网页额度中继（含媒体隐私清洗）」「环境隔离与沙盒」「远程连接」「模型校验与测速」「任务完成提醒」「变更历史与撤回」「外观与访问规则」，以及「4 大引擎中心」；镜像内已直接内置「智枢-网页桥扩展」（免装 Python），Pinky 手机控制与 WebQuota 网关在用到时按需自动下载。
 
 【授权声明与防盗说明】
 - 本软件为「智枢（Axon）」桌面发行版，请勿反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发；
@@ -231,69 +229,49 @@ case "${TARGET_MODE}" in
     ;;
 esac
 
-ZIP_NAME="智枢-v${VERSION}-${ARCH_TAG}-便携压缩包.zip"
-DMG_NAME="智枢-v${VERSION}-${ARCH_TAG}-安装包.dmg"
+DMG_NAME="智枢-v${VERSION}-${ARCH_TAG}-开箱即用版.dmg"
 EXT_FOLDER_NAME="智枢-网页桥扩展"
-EXT_ZIP_NAME="${EXT_FOLDER_NAME}.zip"
 
-echo "==> Verifying Web Bridge extension overlay & building ZIP: ${EXT_ZIP_NAME}"
+echo "==> Verifying & building bundled Web Bridge extension (${EXT_FOLDER_NAME})"
 node "${ROOT_DIR}/gemini-extension/build_overlay.mjs" --check
 node "${ROOT_DIR}/gemini-extension/build.mjs"
-EXT_STAGE="${OUT_DIR}/_ext_stage"
-rm -rf "${EXT_STAGE}"
-mkdir -p "${EXT_STAGE}/${EXT_FOLDER_NAME}"
-ditto "${ROOT_DIR}/gemini-extension/dist/chromium" "${EXT_STAGE}/${EXT_FOLDER_NAME}/chromium"
-ditto "${ROOT_DIR}/gemini-extension/dist/firefox" "${EXT_STAGE}/${EXT_FOLDER_NAME}/firefox"
-cp -p "${THIRD_PARTY_FILE}" "${EXT_STAGE}/${EXT_FOLDER_NAME}/THIRD_PARTY_NOTICES.md"
-cat > "${EXT_STAGE}/${EXT_FOLDER_NAME}/扩展安装说明.txt" << EOF
-智枢 · 网页桥扩展（v${VERSION} · 独立附件包）
+
+echo "==> Staging unified all-in-one DMG installer: ${DMG_NAME}"
+DMG_STAGE="${OUT_DIR}/_dmg_stage"
+rm -rf "${DMG_STAGE}"
+mkdir -p "${DMG_STAGE}/${EXT_FOLDER_NAME}"
+ditto "${TARGET_APP}" "${DMG_STAGE}/${APP_DISPLAY_NAME}.app"
+ln -s /Applications "${DMG_STAGE}/Applications"
+cp -p "${UNLOCK_SCRIPT}" "${DMG_STAGE}/"
+cp -p "${README_TXT}" "${DMG_STAGE}/"
+cp -p "${THIRD_PARTY_FILE}" "${DMG_STAGE}/THIRD_PARTY_NOTICES.md"
+ditto "${ROOT_DIR}/gemini-extension/dist/chromium" "${DMG_STAGE}/${EXT_FOLDER_NAME}/chromium"
+ditto "${ROOT_DIR}/gemini-extension/dist/firefox" "${DMG_STAGE}/${EXT_FOLDER_NAME}/firefox"
+cp -p "${THIRD_PARTY_FILE}" "${DMG_STAGE}/${EXT_FOLDER_NAME}/THIRD_PARTY_NOTICES.md"
+cat > "${DMG_STAGE}/${EXT_FOLDER_NAME}/扩展安装说明.txt" << EOF
+智枢 · 网页桥扩展（v${VERSION} · 已内置于完整开箱包）
 ====================================================
 
-本扩展与智枢轻量安装包分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。
+本扩展已直接内置在智枢 macOS 开箱即用版镜像内，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。
 
 【安装步骤】
 1. 打开浏览器扩展管理页面，开启右上角「开发者模式」。
 2. 加载本文件夹内的 chromium 目录（Firefox 加载 firefox/manifest.json）。
 3. 复制浏览器显示的扩展 ID，打开智枢主面板「连接向导 -> Gemini 网页版 / 官方桌面端」，粘贴扩展 ID 点「一键注册本机通信」。
 EOF
-ditto -c -k --sequesterRsrc --keepParent "${EXT_STAGE}/${EXT_FOLDER_NAME}" "${OUT_DIR}/${EXT_ZIP_NAME}"
-if unzip -Z1 "${OUT_DIR}/${EXT_ZIP_NAME}" | grep -qiE "(wm-verify|gemini\.db|\.db$|webquota_usage\.json|config\.json|secrets\.enc|agent_rules_draft\.json|agent_rules_backups|agent_rules_tx|multi_instances\.json|\.axon-instance-owner\.json|prompts/|e2e-test-hooks|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
-  echo "ERROR: forbidden artifact leaked into ${EXT_ZIP_NAME}!" >&2
-  exit 1
-fi
-
-echo "==> Building portable ZIP: ${ZIP_NAME}"
-ZIP_STAGE="${OUT_DIR}/_zip_stage"
-rm -rf "${ZIP_STAGE}"
-mkdir -p "${ZIP_STAGE}/${APP_DISPLAY_NAME}"
-ditto "${TARGET_APP}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/${APP_DISPLAY_NAME}.app"
-cp -p "${UNLOCK_SCRIPT}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/"
-cp -p "${README_TXT}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/"
-cp -p "${THIRD_PARTY_FILE}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/THIRD_PARTY_NOTICES.md"
-if [[ -d "${TUTORIAL_STAGE_DIR}" ]]; then
-  mkdir -p "${ZIP_STAGE}/${APP_DISPLAY_NAME}/docs"
-  ditto "${TUTORIAL_STAGE_DIR}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/docs/新手教程"
-fi
-ditto -c -k --sequesterRsrc --keepParent "${ZIP_STAGE}/${APP_DISPLAY_NAME}" "${OUT_DIR}/${ZIP_NAME}"
-
-# Privacy & lightweight-boundary cleanliness check on zip
-if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|agent_rules_draft\.json|agent_rules_backups|agent_rules_tx|multi_instances\.json|\.axon-instance-owner\.json|prompts/|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|axon-web-bridge|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
-  echo "ERROR: privacy file or disallowed component leaked into ${ZIP_NAME}!" >&2
-  exit 1
-fi
-
-echo "==> Building DMG installer: ${DMG_NAME}"
-DMG_STAGE="${OUT_DIR}/_dmg_stage"
-rm -rf "${DMG_STAGE}"
-mkdir -p "${DMG_STAGE}"
-ditto "${TARGET_APP}" "${DMG_STAGE}/${APP_DISPLAY_NAME}.app"
-ln -s /Applications "${DMG_STAGE}/Applications"
-cp -p "${UNLOCK_SCRIPT}" "${DMG_STAGE}/"
-cp -p "${README_TXT}" "${DMG_STAGE}/"
-cp -p "${THIRD_PARTY_FILE}" "${DMG_STAGE}/THIRD_PARTY_NOTICES.md"
 if [[ -d "${TUTORIAL_STAGE_DIR}" ]]; then
   mkdir -p "${DMG_STAGE}/docs"
   ditto "${TUTORIAL_STAGE_DIR}" "${DMG_STAGE}/docs/新手教程"
+fi
+
+# Privacy & forbidden-artifact cleanliness check on unified DMG staging directory
+if find "${DMG_STAGE}" -mindepth 1 | sed "s#^${DMG_STAGE}/##" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|agent_rules_draft\.json|agent_rules_backups|agent_rules_tx|multi_instances\.json|\.axon-instance-owner\.json|prompts/|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^data/|e2e-test-hooks|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
+  echo "ERROR: privacy file or disallowed component leaked into ${DMG_NAME}!" >&2
+  exit 1
+fi
+if [[ ! -f "${DMG_STAGE}/${EXT_FOLDER_NAME}/chromium/manifest.json" || ! -f "${DMG_STAGE}/${EXT_FOLDER_NAME}/firefox/manifest.json" ]]; then
+  echo "ERROR: bundled Web Bridge extension manifests missing in ${DMG_NAME}!" >&2
+  exit 1
 fi
 
 hdiutil create \
@@ -304,23 +282,19 @@ hdiutil create \
   -imagekey zlib-level=9 \
   "${OUT_DIR}/${DMG_NAME}"
 
-rm -rf "${STAGE_DIR}" "${ZIP_STAGE}" "${DMG_STAGE}" "${EXT_STAGE}"
+rm -rf "${STAGE_DIR}" "${DMG_STAGE}"
 
 (
   cd "${OUT_DIR}"
   shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256"
-  shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
-  shasum -a 256 "${EXT_ZIP_NAME}" > "${EXT_ZIP_NAME}.sha256"
-  shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" "${EXT_ZIP_NAME}" > SHA256SUMS-mac.txt
+  shasum -a 256 "${DMG_NAME}" > SHA256SUMS-mac.txt
 )
 
 GIT_COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-echo "==> Packaged macOS release artifacts (v${VERSION}, commit=${GIT_COMMIT}, platform=macos-${TARGET_MODE}):"
-for artifact in "${DMG_NAME}" "${ZIP_NAME}" "${EXT_ZIP_NAME}"; do
-  ARTIFACT_BYTES="$(wc -c < "${OUT_DIR}/${artifact}" | tr -d ' ')"
-  ARTIFACT_MIB="$(node -e "process.stdout.write((${ARTIFACT_BYTES} / 1048576).toFixed(3))")"
-  echo "    ${artifact}: ${ARTIFACT_BYTES} bytes / ${ARTIFACT_MIB} MiB"
-done
+echo "==> Packaged unified macOS all-in-one release artifact (v${VERSION}, commit=${GIT_COMMIT}, platform=macos-${TARGET_MODE}):"
+ARTIFACT_BYTES="$(wc -c < "${OUT_DIR}/${DMG_NAME}" | tr -d ' ')"
+ARTIFACT_MIB="$(node -e "process.stdout.write((${ARTIFACT_BYTES} / 1048576).toFixed(3))")"
+echo "    ${DMG_NAME}: ${ARTIFACT_BYTES} bytes / ${ARTIFACT_MIB} MiB"
 ls -lh "${OUT_DIR}"
 cat "${OUT_DIR}/SHA256SUMS-mac.txt"
 echo "PACKAGE_MAC_OK (v${VERSION}, commit=${GIT_COMMIT}, platform=macos-${TARGET_MODE})"

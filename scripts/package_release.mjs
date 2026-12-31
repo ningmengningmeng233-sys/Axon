@@ -223,11 +223,11 @@ export function packageStagedBatch({
   gitCommit = 'unknown',
   releasePlatform = 'win-x64',
   litePolicy,
-  buildLiteZip,
-  buildExtZip,
+  buildLiteZip = null,
+  buildExtZip = null,
   buildFullZip = null,
   assertCleanZipFn,
-  verifyExtZipFn,
+  verifyExtZipFn = null,
   verifyFullZipFn = null,
   writeShaFn = writePerArtifactSha256,
   fsOps = fs,
@@ -251,6 +251,7 @@ export function packageStagedBatch({
   } else {
     assert.ok(exePath, 'Single-EXE packaging requires exePath');
   }
+  assert.ok(buildLiteZip || buildFullZip, 'Packaging requires at least buildLiteZip or buildFullZip');
 
   const effectiveLiteExe = isSplitEdition ? liteExePath : exePath;
   const effectiveFullExe = isSplitEdition ? fullExePath : exePath;
@@ -267,42 +268,50 @@ export function packageStagedBatch({
         ]
       : [`${sha256File(exePath, fsOps)}  Axon.exe`];
 
-    // 1. Build & validate LITE ZIP inside same-volume staging dir
-    const liteZipName = `智枢-v${version}-Windows轻量精简版.zip`;
-    const liteZip = path.join(artifactsDir, liteZipName);
-    const liteMeta = buildLiteZip({ workDir, zipPath: liteZip, zipName: liteZipName, exePath: effectiveLiteExe }) || {};
-    const liteEntries = assertCleanZipFn(liteZip, { allowCloudflaredBin: false, allowExtensionDir: false });
-    const liteZipBytes = fsOps.statSync(liteZip).size;
-    assert.ok(
-      litePolicy.accepts(liteZipBytes),
-      `LITE ZIP SIZE VIOLATION: ${liteZipName} is ${liteZipBytes} bytes (valid range 1..${MAX_LITE_ZIP_BYTES} bytes / 6 MiB limit)`,
-    );
-    const liteShaLine = writeShaFn === writePerArtifactSha256
-      ? writePerArtifactSha256(liteZip)
-      : writeShaFn(liteZip, { finalName: liteZipName, fsOps });
-    sums.push(liteShaLine);
-    artifactNames.push(liteZipName, `${liteZipName}.sha256`);
-    logger.log(
-      `PACKAGED LITE: ${liteZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(3)} MiB [${litePolicy.privateOverride ? 'private override' : 'limit ' + MAX_LITE_ZIP_BYTES + ' B'}], ${liteEntries.length} entries, ${(liteMeta.tutorialCount ?? 0)} tutorial files)`,
-    );
+    // 1. Optional LITE ZIP inside same-volume staging dir (only when explicitly requested)
+    let liteZipName = null;
+    let liteZipBytes = 0;
+    if (buildLiteZip) {
+      liteZipName = `智枢-v${version}-Windows轻量精简版.zip`;
+      const liteZip = path.join(artifactsDir, liteZipName);
+      const liteMeta = buildLiteZip({ workDir, zipPath: liteZip, zipName: liteZipName, exePath: effectiveLiteExe }) || {};
+      const liteEntries = assertCleanZipFn(liteZip, { allowCloudflaredBin: false, allowExtensionDir: false });
+      liteZipBytes = fsOps.statSync(liteZip).size;
+      assert.ok(
+        litePolicy.accepts(liteZipBytes),
+        `LITE ZIP SIZE VIOLATION: ${liteZipName} is ${liteZipBytes} bytes (valid range 1..${MAX_LITE_ZIP_BYTES} bytes / 6 MiB limit)`,
+      );
+      const liteShaLine = writeShaFn === writePerArtifactSha256
+        ? writePerArtifactSha256(liteZip)
+        : writeShaFn(liteZip, { finalName: liteZipName, fsOps });
+      sums.push(liteShaLine);
+      artifactNames.push(liteZipName, `${liteZipName}.sha256`);
+      logger.log(
+        `PACKAGED LITE: ${liteZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(3)} MiB [${litePolicy.privateOverride ? 'private override' : 'limit ' + MAX_LITE_ZIP_BYTES + ' B'}], ${liteEntries.length} entries, ${(liteMeta.tutorialCount ?? 0)} tutorial files)`,
+      );
+    }
 
-    // 2. Build & validate standalone Web Bridge extension ZIP inside staging dir
-    const extZipName = `${EXT_FOLDER_NAME}.zip`;
-    const extZip = path.join(artifactsDir, extZipName);
-    buildExtZip({ workDir, zipPath: extZip, zipName: extZipName });
-    const extEntries = verifyExtZipFn(extZip, extZipName);
-    const extShaLine = writeShaFn === writePerArtifactSha256
-      ? writePerArtifactSha256(extZip)
-      : writeShaFn(extZip, { finalName: extZipName, fsOps });
-    sums.push(extShaLine);
-    artifactNames.push(extZipName, `${extZipName}.sha256`);
-    const extZipBytes = fsOps.statSync(extZip).size;
-    logger.log(
-      `PACKAGED EXT: ${extZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${extZipBytes} bytes / ${(extZipBytes / 1024).toFixed(1)} KiB, ${extEntries.length} entries)`,
-    );
+    // 2. Optional standalone Web Bridge extension ZIP inside staging dir
+    let extZipName = null;
+    if (buildExtZip) {
+      extZipName = `${EXT_FOLDER_NAME}.zip`;
+      const extZip = path.join(artifactsDir, extZipName);
+      buildExtZip({ workDir, zipPath: extZip, zipName: extZipName });
+      const extEntries = verifyExtZipFn ? verifyExtZipFn(extZip, extZipName) : [];
+      const extShaLine = writeShaFn === writePerArtifactSha256
+        ? writePerArtifactSha256(extZip)
+        : writeShaFn(extZip, { finalName: extZipName, fsOps });
+      sums.push(extShaLine);
+      artifactNames.push(extZipName, `${extZipName}.sha256`);
+      const extZipBytes = fsOps.statSync(extZip).size;
+      logger.log(
+        `PACKAGED EXT: ${extZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${extZipBytes} bytes / ${(extZipBytes / 1024).toFixed(1)} KiB, ${extEntries.length} entries)`,
+      );
+    }
 
-    // 3. Build & validate optional FULL portable ZIP inside staging dir
+    // 3. Unified FULL all-in-one portable ZIP inside staging dir
     let fullZipName = null;
+    let fullZipBytes = 0;
     if (buildFullZip) {
       fullZipName = `智枢-v${version}-Windows开箱即用版.zip`;
       const fullZip = path.join(artifactsDir, fullZipName);
@@ -315,7 +324,7 @@ export function packageStagedBatch({
         : writeShaFn(fullZip, { finalName: fullZipName, fsOps });
       sums.push(fullShaLine);
       artifactNames.push(fullZipName, `${fullZipName}.sha256`);
-      const fullZipBytes = fsOps.statSync(fullZip).size;
+      fullZipBytes = fsOps.statSync(fullZip).size;
       logger.log(
         `PACKAGED FULL: ${fullZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${fullZipBytes} bytes / ${(fullZipBytes / 1048576).toFixed(3)} MiB, ${fullEntries.length} files, webquota_bin=${Boolean(fullMeta.hasWebquotaBin)})`,
       );
@@ -335,6 +344,7 @@ export function packageStagedBatch({
       liteZipBytes,
       extZipName,
       fullZipName,
+      fullZipBytes,
       splitEdition: isSplitEdition,
       artifactNames,
       sums,
@@ -485,6 +495,9 @@ function runCli() {
   }
   const exeOverride = getCliArgValue('--exe');
   const expectedEdition = getCliArgValue('--expected-edition');
+  const withLite = process.argv.includes('--with-lite');
+  const forceFullOnly = process.argv.includes('--full-only');
+  let detectedSingleEdition = null;
 
   const exePath = isSplitEdition
     ? null
@@ -511,16 +524,16 @@ function runCli() {
     );
   } else {
     assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
-    const detected = detectBinaryEdition(exePath);
+    detectedSingleEdition = detectBinaryEdition(exePath);
     assert.ok(
-      detected === 'lite' || detected === 'full',
-      `EDITION MARKER MISSING/AMBIGUOUS: ${exePath} must contain exactly one AXON_BUILD_EDITION=<lite|full> marker (got ${String(detected)})`,
+      detectedSingleEdition === 'lite' || detectedSingleEdition === 'full',
+      `EDITION MARKER MISSING/AMBIGUOUS: ${exePath} must contain exactly one AXON_BUILD_EDITION=<lite|full> marker (got ${String(detectedSingleEdition)})`,
     );
     if (expectedEdition) {
       assert.equal(
-        detected,
+        detectedSingleEdition,
         expectedEdition,
-        `EDITION MISMATCH: ${exePath} detected "${detected}", expected "${expectedEdition}"`,
+        `EDITION MISMATCH: ${exePath} detected "${detectedSingleEdition}", expected "${expectedEdition}"`,
       );
     }
   }
@@ -563,7 +576,7 @@ function runCli() {
   const TUTORIAL_SRC_DIR = path.join(root, 'docs', '新手教程');
 
   const quickStartTxt = [
-    `智枢（Axon v${version} · Windows 64 位绿色轻量便携版）`,
+    `智枢（Axon v${version} · Windows 64 位绿色完整开箱即用版）`,
     '====================================================================',
     '',
     '【给新朋友的使用提示（收到压缩包后必看）】',
@@ -572,18 +585,18 @@ function runCli() {
     '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为软件暂未购买商业签名证书，',
     '     点击左下角「更多信息」->「仍要运行」即可。',
     '   * 极少数精简版 Windows 10 若提示缺少微软 WebView2 组件，按中文弹窗提示点「是」去官网安装一次即可。',
-    '   * 如遇 360 / 火绒 / 腾讯电脑管家拦截，可在弹窗点「信任/放行」，或将「智枢」文件夹加入信任区。',
+    '   * 如遇 360 / 火绒 / 腾讯电脑管家或 Windows 安全中心拦截，可在弹窗/保护历史记录点「允许/信任」，或将「智枢」文件夹加入信任区。',
     '',
     '【3 步上手核心功能】',
-    '1. 启动后桌面会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」，点击即可打开主面板（支持 4 套液态玻璃皮肤与原生缩放）。',
+    '1. 启动后桌面会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」，点击即可打开主面板（支持 6 套灵珠皮肤与原生缩放）。',
     '2. 点「选文件夹」挑选一个你想交给 AI 处理的文件夹（默认「写入前确认」，也可切到「仅只读」或按需开启「自动批准写入」/「全自动模式」）。',
     '   * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「拒绝」「始终允许此文件夹 / 允许同类命令」「仅本次允许」），45 秒内点允许同轮直出结果。',
     '   * 想随时暂停全部远程连接，点击主面板或菜单里的「断开」（提示「立刻断开云端连接」），恢复点「已断开 · 点此恢复」。',
-    '3. 点「连接向导」即可按需接入：',
-    '   * 连 Muse 云电脑：可选「装 Tailscale（网址固定最稳）」或「免注册线路（10 秒就通）」，连绿后一键复制连接地址；',
+    '3. 点「连接向导」或「工具箱」即可一键使用全套完整功能：',
+    '   * 连 Muse 云电脑：已内置免注册穿透组件（10 秒就通），也支持 Tailscale 固定地址；',
     '   * 把 Muse 接进微信：向导内一键复制话术给 Muse，并附带「出门 6 项防卡自检」（含插电不休眠检测）；',
-    '   * 连 Gemini 网页版 / 官方桌面端：单独签发专属私密网址，配合独立下载的「智枢-网页桥扩展.zip」使用；',
-    '   * 连手机：主推开源 Pinky 控苹果/安卓（按需下载不进轻量包），底部折叠保留极简安卓直连备用。',
+    '   * 连 Gemini 网页版 / 官方桌面端：同文件夹下已内置「智枢-网页桥扩展」（含 chromium / firefox），无需单独下载；',
+    '   * 规则中心 & 16 款 AI 客户端多开管理器：统一管理各客户端规则文件（30 份历史快照回滚）与多账号隔离防串号；',
     '   * 更多图文说明见同文件夹下的 docs/新手教程/（含 3 步打开、连 Muse/微信/Gemini/Pinky、看额度与花费、8 条自查表）。',
     '',
     '【安全、便携与排障说明】',
@@ -653,10 +666,10 @@ function runCli() {
     copyDirRecursive(extFirefoxDir, path.join(destExtDir, 'firefox'));
     fs.copyFileSync(thirdPartyPath, path.join(destExtDir, 'THIRD_PARTY_NOTICES.md'));
     const extReadme = [
-      `智枢 · 网页桥扩展（v${version} · 独立附件包）`,
+      `智枢 · 网页桥扩展（v${version} · 已内置于完整开箱包）`,
       '====================================================',
       '',
-      '本扩展与 6 MiB 全能力轻量版完全分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
+      '本扩展已随智枢完整开箱即用版一起内置，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
       '',
       '【安装步骤】',
       '1. 打开浏览器扩展管理页面（Chrome: chrome://extensions / Edge: edge://extensions），开启右上角「开发者模式」。',
@@ -680,11 +693,14 @@ function runCli() {
   ];
   const wqBin = wqCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 5 * 1024 * 1024);
 
-  const shouldBuildFullZip = Boolean(cfBin || isSplitEdition);
+  const singleFullMode =
+    !isSplitEdition && !withLite && (forceFullOnly || detectedSingleEdition === 'full');
+  const shouldBuildLiteAndExt = isSplitEdition || !singleFullMode;
+  const shouldBuildFullZip = Boolean(singleFullMode || cfBin || isSplitEdition);
   if (!shouldBuildFullZip) {
     console.log('SKIPPED FULL ZIP: no verified cloudflared.exe found in release-dist/_cache/ or release-portable/data/bin/');
-  } else if (!cfBin && isSplitEdition) {
-    console.log('INFO: building split-edition FULL ZIP without cached cloudflared.exe');
+  } else if (!cfBin && (singleFullMode || isSplitEdition)) {
+    console.log('INFO: building unified FULL ZIP without cached cloudflared.exe (will download on demand)');
   }
 
   packageStagedBatch({
@@ -696,23 +712,27 @@ function runCli() {
     gitCommit,
     releasePlatform,
     litePolicy,
-    buildLiteZip: ({ workDir, zipPath, exePath: liteBin }) => {
-      const liteStage = path.join(workDir, 'lite');
-      const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
-      fs.mkdirSync(liteAppDir, { recursive: true });
-      fs.copyFileSync(liteBin, path.join(liteAppDir, 'Axon.exe'));
-      fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
-      fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
-      fs.copyFileSync(thirdPartyPath, path.join(liteAppDir, 'THIRD_PARTY_NOTICES.md'));
-      const liteTutCopied = copyTutorials(liteAppDir, { includeImages: false });
-      zipDir(liteStage, zipPath);
-      return { tutorialCount: liteTutCopied.length };
-    },
-    buildExtZip: ({ workDir, zipPath }) => {
-      const extStage = path.join(workDir, 'ext');
-      stageGeminiExtensionFolder(extStage);
-      zipDir(extStage, zipPath);
-    },
+    buildLiteZip: shouldBuildLiteAndExt
+      ? ({ workDir, zipPath, exePath: liteBin }) => {
+          const liteStage = path.join(workDir, 'lite');
+          const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
+          fs.mkdirSync(liteAppDir, { recursive: true });
+          fs.copyFileSync(liteBin, path.join(liteAppDir, 'Axon.exe'));
+          fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
+          fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
+          fs.copyFileSync(thirdPartyPath, path.join(liteAppDir, 'THIRD_PARTY_NOTICES.md'));
+          const liteTutCopied = copyTutorials(liteAppDir, { includeImages: false });
+          zipDir(liteStage, zipPath);
+          return { tutorialCount: liteTutCopied.length };
+        }
+      : null,
+    buildExtZip: shouldBuildLiteAndExt
+      ? ({ workDir, zipPath }) => {
+          const extStage = path.join(workDir, 'ext');
+          stageGeminiExtensionFolder(extStage);
+          zipDir(extStage, zipPath);
+        }
+      : null,
     buildFullZip: shouldBuildFullZip
       ? ({ workDir, zipPath, exePath: fullBin }) => {
           const fullStage = path.join(workDir, 'full');
@@ -739,18 +759,20 @@ function runCli() {
         }
       : null,
     assertCleanZipFn: assertCleanZip,
-    verifyExtZipFn: (extZip, extZipName) => {
-      const extEntries = listZipEntries(extZip).map((e) => e.replace(/\\/g, '/'));
-      assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)), `${extZipName} missing chromium/manifest.json`);
-      assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/firefox/manifest.json`)), `${extZipName} missing firefox/manifest.json`);
-      assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/THIRD_PARTY_NOTICES.md`)), `${extZipName} missing THIRD_PARTY_NOTICES.md`);
-      for (const entry of extEntries) {
-        for (const bad of FORBIDDEN_PATTERNS) {
-          assert.ok(!bad.re.test(entry), `PRIVACY VIOLATION (${bad.name}) inside ${extZipName}: ${entry}`);
+    verifyExtZipFn: shouldBuildLiteAndExt
+      ? (extZip, extZipName) => {
+          const extEntries = listZipEntries(extZip).map((e) => e.replace(/\\/g, '/'));
+          assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)), `${extZipName} missing chromium/manifest.json`);
+          assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/firefox/manifest.json`)), `${extZipName} missing firefox/manifest.json`);
+          assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/THIRD_PARTY_NOTICES.md`)), `${extZipName} missing THIRD_PARTY_NOTICES.md`);
+          for (const entry of extEntries) {
+            for (const bad of FORBIDDEN_PATTERNS) {
+              assert.ok(!bad.re.test(entry), `PRIVACY VIOLATION (${bad.name}) inside ${extZipName}: ${entry}`);
+            }
+          }
+          return extEntries;
         }
-      }
-      return extEntries;
-    },
+      : null,
     verifyFullZipFn: (fullZip) => {
       const fullEntries = assertCleanZip(fullZip, { allowCloudflaredBin: true, allowExtensionDir: true });
       if (cfBin) {
@@ -762,6 +784,10 @@ function runCli() {
       assert.ok(
         fullEntries.some((e) => e.replace(/\\/g, '/').endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)),
         'full zip missing 智枢-网页桥扩展/chromium/manifest.json',
+      );
+      assert.ok(
+        fullEntries.some((e) => e.replace(/\\/g, '/').endsWith(`${EXT_FOLDER_NAME}/firefox/manifest.json`)),
+        'full zip missing 智枢-网页桥扩展/firefox/manifest.json',
       );
       assert.ok(
         fullEntries.some((e) => e.replace(/\\/g, '/').startsWith(`${APP_FOLDER_NAME}/docs/新手教程/`) && /\.webp$/i.test(e)),

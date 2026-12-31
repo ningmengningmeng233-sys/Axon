@@ -163,7 +163,9 @@ export function discoverReleaseDistAsset(distDir, { version = null } = {}) {
   let chosenName = null;
   if (cleanVer) {
     chosenName =
-      zipCandidates.find((n) => n === `智枢-v${cleanVer}-Windows轻量精简版.zip`)
+      zipCandidates.find((n) => n === `智枢-v${cleanVer}-Windows开箱即用版.zip`)
+      || zipCandidates.find((n) => n.includes(`v${cleanVer}`) && n.includes('开箱即用版'))
+      || zipCandidates.find((n) => n === `智枢-v${cleanVer}-Windows轻量精简版.zip`)
       || zipCandidates.find((n) => n.includes(`v${cleanVer}`) && n.includes('轻量精简版'))
       || zipCandidates.find((n) => n.includes(`v${cleanVer}`))
       || null;
@@ -174,7 +176,8 @@ export function discoverReleaseDistAsset(distDir, { version = null } = {}) {
     }
   } else {
     chosenName =
-      zipCandidates.find((n) => n.includes('Windows轻量精简版'))
+      zipCandidates.find((n) => n.includes('Windows开箱即用版'))
+      || zipCandidates.find((n) => n.includes('Windows轻量精简版'))
       || zipCandidates[0];
   }
 

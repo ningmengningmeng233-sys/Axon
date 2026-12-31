@@ -165,7 +165,7 @@ jobs:
           esac
           pnpm exec tauri build --target "${TAURI_TARGET}" --bundles app --config src-tauri/tauri.public.conf.json -- --no-default-features --features "custom-protocol,fusion-b04,fusion-p1,private-ext,agent-rules,multi-instance"
 
-      - name: Package macOS DMG + ZIP + Gemini extension with ad-hoc signature & Gatekeeper helper
+      - name: Package unified macOS all-in-one DMG with bundled Web Bridge extension & Gatekeeper helper
         env:
           TARGET_MODE: ${{ inputs.target_mode || 'universal' }}
         run: |

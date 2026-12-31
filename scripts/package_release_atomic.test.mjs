@@ -535,3 +535,59 @@ test('v2.6.0 FORBIDDEN_PATTERNS block rules drafts, backups, tx logs, multi-inst
     );
   }
 });
+
+test('unified full-only packaging emits ONLY the single Windows开箱即用版.zip and cleans old lite/ext ZIPs', () => {
+  const { dir, outDir, exePath } = makeTempWorkspace('unified-full-only-');
+  try {
+    const seeded = seedExistingSuccessfulBatch(outDir, '2.6.0');
+    const fullBytes = Buffer.from('UNIFIED_FULL_ALL_IN_ONE_ZIP');
+
+    const res = packageStagedBatch({
+      outDir,
+      exePath,
+      version: '2.6.0',
+      litePolicy: liteSizePolicy(['--public-dist'], {}, MAX_LITE_ZIP_BYTES),
+      buildLiteZip: null,
+      buildExtZip: null,
+      buildFullZip: ({ zipPath }) => {
+        fs.writeFileSync(zipPath, fullBytes);
+        return { hasWebquotaBin: false, hasCloudflared: true };
+      },
+      assertCleanZipFn: () => ['智枢/Axon.exe'],
+      verifyFullZipFn: () => [
+        '智枢/Axon.exe',
+        '智枢/portable.flag',
+        '智枢/使用说明.txt',
+        '智枢/THIRD_PARTY_NOTICES.md',
+        '智枢/智枢-网页桥扩展/chromium/manifest.json',
+        '智枢/智枢-网页桥扩展/firefox/manifest.json',
+        '智枢/docs/新手教程/1-先看我.webp',
+        '智枢/data/bin/cloudflared.exe',
+      ],
+      logger: silentLogger,
+    });
+
+    assert.equal(res.liteZipName, null);
+    assert.equal(res.extZipName, null);
+    assert.equal(res.fullZipName, '智枢-v2.6.0-Windows开箱即用版.zip');
+    assert.equal(res.fullZipBytes, fullBytes.length);
+    assert.deepEqual(res.artifactNames, [
+      '智枢-v2.6.0-Windows开箱即用版.zip',
+      '智枢-v2.6.0-Windows开箱即用版.zip.sha256',
+    ]);
+
+    // Old lite/ext/legacy zips are cleaned up; ASSET_REPORT is preserved.
+    assert.equal(fs.existsSync(path.join(outDir, seeded.oldLite)), false);
+    assert.equal(fs.existsSync(path.join(outDir, seeded.oldExt)), false);
+    assert.equal(fs.existsSync(path.join(outDir, seeded.legacyOld)), false);
+    assert.equal(fs.existsSync(path.join(outDir, seeded.keepReport)), true);
+    assert.equal(fs.existsSync(path.join(outDir, '智枢-v2.6.0-Windows开箱即用版.zip')), true);
+
+    const sumsText = fs.readFileSync(path.join(outDir, 'SHA256SUMS.txt'), 'utf8');
+    assert.match(sumsText, /智枢-v2\.6\.0-Windows开箱即用版\.zip/);
+    assert.doesNotMatch(sumsText, /轻量精简版/);
+    assert.doesNotMatch(sumsText, /网页桥扩展\.zip/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

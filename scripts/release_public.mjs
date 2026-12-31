@@ -58,6 +58,7 @@ assert.ok(
   `Invalid --edition "${editionKey}" (expected one of: ${Object.keys(EDITION_PROFILES).join(', ')})`,
 );
 
+const prebuiltExeArg = getCliArgValue('--exe');
 const liteExeArg = getCliArgValue('--lite-exe');
 const fullExeArg = getCliArgValue('--full-exe');
 const isSplitExePackaging = Boolean(liteExeArg || fullExeArg);
@@ -67,6 +68,7 @@ if (isSplitExePackaging) {
     'Split-edition packaging requires BOTH --lite-exe <path> and --full-exe <path>',
   );
 }
+const prebuiltExePath = prebuiltExeArg ? path.resolve(root, prebuiltExeArg) : null;
 const liteExePath = liteExeArg ? path.resolve(root, liteExeArg) : null;
 const fullExePath = fullExeArg ? path.resolve(root, fullExeArg) : null;
 
@@ -253,6 +255,15 @@ if (isSplitExePackaging) {
   assert.ok(fs.existsSync(fullExePath), `Missing --full-exe binary: ${fullExePath}`);
   deepBinaryPrivacyScan(liteExePath);
   deepBinaryPrivacyScan(fullExePath);
+} else if (prebuiltExePath) {
+  if (dryRun) {
+    console.log(`[release_public] (dry-run) skip cargo build (prebuilt --exe=${prebuiltExePath})`);
+    console.log(`[release_public] (dry-run) deep privacy scan -> ${prebuiltExePath}`);
+    console.log('[release_public] dry-run OK.');
+    process.exit(0);
+  }
+  assert.ok(fs.existsSync(prebuiltExePath), `Missing --exe binary: ${prebuiltExePath}`);
+  deepBinaryPrivacyScan(prebuiltExePath);
 } else {
   if (dryRun) {
     console.log(`[release_public] (dry-run) AXON_BUILD_EDITION=${rustEnv.AXON_BUILD_EDITION}`);
@@ -314,15 +325,17 @@ if (isSplitExePackaging) {
   }
 }
 
-const builtExe = isSplitExePackaging ? null : exeCandidates.find((p) => fs.existsSync(p));
-if (!isSplitExePackaging) {
+const builtExe = isSplitExePackaging
+  ? null
+  : prebuiltExePath || exeCandidates.find((p) => fs.existsSync(p));
+if (!isSplitExePackaging && !prebuiltExePath) {
   assert.ok(builtExe, `Built public binary not found in ${path.join(targetDir, 'release')}`);
   console.log(`[release_public] built public binary: ${builtExe} (${fs.statSync(builtExe).size} bytes, sha256=${sha256File(builtExe)})`);
   // Step 5: Deep binary ASCII + UTF-16LE privacy audit (23 baseline rules)
   deepBinaryPrivacyScan(builtExe);
 }
 
-// Step 6: Package release ZIPs & SHA-256 manifest (hard 6 MiB gate enforced via --public-dist)
+// Step 6: Package unified all-in-one release ZIP & SHA-256 manifest
 if (!skipPackage && isWin) {
   const pkgEnv = {
     ...rustEnv,
@@ -334,7 +347,9 @@ if (!skipPackage && isWin) {
     '--public-dist',
     ...(isSplitExePackaging
       ? ['--lite-exe', liteExePath, '--full-exe', fullExePath]
-      : ['--expected-edition', editionProfile.buildEdition, '--exe', builtExe]),
+      : editionProfile.buildEdition === 'full'
+        ? ['--full-only', '--expected-edition', 'full', '--exe', builtExe]
+        : ['--with-lite', '--expected-edition', editionProfile.buildEdition, '--exe', builtExe]),
     '--out-dir',
     outDir,
   ];
